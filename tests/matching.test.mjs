@@ -104,12 +104,14 @@ test('真实新建镜像必须四级完整路径且CUDA一致',()=>{
   assert.throws(()=>normalizeConfig({...c,imagePath:['PyTorch','12.1']}),/四级完整/);
   assert.throws(()=>normalizeConfig({...c,imagePath:['PyTorch','2.1.0','3.10(ubuntu22.04)','12.8']}),/CUDA.*一致/);
 });
-test('页面解析：实例行的全部 ID 片段、复制中优先于“复制完成后”、主机号与可扩容容量的多种写法；不需要扩容时不看容量；数字只接受数字或十进制字符串',async()=>{
+test('页面解析：只读取正式实例 ID、复制中优先于“复制完成后”、主机号与可扩容容量的多种写法；不需要扩容时不看容量；数字只接受数字或十进制字符串',async()=>{
   const { parseInstanceRow, parseHostRow } = await import('../src/adapters/dom.mjs');
-  const row=parseInstanceRow('stablediffusion-webui1\nabcd1234-ef5678\n北京B区 / 922机\nRTX 4090 × 1\n运行中\n数据盘复制中 数据盘复制完成后才能写入');
-  assert.deepEqual(row.ids,['stablediffusion-webui1','abcd1234-ef5678']);assert.equal(row.copyComplete,false);assert.equal(row.progress,'数据盘复制中');assert.equal(row.hostNumber,'922机');
-  assert.equal(parseInstanceRow('abcd1234-ef5678\n数据盘复制完成').copyComplete,true);
-  assert.equal(parseInstanceRow('abcd1234-ef5678\n4090机器测试').hostNumber,'');
+  const { instanceRow } = await import('./fixtures/instance-row.mjs');
+  const wrap = (progress, host = '922机') => instanceRow({ 实例名称: 'stablediffusion-webui1', '实例 ID': 'abcd1234-ef5678', 主机: host, 配置: 'RTX 4090 × 1', 状态: '运行中', 数据盘状态: progress });
+  const row = parseInstanceRow(wrap('数据盘复制中 数据盘复制完成后才能写入'));
+  assert.equal(row.id,'abcd1234-ef5678');assert.equal(row.copyComplete,false);assert.equal(row.progress,'数据盘复制中');assert.equal(row.hostNumber,'922机');
+  assert.equal(parseInstanceRow(wrap('数据盘复制完成')).copyComplete,true);
+  assert.equal(parseInstanceRow(wrap('','4090机器测试')).hostNumber,'');
   const hostRow=cells=>parseHostRow({id:'h1',cells},'北京B区');
   assert.equal(hostRow(['北京B区 922机','RTX 4090','1/8','可扩容：1.5TB']).number,'922机');
   assert.equal(hostRow(['922机','可扩容：1.5TB']).expandableGB,1536);assert.equal(hostRow(['922机','可扩容：1,024GB']).expandableGB,1024);

@@ -1,17 +1,24 @@
-// 环境规划评测：对 eval/plan-cases.mjs 中的项目资料，分别运行“只用规则”与“规则 + 本机开源模型”，与人工标注比较。
-// 资料从 GitHub 现取并缓存在 .cache/plan-eval（不提交）；模型组调用评测者自己的 API（按服务商计费），不连接 AutoDL。
-// 用法：node scripts/eval-plan.mjs [--rules-only] [--model 模型ID] [--only id1,id2] [--refetch] [--out 文件名] [--rescore 已有结果文件]
+// 选卡评测：对 eval/plan-cases.mjs 的公开项目资料，比较三种做法与人工标注：
+//   rules   = 规则估算（没有 Key 时的结果，也是原来的做法）
+//   bare    = 直接把资料和需求交给 DeepSeek，让它判断每个型号能不能跑（不附知识库、不核验，相当于“只调接口”）
+//   advisor = 本项目的 AI 选卡：附上 GPU 知识库与型号目录，程序按知识库核验模型的结论
+// 资料从 GitHub 现取并缓存在 .cache/plan-eval（不提交）。模型组调用评测者自己的 DeepSeek API（按 DeepSeek 计费），不连接 AutoDL。
+// 用法：node scripts/eval-plan.mjs [--rules-only] [--groups bare,advisor] [--runs 3] [--model 模型ID] [--only id1,id2] [--refetch] [--out 文件名]
 import fs from 'node:fs';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { CASES } from '../eval/plan-cases.mjs';
-import { extractConstraints, mergeConstraints, planGpus, parseSpec, satisfies, formatSpec } from '../src/env-plan.mjs';
+import { extractConstraints, planGpus, parseSpec } from '../src/env-plan.mjs';
 import { AiAssistant, AI_PROVIDERS } from '../src/ai.mjs';
+import { medianSeconds } from './eval-stats.mjs';
+import { gpuKey } from '../src/matching.mjs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const args = process.argv.slice(2), flag = name => args.includes(name), value = name => args[args.indexOf(name) + 1];
 const rulesOnly = flag('--rules-only'), only = flag('--only') ? value('--only').split(',') : null;
+const groups = rulesOnly ? [] : (flag('--groups') ? value('--groups').split(',') : ['bare', 'advisor']).filter(g => ['bare', 'advisor'].includes(g));
+const runs = rulesOnly ? 0 : Math.max(1, Math.min(5, Number(flag('--runs') ? value('--runs') : 1) || 1));
 const cacheDir = path.join(root, '.cache', 'plan-eval'), outDir = path.join(root, 'eval');
 fs.mkdirSync(cacheDir, { recursive: true });
 
@@ -39,98 +46,76 @@ async function material(c) {
   }
   return { text: parts.join('\n\n'), sources };
 }
-// ---- 评分 ----
-const GRID = {
-  torch: ['1.7', '1.8', '1.9', '1.10', '1.11', '1.12', '1.13', '2.0', '2.1', '2.2', '2.3', '2.4', '2.5', '2.6', '2.7', '2.8', '2.9'].flatMap(v => [0, 1, 2, 3].map(p => v + '.' + p)),
-  python: ['3.6', '3.7', '3.8', '3.9', '3.10', '3.11', '3.12', '3.13'].flatMap(v => [0, 5, 12].map(p => v + '.' + p)),
-  cuda: ['10.2', '11.0', '11.1', '11.3', '11.4', '11.6', '11.7', '11.8', '12.1', '12.4', '12.6', '12.8', '13.0'],
-};
-function scoreVersion(field, expected, got) {
-  if (got?.ambiguous) return 'ambiguous';
-  if (!expected) return got ? 'spurious' : 'correct';
-  if (!got) return 'missed';
-  const want = GRID[field].filter(v => satisfies(v, parseSpec(expected))), have = GRID[field].filter(v => satisfies(v, got.spec));
-  if (want.length === have.length && want.every(v => have.includes(v))) return 'correct';
-  return have.length && have.every(v => want.includes(v)) ? 'stricter' : 'wrong';
-}
-function scoreVram(expected, got) {
-  if (got?.ambiguous) return 'ambiguous';
-  if (expected === null) return got ? 'spurious' : 'correct';
-  if (!got) return 'missed';
-  return Math.abs(got.value - expected) <= 0.5 ? 'correct' : 'wrong';
-}
-const show = (field, f) => !f ? '—' : f.ambiguous ? '多个候选' + (f.candidates ? '（' + f.candidates.join('、') + '）' : '') : field === 'vramGB' ? String(f.value) : formatSpec(f.spec);
-// 判定层：用 AutoDL 创建页实际出现的型号名，比较“按标注”与“按读出的条件”对每个型号的结论（不比较特性，标注不含特性）。
+// ---- 判定层：用 AutoDL 创建页实际出现的型号名，比较“按标注”与各组给出的结论 ----
 const NAMES = ['RTX 5090', 'RTX PRO 6000', 'A800-80GB-NVLink', 'RTX 4090D', 'RTX 4090', 'RTX 3080 Ti', 'H800', 'RTX 3090', 'RTX 3060', 'RTX A4000',
   'GTX 1080 Ti', 'H20-NVLink', 'V100-SXM2-32GB', 'RTX 2080 Ti', 'A100-PCIE-40GB', 'Tesla T4', 'TITAN Xp'];
-const CATALOG = { checkedAt: 1, regions: [{ region: '评测', models: NAMES.map(model => ({ model, available: 1, total: 1 })) }] };
+const CATALOG = { checkedAt: Date.now(), regions: [{ region: '北京B区', models: NAMES.map(model => ({ model, available: 1, total: 8, disabled: false })) }] };
 function truthConstraints(e) {
   const v = s => s ? { spec: parseSpec(s), source: 'label' } : null;
   return { framework: null, torch: v(e.torch), python: v(e.python), cuda: v(e.cuda), vramGB: e.vramGB === null ? null : { value: e.vramGB }, gpuCount: null, features: [], archList: null };
 }
-function decisions(truth, got) {
-  const verdict = c => Object.fromEntries(planGpus(CATALOG, { ...c, features: [] }).map(g => [g.model, g.status]));
-  const a = verdict(truth), b = verdict(got), allowed = s => s === 'ok' || s === 'warn'; // 需核对（含显存要求未知）不算放行
-  return { unsafe: NAMES.filter(n => !allowed(a[n]) && allowed(b[n])), overExcluded: NAMES.filter(n => allowed(a[n]) && !allowed(b[n])) };
+const allowed = s => s === 'ok' || s === 'warn';   // “需核对”（含显存要求未知）不算放行
+function grade(truth, verdicts) {
+  return { unsafe: NAMES.filter(n => !allowed(truth[n]) && allowed(verdicts[n])), overExcluded: NAMES.filter(n => allowed(truth[n]) && !allowed(verdicts[n])),
+    missing: NAMES.filter(n => !verdicts[n]) };
 }
-function grade(c, got) {
-  const fields = { torch: scoreVersion('torch', c.expected.torch, got.torch), python: scoreVersion('python', c.expected.python, got.python),
-    cuda: scoreVersion('cuda', c.expected.cuda, got.cuda), vramGB: scoreVram(c.expected.vramGB, got.vramGB) };
-  return { fields, values: Object.fromEntries(Object.keys(fields).map(k => [k, show(k, got[k])])), ...decisions(truthConstraints(c.expected), got) };
+// 标注只写了显存时，显存要求未知的例子会让所有型号都是“需核对”；这类例子不计“该放行未放行”，只看是否误放行。
+const truthVerdicts = c => Object.fromEntries(planGpus(CATALOG, truthConstraints(c.expected)).map(g => [g.model, g.status]));
+// ---- 直接问模型（对照组）：不附知识库，不核验 ----
+const BARE_PROMPT = ['你是 GPU 选型助手。用户要在 AutoDL 上租 GPU 运行一个项目。根据项目资料与用户需求，判断下面列出的每个型号能不能跑。',
+  '只输出一个 json 对象：{"gpus":[{"model":"型号名（照抄列表）","verdict":"ok|warn|check|no","reason":"一句话"}]}。ok 可用，warn 有风险，check 需核对，no 不满足。'].join('\n');
+async function bare(ai, c, text) {
+  const user = '用户需求：' + c.request + '\n型号：' + NAMES.join('、') + '\n项目资料：\n<<<\n' + text + '\n>>>';
+  const started = Date.now(), { content, meta } = await ai.runRaw([{ role: 'system', content: BARE_PROMPT }, { role: 'user', content: user }]);
+  const data = JSON.parse(String(content).slice(String(content).indexOf('{'), String(content).lastIndexOf('}') + 1));
+  const map = { ok: 'ok', warn: 'warn', check: 'check', no: 'excluded' }, out = {};
+  for (const g of Array.isArray(data.gpus) ? data.gpus : []) { const name = NAMES.find(n => gpuKey(n) === gpuKey(String(g.model || ''))); if (name && !out[name]) out[name] = map[g.verdict] || 'check'; }
+  return { verdicts: out, usage: meta.usage, elapsedMs: Date.now() - started };
+}
+async function advisor(ai, c, text) {
+  const started = Date.now(), out = await ai.advise({ request: c.request, projectText: text, gpuCount: 1, consent: true, skip: true }, CATALOG);
+  return { verdicts: Object.fromEntries(out.gpus.map(g => [g.model, g.verdict])), aiVerdicts: Object.fromEntries(out.gpus.map(g => [g.model, g.aiVerdict])),
+    changed: out.verification.changed, vramGB: out.vramNeed?.gb ?? null, recommendation: out.recommendation?.model || null, usage: out.meta.usage, elapsedMs: Date.now() - started };
 }
 // ---- 运行 ----
-// 模型组使用评测者自己的 API Key（只从环境变量读取，不写入结果文件）：
-//   AI_EVAL_API_KEY（必填）、AI_EVAL_PROVIDER（deepseek / dashscope / custom，默认 deepseek）、AI_EVAL_MODEL、AI_EVAL_BASE_URL（按需）
-let modelInfo = null;
+// 模型组使用评测者自己的 DeepSeek API Key（只从环境变量读取，不写入结果文件）：AI_EVAL_API_KEY（必填）、AI_EVAL_MODEL（默认 deepseek-flash）
 const ai = new AiAssistant({ data: {}, save() {} });
-if (!rulesOnly && !flag('--rescore')) {
-  const key = String(process.env.AI_EVAL_API_KEY || '').trim(), provider = process.env.AI_EVAL_PROVIDER || 'deepseek';
-  if (!key) { console.error('模型组需要你自己的 API Key：设置环境变量 AI_EVAL_API_KEY 后重试；只评测规则请加 --rules-only。'); process.exit(1); }
-  const preset = AI_PROVIDERS.find(p => p.id === provider);
-  if (!preset) { console.error('AI_EVAL_PROVIDER 只能是 ' + AI_PROVIDERS.map(p => p.id).join(' / ')); process.exit(1); }
+let modelInfo = null;
+if (groups.length) {
+  const key = String(process.env.AI_EVAL_API_KEY || '').trim();
+  if (!key) { console.error('模型组需要你自己的 DeepSeek API Key：设置环境变量 AI_EVAL_API_KEY 后重试；只评测规则请加 --rules-only。'); process.exit(1); }
   try {
-    ai.saveSettings({ enabled: true, provider, baseUrl: process.env.AI_EVAL_BASE_URL || preset.baseUrl, model: flag('--model') ? value('--model') : process.env.AI_EVAL_MODEL || preset.model,
-      timeoutSeconds: 120, maxTokens: 1024, rememberKey: false, apiKey: key });
+    ai.saveSettings({ enabled: true, provider: 'deepseek', baseUrl: AI_PROVIDERS[0].baseUrl, model: flag('--model') ? value('--model') : process.env.AI_EVAL_MODEL || AI_PROVIDERS[0].model,
+      timeoutSeconds: 180, maxTokens: 8192, rememberKey: false, apiKey: key });
   } catch (error) { console.error('模型设置无效：' + error.message); process.exit(1); }
-  const s = ai.publicState();
-  modelInfo = { provider: s.provider, model: s.model, baseUrl: s.baseUrl };
+  modelInfo = { provider: 'deepseek', model: ai.publicState().model, runs };
 }
 const results = [];
-// --rescore 文件名：不调用模型，用该结果文件中保存的模型输出（已通过引用核对的条目）按当前规则与判定代码重新评分。
-const rescore = flag('--rescore') ? JSON.parse(fs.readFileSync(path.join(outDir, path.basename(value('--rescore'))), 'utf8')) : null;
 for (const c of CASES.filter(c => !only || only.includes(c.id))) {
-  const { text, sources } = await material(c), input = c.request + '\n' + text;
-  const rules = extractConstraints(input, { request: c.request }), row = { id: c.id, synthetic: !!c.synthetic, request: c.request, expected: c.expected, basis: c.basis, sources, rules: grade(c, rules) };
-  const stored = rescore?.results.find(r => r.id === c.id)?.model;
-  if (stored && !stored.error) row.model = { ...stored, ...grade(c, mergeConstraints(rules, stored.accepted || [])) };
-  else if (stored) row.model = stored;
-  else if (!rulesOnly && !rescore) {
-    try {
-      const out = await ai.extract({ request: c.request, projectText: text });
-      row.model = { ...grade(c, mergeConstraints(rules, out.accepted)), accepted: out.accepted, rejected: out.rejected, elapsedMs: out.meta.elapsedMs, usage: out.meta.usage };
-    } catch (error) { row.model = { error: error.code + ' ' + error.message }; }
+  const { text, sources } = await material(c), truth = truthVerdicts(c);
+  const rules = Object.fromEntries(planGpus(CATALOG, extractConstraints(c.request + '\n' + text, { request: c.request })).map(g => [g.model, g.status]));
+  const row = { id: c.id, synthetic: !!c.synthetic, request: c.request, expected: c.expected, basis: c.basis, sources, truth, rules: { verdicts: rules, ...grade(truth, rules) } };
+  for (const group of groups) {
+    row[group] = [];
+    for (let i = 0; i < runs; i++) {
+      try { const out = await (group === 'bare' ? bare(ai, c, text) : advisor(ai, c, text)); row[group].push({ ...out, ...grade(truth, out.verdicts) }); }
+      catch (error) { row[group].push({ error: (error.code || 'ERROR') + ' ' + error.message }); }
+    }
   }
   results.push(row);
-  console.log(c.id.padEnd(20), 'rules', JSON.stringify(row.rules.fields), row.model ? 'model ' + JSON.stringify(row.model.fields || row.model.error) + ' ' + ((row.model.elapsedMs || 0) / 1000).toFixed(0) + 's' : '');
+  const brief = r => r.error ? r.error.slice(0, 40) : 'unsafe ' + r.unsafe.length + ' over ' + r.overExcluded.length;
+  console.log(c.id.padEnd(20), 'rules ' + brief(row.rules), ...groups.map(g => g + ' ' + row[g].map(brief).join(' / ')));
 }
 ai.close();
-// ---- 汇总 ----
-function summary(key) {
-  const rows = results.filter(r => r[key] && !r[key].error), out = { cases: rows.length, errors: results.filter(r => r[key]?.error).length };
-  for (const field of ['torch', 'python', 'cuda', 'vramGB']) {
-    const counts = {}, labeled = rows.filter(r => r.expected[field] !== null);
-    for (const r of rows) counts[r[key].fields[field]] = (counts[r[key].fields[field]] || 0) + 1;
-    // 只看标注了具体值的字段（排除“资料没写、读出也没写”这种容易的情况）
-    out[field] = { ...counts, labeled: labeled.length, labeledCorrect: labeled.filter(r => r[key].fields[field] === 'correct').length,
-      nullSpurious: rows.filter(r => r.expected[field] === null && r[key].fields[field] === 'spurious').length };
-  }
-  out.unsafe = rows.reduce((n, r) => n + r[key].unsafe.length, 0); out.overExcluded = rows.reduce((n, r) => n + r[key].overExcluded.length, 0);
-  out.casesWithUnsafe = rows.filter(r => r[key].unsafe.length).map(r => r.id);
-  return out;
+// ---- 汇总：误放行（标注为不满足或需核对、却给出可用/有风险）是最要紧的指标 ----
+function summary(list) {
+  const ok = list.filter(r => r && !r.error), sum = k => ok.reduce((n, r) => n + r[k].length, 0), tokens = ok.map(r => r.usage?.total_tokens).filter(Number.isFinite);
+  return { runs: list.length, errors: list.length - ok.length, unsafe: sum('unsafe'), overExcluded: sum('overExcluded'), missing: sum('missing'),
+    decisions: ok.length * NAMES.length, totalTokens: tokens.length ? tokens.reduce((a, b) => a + b, 0) : null,
+    medianSeconds: medianSeconds(ok) };
 }
-const tokens = results.map(r => r.model?.usage?.total_tokens).filter(Number.isFinite);
-const report = { generatedAt: new Date().toISOString(), node: process.version, model: rescore ? rescore.model ?? rescore.ollama ?? null : modelInfo,
-  ...(rescore ? { rescoredFrom: path.basename(value('--rescore')), originalGeneratedAt: rescore.originalGeneratedAt || rescore.generatedAt } : {}), totalTokens: tokens.length ? tokens.reduce((a, b) => a + b, 0) : null, gpuNames: NAMES, summary: { rules: summary('rules'), ...(rulesOnly && !rescore ? {} : { model: summary('model') }) }, results };
-const outName = flag('--out') ? value('--out') : rulesOnly ? 'plan-results-rules.json' : 'plan-results.json';
+const report = { generatedAt: new Date().toISOString(), node: process.version, model: modelInfo, gpuNames: NAMES,
+  summary: { rules: summary(results.map(r => r.rules)), ...Object.fromEntries(groups.map(g => [g, summary(results.flatMap(r => r[g]))])) }, results };
+const outName = flag('--out') ? value('--out') : rulesOnly ? 'select-results-rules.json' : 'select-results.json';
 fs.writeFileSync(path.join(outDir, path.basename(outName)), JSON.stringify(report, null, 2) + '\n');
 console.log(JSON.stringify(report.summary, null, 1));

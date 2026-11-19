@@ -24,7 +24,7 @@ export class Store {
           if (t.operation && !['intent','click_started','accepted'].includes(t.operation.stage)) throw new Error('operation');
         }
         if (this.data.notifications.some(n => !n || typeof n.key !== 'string' || !n.deliveries || typeof n.deliveries !== 'object')) throw new Error('notification');
-      } catch { fail('STATE_CORRUPT', '任务状态文件损坏，已停止启动以防重复创建；请保留 .runtime/state.json 并核对 AutoDL 实例'); }
+      } catch { fail('STATE_CORRUPT', '任务状态文件损坏，已停止启动以防重复创建。请保留运行目录中的 state.json 并核对 AutoDL 实例'); }
     } else this.data = { version: 1, tasks: [], notifications: [], settings: {}, createdAt: this.clock() };
     // 将旧版本已记住的明文凭据迁移为系统加密；无权限时停止，绝不明文降级。
     let changed=this.secretStorage.restore(this.data);
@@ -74,17 +74,41 @@ export class Store {
     }
     return task;
   }
-  patch(task, patch) { Object.assign(task, patch, { updatedAt: this.clock() }); this.save(); }
+  patch(task, patch) {
+    const previous = { ...task };
+    Object.assign(task, patch, { updatedAt: this.clock() });
+    try { this.save(); }
+    catch (error) {
+      for (const key of Object.keys(patch)) if (!Object.hasOwn(previous, key)) delete task[key];
+      Object.assign(task, previous);
+      throw error;
+    }
+  }
+  patchData(patch) {
+    const previous = this.data;
+    this.data = { ...previous, ...patch };
+    try { this.save(); }
+    catch (error) { this.data = previous; throw error; }
+  }
+  markNotificationsRead() {
+    const unread = this.data.notifications.filter(n => !n.read);
+    if (!unread.length) return;
+    const previous = unread.map(n => n.read);
+    unread.forEach(n => n.read = true);
+    try { this.save(); }
+    catch (error) { unread.forEach((n, i) => n.read = previous[i]); throw error; }
+  }
   log(task, level, message, details) {
-    task.logs.push({ at: this.clock(), level, message, ...(details ? { details } : {}) });
-    task.logs = task.logs.slice(-200); task.updatedAt = this.clock(); this.save();
+    const entry = { at: this.clock(), level, message, ...(details ? { details } : {}) };
+    this.patch(task, { logs: [...task.logs.slice(-199), entry] });
   }
   enqueueNotification(task, event, message) {
     const key = `${task.id}:${task.notifyEpoch || 0}:${event}`;
     if (this.data.notifications.some(n => n.key === key)) return;
     this.data.notifications.push({ id: randomUUID(), key, taskId: task.id, event, name: task.config.name,
       message, at: this.clock(), deliveries: {}, attempts: 0, nextAttemptAt: this.clock(), read: false });
-    this.save();
+    try { this.save(); }
+    catch (error) { this.data.notifications.pop(); throw error; }
   }
   publicState() {
     return {

@@ -147,7 +147,7 @@ test('网络访问拒绝显示中文处理指引，保留浏览器且不回显�
   f.a.page = f.tab; f.setUrl('about:blank');
   f.tab.goto = async () => { throw Error('page.goto: net::ERR_NETWORK_ACCESS_DENIED at https://example.invalid/?token=synthetic-private\n\x1b[2mCall log: navigating\x1b[22m'); };
   await assert.rejects(f.a.login(), error => error.code === 'BROWSER_NETWORK_DENIED'
-    && error.status === 503 && /退出旧服务/.test(error.message) && !/page\.goto|Call log|synthetic-private|\x1b/.test(error.message));
+    && error.status === 503 && /Ctrl\+C.*正常停止/.test(error.message) && !/page\.goto|Call log|synthetic-private|\x1b/.test(error.message));
   assert.equal(f.a.sessionStatus().state, 'network_blocked');
   assert.equal(f.a.sessionStatus().browserOpen, true);
   assert.equal(f.events.some(event => event[0] === 'close'), false);

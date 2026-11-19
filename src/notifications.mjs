@@ -19,7 +19,7 @@ async function receipt(response, limit = 16384) {
 }
 export class Notifier {
   constructor(store, { fetchImpl = fetch, clock = () => Date.now() } = {}) {
-    this.store = store; this.fetch = fetchImpl; this.clock = clock; this.busy = false; this.stopping = false;
+    this.store = store; this.fetch = fetchImpl; this.clock = clock; this.busy = false; this.stopping = false; this.receiptDirty = false;
   }
   async stop() {
     this.stopping = true;
@@ -29,29 +29,44 @@ export class Notifier {
     if (this.busy || this.stopping) return;
     this.busy = true;
     try {
-      const settings = this.store.data.settings || {};
+      if (this.receiptDirty) this.saveReceipt();
       for (const n of this.store.data.notifications) {
         if (this.stopping) break;
         if(this.store.tasks().some(t=>t.id===n.taskId && t.config.provider!=='autodl')) continue;
-        n.deliveries ||= {};
         for (const channel of CHANNELS) {
-          const previous = n.deliveries[channel] || {};
+          if (this.stopping) break;
+          const settings = this.store.data.settings || {};
+          const previous = n.deliveries?.[channel] || {};
           const attempts = previous.attempts ?? (previous.ok === false ? n.attempts || 0 : 0);
           const now = this.clock();
-          if (!settings[`${channel}Enabled`] || previous.ok || attempts >= 5 || (previous.nextAttemptAt || 0) > now) continue;
+          if (!settings[`${channel}Enabled`] || previous.ok || previous.pending || attempts >= 5 || (previous.nextAttemptAt || 0) > now) continue;
+          const previousLimit = this.store.data.deliveryState;
+          let nextLimit = previousLimit;
           if (channel === 'wechat') {
-            const limit = this.store.data.deliveryState ||= {};
-            limit.wechatAttempts = (limit.wechatAttempts || []).filter(at => at > now - 86400000);
+            const recent = (previousLimit?.wechatAttempts || []).filter(at => at > now - 86400000);
             // 比官方限额更保守：请求间隔15秒，滚动24小时最多50次；跨重启保留。
-            if ((limit.wechatNextAt || 0) > now || limit.wechatAttempts.length >= 50) continue;
-            limit.wechatNextAt = now + 15000; limit.wechatAttempts.push(now);
+            if ((previousLimit?.wechatNextAt || 0) > now || recent.length >= 50) continue;
+            nextLimit = { ...previousLimit, wechatNextAt: now + 15000, wechatAttempts: [...recent, now] };
           }
           const delivery = { ok: false, attempts: attempts + 1, at: now,
             nextAttemptAt: now + Math.min(300000, 15000 * 2 ** attempts), pending: true };
-          n.deliveries[channel] = delivery;
+          const previousNotification = { ...n };
+          n.deliveries = { ...n.deliveries, [channel]: delivery };
           n.attempts = (n.attempts || 0) + 1;
           n.nextAttemptAt = delivery.nextAttemptAt;
-          this.store.save(); // 发送前先持久化尝试与限速记录。
+          if (nextLimit !== previousLimit) this.store.data.deliveryState = nextLimit;
+          try { this.store.save(); } // 发送前先持久化尝试与限速记录。
+          catch (error) {
+            for (const key of ['deliveries', 'attempts', 'nextAttemptAt']) {
+              if (Object.hasOwn(previousNotification, key)) n[key] = previousNotification[key];
+              else delete n[key];
+            }
+            if (nextLimit !== previousLimit) {
+              if (previousLimit === undefined) delete this.store.data.deliveryState;
+              else this.store.data.deliveryState = previousLimit;
+            }
+            throw error;
+          }
           try {
             let response;
             if (channel === 'webhook') response = await this.fetch(settings.webhookUrl, {
@@ -77,9 +92,15 @@ export class Notifier {
             const message = secrets.reduce((text, secret) => text.split(secret).join('[已隐藏]'), String(error.message || error));
             Object.assign(delivery, { ok: false, at: this.clock(), pending: false, error: redact(message) });
           }
-          this.store.save();
+          this.receiptDirty = true;
+          this.saveReceipt();
         }
       }
     } finally { this.busy = false; }
+  }
+  saveReceipt() {
+    // 重启后仍是 pending 的投递结果未知。当前进程如果拿到回执，只补存回执。
+    this.store.save();
+    this.receiptDirty = false;
   }
 }

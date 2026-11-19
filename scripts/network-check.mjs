@@ -1,5 +1,6 @@
 import { chromium } from 'playwright';
 import { AutoDLBrowserAdapter } from '../src/adapters/autodl.mjs';
+import { npmCommand } from '../src/server.mjs';
 import { isNetworkAccessDenied } from '../src/adapters/autodl-session.mjs';
 
 // 只访问公共首页；临时无痕浏览器，不启动服务、不读 .runtime、不使用账号。
@@ -36,6 +37,6 @@ for (const result of results) {
   failed ||= !value.ok;
 }
 console.log(failed
-  ? '若由受限工具或沙箱启动，请在普通 PowerShell 中运行 npm.cmd run diagnose:network 作对照；不要关闭全局防火墙或绕过组织策略。'
+  ? `若由受限工具或沙箱启动，请在系统终端运行 ${npmCommand} run diagnose:network 作对照。请保留防火墙和组织策略。`
   : '公共网络可达。此结果不代表已经登录 AutoDL，请在监测台手动打开登录并核验。');
 process.exitCode = failed ? 1 : 0;

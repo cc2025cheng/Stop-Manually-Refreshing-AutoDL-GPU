@@ -68,45 +68,66 @@ try {
 
   // 旧后台缺少替换协议时仅展示原因和正常重启说明，不先取消旧任务。
   legacyConflict=true;await page.evaluate(()=>refresh());await page.locator('#submit-task').click();await dialog.waitFor({state:'visible'});
-  assert.match(await page.locator('#conflict-help').textContent(),/旧版任务接口/);assert.match(await page.locator('#conflict-help').textContent(),/npm\.cmd start/);
+  assert.match(await page.locator('#conflict-help').textContent(),/旧版任务接口/);assert.match(await page.locator('#conflict-help').textContent(),/核对任务状态.*Ctrl\+C 正常停止/);
   assert.equal(await page.locator('#replace-task').isHidden(),true);await page.locator('#conflict-close').click();
   assert.equal(await field('pollSeconds').inputValue(),'1');assert.equal(app.store.tasks().length,2);
-  // 已停止的不明提交：详情页可重新核对实例列表；合成列表没有新增实例时清除记录，之后可按当前配置新建。
+  // 已停止的不明提交：详情页可重新核对实例列表；合成列表没有新增实例时保留记录，继续防止重复创建。
   legacyConflict=false;app.store.patch(next,{operation:{...next.operation,at:Date.now()-3*60000,baselineIds:[]}});await page.evaluate(()=>refresh());
   await page.locator(`[data-detail="${next.id}"]`).click();await page.locator('#task-dialog').waitFor({state:'visible'});
   assert.equal(await page.locator('#attach-form').count(),1);const recheck=page.locator('#detail-content [data-command="recheck"]');assert.equal(await recheck.count(),1);
   page.once('dialog',confirmDialog=>void confirmDialog.accept());await recheck.click();
-  await page.waitForFunction(()=>document.querySelector('#toast').textContent.includes('已清除此次提交记录'));
-  assert.equal(next.operation,null);assert.equal(next.state,'cancelled');assert.ok(next.logs.some(l=>/重新核对/.test(l.message)));
+  await page.waitForFunction(()=>document.querySelector('#toast').textContent.includes('已保留提交记录'));
+  assert.equal(next.operation.stage,'click_started');assert.equal(next.state,'cancelled');assert.ok(next.logs.some(l=>/重新核对/.test(l.message)));
   await page.locator('#close-dialog').click();await page.locator('#submit-task').click();
-  await page.waitForFunction(()=>document.querySelector('#task-count').textContent==='3');assert.equal(app.store.tasks().length,3);assert.equal(app.store.tasks()[0].operation,null);
+  await dialog.waitFor({state:'visible'});assert.equal(app.store.tasks().length,2);assert.equal(await page.locator('#replace-task').isHidden(),true);await page.locator('#conflict-close').click();
+  // 已受理不等于已绑定：两处入口都不得把未绑定提交当成可恢复监测。
+  const resume=page.locator(`[data-command="resume"][data-id="${next.id}"]`);
+  app.store.patch(next,{state:'attention',operation:{...next.operation,stage:'accepted',receipt:{acceptedAt:Date.now()}}});
+  await page.evaluate(()=>refresh());
+  await page.locator(`[data-detail="${next.id}"]`).click();
+  await page.locator('#attach-form').waitFor({state:'visible'});
+  assert.equal(await recheck.count(),1);assert.equal(await resume.count(),0);
+  await page.locator('#close-dialog').click();
+  app.store.patch(next,{state:'reconciling',operation:{...next.operation,receipt:{...next.operation.receipt,instanceId:'synthetic-bound-target'}}});
+  await page.evaluate(()=>refresh());
+  await page.locator(`[data-detail="${next.id}"]`).click();
+  await page.locator('#detail-content [data-command="resume"]').waitFor({state:'visible'});
+  assert.equal(await resume.count(),2);assert.equal(await resume.first().textContent(),'继续核验');
+  assert.equal(await page.locator('#attach-form').count(),0);assert.equal(await recheck.count(),0);
+  await page.locator('#detail-content [data-command="resume"]').click();
+  await page.waitForFunction(()=>document.querySelector('#detail-state').textContent.includes('验证实例与数据'));
+  assert.equal(next.operation.receipt.instanceId,'synthetic-bound-target');assert.equal(next.state,'verifying');
+  await page.locator('#close-dialog').click();
   // 任务队列：两栏布局下与左侧表单底部对齐，任务多时在队列内部滚动；可以收起，刷新页面后保持。
   await page.setViewportSize({width:1440,height:1080});
   for(let i=0;i<10;i++){const extra=app.store.create(normalizeConfig(configInput({name:'合成队列任务 '+(i+1)})));app.store.patch(extra,{state:'cancelled',lastScan:{at:Date.now(),count:10,summary:'合成扫描摘要：北京B区（1 页，已到末页），用于验证队列滚动'}});}
-  await page.waitForFunction(()=>document.querySelector('#task-count').textContent==='13');
+  await page.waitForFunction(()=>document.querySelector('#task-count').textContent==='12');
   const queue=await page.evaluate(()=>{const list=document.querySelector('#tasks'),panel=document.querySelector('#queue-panel'),composer=document.querySelector('.composer'),column=document.querySelector('.task-column');
     return {scrolls:list.scrollHeight>list.clientHeight+10,columnBottom:column.getBoundingClientRect().bottom,composerBottom:composer.getBoundingClientRect().bottom,panelHeight:panel.getBoundingClientRect().height};});
   assert.equal(queue.scrolls,true);assert.ok(Math.abs(queue.columnBottom-queue.composerBottom)<=2,JSON.stringify(queue));assert.ok(queue.panelHeight>=390,JSON.stringify(queue));
   await page.locator('#toggle-queue').click();
   assert.equal(await page.locator('#tasks').isHidden(),true);const folded=(await page.locator('#queue-summary').textContent()).match(/已收起：进行中 (\d+) 个，需要处理 (\d+) 个，其余 (\d+) 个/);
-  assert.ok(folded&&Number(folded[1])+Number(folded[2])+Number(folded[3])===13,String(folded));
-  await page.reload();await page.waitForFunction(()=>document.querySelector('#task-count').textContent==='13');
+  assert.ok(folded&&Number(folded[1])+Number(folded[2])+Number(folded[3])===12,String(folded));
+   await page.reload();await page.waitForFunction(()=>document.querySelector('#task-count').textContent==='12');
   assert.equal(await page.locator('#tasks').isHidden(),true);assert.equal(await page.locator('#toggle-queue').textContent(),'展开');
   await page.locator('#toggle-queue').click();assert.equal(await page.locator('#tasks').isVisible(),true);
   // 详情日志：往下翻看旧日志时，每2秒的刷新和新增日志都不会把它弹回最上面。
   const logged=app.store.tasks()[0];app.store.patch(logged,{logs:Array.from({length:60},(_,i)=>({at:Date.now()-(60-i)*1000,level:'info',message:'合成日志第 '+(i+1)+' 条：用于验证滚动位置在刷新后保持不变'}))});
-  await page.waitForTimeout(2300);await page.locator('[data-detail="'+logged.id+'"]').click();await page.locator('#task-dialog').waitFor({state:'visible'});
+  await page.locator('[data-detail="'+logged.id+'"]').click();
+  await page.waitForFunction(() => document.querySelectorAll('#detail-content .log-list .log').length === 60);
   const topKey=()=>page.evaluate(()=>{const list=document.querySelector('#detail-content .log-list'),box=list.getBoundingClientRect();
     return {scrollTop:list.scrollTop,key:[...list.querySelectorAll('.log')].find(el=>el.getBoundingClientRect().bottom>box.top+1)?.dataset.key};});
   await page.evaluate(()=>{document.querySelector('#detail-content .log-list').scrollTop=400;});
   const before=await topKey();assert.ok(before.scrollTop>=300,JSON.stringify(before));
   app.store.log(logged,'info','合成：新增的一条日志');
   await page.waitForFunction(()=>document.querySelector('#detail-content .log-list .log span')?.textContent==='合成：新增的一条日志');
-  await page.waitForTimeout(2300);const after=await topKey();
+  const firstRefresh = await page.evaluate(() => appState.now);
+  await page.waitForFunction(previous => appState.now > previous, firstRefresh);
+  const after = await topKey();
   assert.equal(after.key,before.key,JSON.stringify({before,after}));assert.ok(after.scrollTop>=before.scrollTop,JSON.stringify({before,after}));
   await page.locator('#close-dialog').click();
   assert.equal(app.store.data.notifications.length,0);assert.equal(forbiddenCalls,0);assert.deepEqual(blocked,[]);assert.deepEqual(errors,[]);
-  console.log('任务界面通过：旧 CUDA 错误定位、当前表单保留、查看日志、显式重建、提交保护、旧后台提示、已停止不明提交的重新核对与清除后新建、320～1440px 弹窗布局；任务队列与左侧表单底部对齐并在内部滚动、收起后刷新仍保持；详情日志往下翻时刷新与新增日志不会弹回最上面；无云端操作或通知。');
+   console.log('任务界面回归通过，覆盖显式重建、不明提交重新核对后保留记录并阻止重复创建、旧后台提示、队列和日志的刷新恢复，以及 320～1440px 布局。使用隔离会话和合成任务。');
 } finally {
   await browser?.close();await app?.close();const target=path.resolve(dir);
   assert.equal(path.dirname(target),path.resolve(os.tmpdir()));assert.ok(path.basename(target).startsWith('autodl-tasks-ui-isolated-'));fs.rmSync(target,{recursive:true,force:true});

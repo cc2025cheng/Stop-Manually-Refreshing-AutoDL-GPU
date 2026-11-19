@@ -10,9 +10,10 @@ export async function syntheticImageOptions(prefix=[]) {
   return {prefix,level:prefix.length,options:[...new Set(matches.map(parts=>parts[prefix.length]))].filter(Boolean).map(label=>({label,disabled:false})),source:'隔离合成镜像菜单',checkedAt:Date.now()};
 }
 export async function selectSyntheticImage(page, parts=SYNTHETIC_IMAGES[0]) {
-  await page.locator('#sync-images').click();
   for(const [i,id] of ['#image-framework','#image-version','#image-python','#image-cuda'].entries()) {
-    await page.waitForFunction(([selector,value])=>{const select=document.querySelector(selector);return !select.disabled&&[...select.options].some(option=>option.value===value);},[id,parts[i]]);
-    await page.locator(id).selectOption(parts[i]);
+    const available=await page.locator(id).evaluate((select,value)=>!select.disabled&&[...select.options].some(option=>option.value===value&&!option.disabled),parts[i]);
+    if(!available)await page.locator('#sync-images').click();
+    await page.waitForFunction(([selector,value])=>{const select=document.querySelector(selector);return !select.disabled&&[...select.options].some(option=>option.value===value&&!option.disabled);},[id,parts[i]]);
+    if(await page.locator(id).inputValue()!==parts[i])await page.locator(id).selectOption(parts[i]);
   }
 }

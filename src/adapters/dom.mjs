@@ -3,12 +3,12 @@ import { gpuKey } from '../matching.mjs';
 const number = value => value == null ? null : Number(value);
 // 保留完整型号及显存/接口后缀，不把 A100 80GB、4090D 等降级为基础型号。
 const knownGpuLine = /^(?:(?:NVIDIA|Tesla|GeForce|Quadro)\s+)*(?:(?:RTX|GTX)\s*(?:PRO\s*)?[A-Z]?\d{3,5}|TITAN(?:\s+[XVZ])?|vGPU(?:\s*[-_]?\s*\d+)?|[ABHVLTP]\d{1,4})[A-Z0-9 .+()（）/_-]*$/i;
-const knownGpuSuffix = new RegExp('(?:^|\\s)(' + knownGpuLine.source.slice(1, -1) + ')$', 'i');
 const sameModel = (actual, expected) => typeof expected === 'string' && !!expected && gpuKey(actual) === gpuKey(expected);
 function uniqueModel(models) {
   const unique = new Map(models.map(model => [gpuKey(model), model]));
   return unique.size === 1 ? [...unique.values()][0] : '';
 }
+export const isGpuModelLabel = text => knownGpuLine.test(text);
 export function parseGpuStockLabel(text) {
   // 只剥离末尾完整库存 (空闲/总数)，型号本身的 (48GB) 等括号必须保留。
   const match = String(text || '').trim().match(/^(.+?)\s*[(（]\s*(\d+)\s*\/\s*(\d+)\s*[)）]\s*$/);
@@ -35,32 +35,76 @@ export function parseHostRow(raw, region, expectedModel = '') {
     driver: driver?.[1] || '', maxCuda: cuda?.[1] || '', price: price ? number(price[1]) : null,
     disabled: raw.disabled === true };
 }
-export function parseInstanceRow(text, expectedModel = '') {
-  // ids：行中所有形如实例 ID 的片段。实例名称或备注也可能长这样，对账时用全部片段判断是否为新实例，不只看第一个。
-  const ids = [...new Set([...text.matchAll(/\b[a-z0-9]{8,24}-[a-z0-9]{6,24}\b/gi)].map(m => m[0]))];
-  const id = ids[0];
+const INSTANCE_ID = '[a-z0-9]{8,24}-[a-z0-9]{6,24}';
+const EXACT_ID = new RegExp('^' + INSTANCE_ID + '$', 'i');
+const LABELLED_ID = new RegExp('^实例\\s*ID\\s*[:：]?\\s*(' + INSTANCE_ID + ')$', 'i');
+const INSTANCE_INFO = /^(?:实例|容器|实例信息|容器实例|实例\s*ID|ID)$/i;
+const CUSTOM_COLUMN = /备注|名称|操作|标签|别名|描述/;
+// AutoDL 实例列表（2026-11-19 公开前端）把“实例ID /名称”放在同一列，依次是：“地区 / 主机”、可能的下架提示、实例 ID、用户填写的名称（或“设置名称”按钮）。
+// 名称排在 ID 之后，所以只取这一格里第一条形如实例 ID 的行；名称和提示不当作 ID、地区、状态或型号。
+const COMBINED_IDENTITY = /^实例ID[/／]名称$/i;
+// 合并列首行是“地区 / 主机”（地区不限于本项目支持的 6 个）；ID 之前可能还有下架提示（“租期截止 即将释放”“3日后下架”）。
+const LOCATION_LINE = /^[\p{L}\p{N}]{1,16}区(?:\s*[/／·]\s*[\p{L}\p{N}_-]{1,24})?$/u;
+const DEADLINE_LINE = /^(?:租期截止\s*即将释放|.{1,20}后下架)$/;
+// 克隆后复制数据盘时，“状态”列显示“正在拷贝数据盘”。
+const COPYING_LINE = /^(?:正在(?:拷贝|复制)数据盘|数据盘(?:拷贝|复制)中)$/;
+const REGION_DETAILS = new RegExp('^(' + REGIONS.join('|') + ')(?:\\s*[/／·]?\\s*([\\dA-Z]+机))?(?:\\s+(' + INSTANCE_ID + '))?$', 'i');
+const HOST_NUMBER = /^[\dA-Z]+机$/i;
+const GPU_DETAILS = /^(?:GPU\s*[:：]\s*)?(.+?)\s*[×xX*]\s*(\d+)\s*卡?$/;
+const STATUS_LINE = /^(?:状态\s*[:：]\s*)?(已关机|关机中|运行中|已开机|开机中|无卡模式|无卡开机|数据盘|克隆中|创建中|创建失败|开机失败|克隆失败)(?=$|[\s（(，、]|复制|拷贝)/;
+const DISK_COLUMN = /^数据盘(?:状态|复制状态|复制进度|拷贝状态|拷贝进度)?$/;
+const INLINE_DISK_STATUS = /^数据盘\s*(?:复制|拷贝)\s*[:：]?\s*(.*)$/;
+function field(cells, header, read) {
+  return cells.filter(cell => header.test(cell.header)).flatMap(cell => cell.text.split(/\r?\n/).map(line => read(line.trim())).filter(Boolean));
+}
+const only = list => new Set(list).size === 1 ? list[0] : null;
+const cellLines = cell => String(cell.text ?? '').split(/\r?\n/).map(line => line.trim()).filter(Boolean);
+export function parseInstanceRow({ cells = [] } = {}, expectedModel = '') {
+  // 列标题由表格结构取得。用户可编辑列的文字不能充当状态、地区、配置或实例 ID。
+  const safe = cells.filter(cell => !CUSTOM_COLUMN.test(cell.header));
+  const identities = field(safe, /^(?:实例\s*ID|ID)$/i, line => LABELLED_ID.exec(line)?.[1] || (EXACT_ID.test(line) ? line : null));
+  const structured = field(safe, INSTANCE_INFO, line => LABELLED_ID.exec(line)?.[1] || REGION_DETAILS.exec(line)?.[3]);
+  const plain = field(safe, INSTANCE_INFO, line => EXACT_ID.test(line) ? line : null);
+  const combined = cells.filter(cell => COMBINED_IDENTITY.test(String(cell.header ?? '').replace(/\s+/g, '')));
+  // 合并列：跳过首行“地区 / 主机”和下架提示后，下一行必须正好是实例 ID；否则不认（名称在 ID 之后，不能顶替 ID）。
+  const combinedIds = combined.map(cell => cellLines(cell).filter((line, index) => !(index === 0 && LOCATION_LINE.test(line)) && !DEADLINE_LINE.test(line))[0])
+    .filter(line => EXACT_ID.test(line || ''));
+  const formal = [...identities, ...structured, ...combinedIds];
+  const id = only(formal.length ? formal : plain);
   if (!id) return null;
+  const locations = field(safe, /^(?:实例|容器|实例信息|容器实例|地区|地域|机房|区域|主机|主机信息)$/,
+    line => REGION_DETAILS.exec(line) || (HOST_NUMBER.test(line) ? [line, null, line] : null))
+    // 合并列只看第一行的“地区 / 主机”。
+    .concat(combined.flatMap(cell => { const match = REGION_DETAILS.exec(cellLines(cell)[0] || ''); return match ? [match] : []; }));
   const gpuEvidence = new Map();
-  for (const line of text.split(/\r?\n|\t/)) {
-    for (const count of line.matchAll(/[×xX*]\s*(\d+)(?![\d.])/g)) {
-      const prefix = line.slice(0, count.index).trim();
-      // 未知系列只接受独立型号行。已知系列可兼容表格 innerText 的同行字段。
-      const model = sameModel(prefix, expectedModel) ? prefix : prefix.match(knownGpuSuffix)?.[1]?.trim();
-      if (model) gpuEvidence.set(gpuKey(model) + ':' + count[1], { model, count: Number(count[1]) });
-    }
+  for (const line of field(safe, /^(?:实例|实例信息|配置|实例配置|GPU(?:\s*配置|\s*型号)?|规格|规格详情|资源配置|硬件配置)$/i, value => value)) {
+    const gpu = GPU_DETAILS.exec(line);
+    if (gpu && (sameModel(gpu[1], expectedModel) || knownGpuLine.test(gpu[1])))
+      gpuEvidence.set(gpuKey(gpu[1]) + ':' + gpu[2], { model: gpu[1].trim(), count: Number(gpu[2]) });
   }
-  const gpu = gpuEvidence.size === 1 ? [...gpuEvidence.values()][0] : null;
-  const copying = /数据盘\s*(?:复制|拷贝)[中进]/.test(text);
-  return { id, ids, region: REGIONS.find(r => text.includes(r)) || '', gpuModel: gpu?.model || '',
-    gpuCount: gpu?.count ?? null, hostNumber: text.match(/\b[\dA-Z]+机(?![一-龥])/)?.[0] || text.match(/[\dA-Z]+机(?![一-龥])/)?.[0] || '',
-    stopped: /已关机/.test(text), running: /(?:运行中|已开机)/.test(text) && !/(?:无卡模式|无卡开机|关机中|开机中)/.test(text),
-    copyFailed: /数据盘[\s\S]{0,12}(?:复制|拷贝)[\s\S]{0,8}失败/.test(text),
-    // 复制中优先：同一行既有“复制中”又有“复制完成后才能写入”之类的提示时，不算完成。
-    copyComplete: !copying && /数据盘\s*(?:复制|拷贝)\s*(?:已)?(?:成功|完成)(?![后前时])/.test(text),
-    failed: /(?:创建失败|开机失败|克隆失败)/.test(text),
-    progress: copying ? '数据盘复制中' : /克隆中|创建中/.test(text) ? '系统盘克隆/创建中' : '',
-    releaseDays: (() => { const m = text.match(/(\d+)\s*天[^\n]{0,24}后(?:释放|删除)/); return m ? Number(m[1]) : null; })(),
-  };
+  const gpu = gpuEvidence.size === 1 ? gpuEvidence.values().next().value : null;
+  const stateLines = field(safe, /^(?:状态|实例状态|运行状态|进度|数据盘(?:状态|复制状态|复制进度)?|实例状态\/进度)$/,
+    line => STATUS_LINE.test(line) ? line.replace(/^状态\s*[:：]\s*/, '') : null);
+  const state = stateLines.join('\n');
+  const runStates = stateLines.map(line => STATUS_LINE.exec(line)?.[1]).filter(value => /^(?:已关机|关机中|运行中|已开机|开机中|无卡模式|无卡开机)$/.test(value));
+  const diskStatuses = [
+    ...stateLines.map(line => INLINE_DISK_STATUS.exec(line)?.[1]).filter(Boolean),
+    ...field(safe, DISK_COLUMN, line => INLINE_DISK_STATUS.exec(line)?.[1] ?? line),
+  ];
+  const copyingNow = field(safe, /^(?:状态|实例状态|运行状态|进度|实例状态\/进度)$/, line => COPYING_LINE.test(line) ? line : null).length > 0;
+  const copying = copyingNow || diskStatuses.some(line => /^(?:复制中|拷贝中|中|进行中|进度|完成度|未完成)/.test(line)
+    || [...line.matchAll(/(\d+(?:\.\d+)?)\s*[%％]/g)].some(match => Number(match[1]) !== 100));
+  const failed = /(?:创建失败|开机失败|克隆失败)/.test(state);
+  const copyFailed = diskStatuses.some(line => /^(?:已)?失败(?:$|[\s（(：:，。])/.test(line));
+  const copyComplete = !copying && !copyFailed && diskStatuses.some(line => /^(?:已)?(?:成功|完成)[。！!]?$/.test(line));
+  const release = field(safe, /^(?:状态|实例状态|到期时间|释放时间|释放时间\/停机时间|剩余时间|自动释放)$/, line => line.match(/(\d+)\s*天.*后释放/)?.[1]);
+  return { id, region: only(locations.map(m => m[1]).filter(Boolean)) || '', gpuModel: gpu?.model || '',
+    gpuCount: gpu?.count ?? null, hostNumber: only(locations.map(m => m[2]).filter(Boolean)) || '',
+    stopped: runStates.length > 0 && runStates.every(value => value === '已关机') && !failed && !/创建中|克隆中/.test(state),
+    running: runStates.length > 0 && runStates.every(value => /^(?:运行中|已开机)$/.test(value)) && !/(?:无卡模式|无卡开机|关机中|开机中)/.test(state),
+    copyFailed, copyComplete, failed,
+    progress: copying ? '数据盘复制中' : /克隆中|创建中/.test(state) ? '系统盘克隆/创建中' : '',
+    releaseDays: release.length ? Number(release[0]) : null };
 }
 export function parseQuoteText(text) {
   const hour = text.match(/配置费用\s*[：:]\s*[￥¥]\s*([\d.]+)\s*\/\s*时/);

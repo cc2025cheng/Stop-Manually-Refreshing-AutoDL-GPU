@@ -1,6 +1,27 @@
-# 环境与选卡规划评测
+# 选卡评测
 
-日期：2026-10-30。评测脚本 `scripts/eval-plan.mjs`，用例 `eval/plan-cases.mjs`，原始结果 `eval/plan-results-*.json`。
+## 当前：AI 选卡三组对比（2026-11-17，模型组待运行）
+
+AI 选卡改为由 DeepSeek 判断、程序按 GPU 知识库核验（见 [docs/AI_ASSISTANT.md](../docs/AI_ASSISTANT.md)）。评测改为直接比较“对每个型号的结论”，同一组用例、同一份标注：
+
+| 组 | 做法 |
+| --- | --- |
+| rules | 规则估算（没有 Key 时的结果，也是原来的做法） |
+| bare | 直接把资料和需求交给 DeepSeek，让它判断每个型号能不能跑；不附知识库、不核验，相当于“只调接口” |
+| advisor | 本项目的 AI 选卡：附 GPU 知识库与型号目录，程序核验模型的结论；评测时跳过追问，让模型写明假设 |
+
+- 判定层：用 AutoDL 创建页实际出现的 17 个型号名，按标注求出每个型号的“应有结论”，与各组给出的结论比较（17 × 13 = 221 个判断）。
+- **误放行**：标注为不满足或需核对，却被判为可用或有风险。这会让用户租到跑不起来的卡，是最要紧的指标。
+- **该放行未放行**：标注为可用或有风险，却被判为不满足或需核对。
+- 模型组每个用例可跑多次（`--runs 3`）看稳定性，并记录 Token 与耗时。
+
+规则组已运行（`eval/select-results-rules.json`）：误放行 7 个、该放行未放行 16 个，与第 1 轮记录一致。**bare 与 advisor 两组需要用你自己的 DeepSeek Key 运行，尚未测量**，见文末“复现”。
+
+---
+
+以下是 2026-10-30 的旧评测（规则 + 本机 Qwen3-4B 补充约束的做法，产品已不再使用），保留作历史记录。
+
+日期：2026-10-30。评测脚本当时的 `scripts/eval-plan.mjs`，用例 `eval/plan-cases.mjs`，原始结果 `eval/plan-results-*.json`。
 
 ## 要回答的问题
 
@@ -93,13 +114,12 @@
 ## 复现
 
 ```powershell
-node scripts/eval-plan.mjs --rules-only       # 只评测规则，不调用模型
-$env:AI_EVAL_API_KEY = '你自己的 Key'          # 模型组：用自己的 API Key，按服务商计费
-$env:AI_EVAL_PROVIDER = 'deepseek'            # 或 dashscope / custom；可选 AI_EVAL_MODEL、AI_EVAL_BASE_URL
-node scripts/eval-plan.mjs --out plan-results-api.json
-node scripts/eval-plan.mjs --only FastChat-13B,LLaVA --out plan-results-api.json
+node scripts/eval-plan.mjs --rules-only --out select-results-rules.json   # 只评测规则，不调用模型
+$env:AI_EVAL_API_KEY = '你自己的 DeepSeek Key'                          # 模型组：按 DeepSeek 计费；可选 AI_EVAL_MODEL（默认 deepseek-flash）
+node scripts/eval-plan.mjs --only FastChat-13B,LLaVA --out select-results-try.json   # 先试 2 个用例
+node scripts/eval-plan.mjs --runs 3 --out select-results.json            # 全部 13 个用例，bare 与 advisor 各跑 3 次
 ```
 
-Key 只从环境变量读取，不写入结果文件。13 个用例的请求合计约 1.1 万 Token（第 2 轮实测）。第 1、2 轮的结果由当时代码中的本机 Ollama 接口生成，现在的脚本只能用 API 模型重测。
+Key 只从环境变量读取，不写入结果文件。完整一次（13 个用例 × 2 组 × 3 次 = 78 次请求）按每次约 3000 Token 估算约 25 万 Token，费用以 DeepSeek 当时价格为准，非高峰时段为半价。旧评测（第 1、2 轮）的结果由当时代码中的本机 Ollama 接口生成，现在的脚本不能重现。
 
 资料按 `HEAD` 读取，上游更新后内容可能变化；对照结果中的 SHA-256 判断是否为同一份资料。缓存在 `.cache/plan-eval/`，加 `--refetch` 重新读取。

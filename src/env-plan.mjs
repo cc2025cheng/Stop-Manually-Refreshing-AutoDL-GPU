@@ -1,18 +1,18 @@
-// 环境与选卡规划（确定性部分）：从项目资料读出硬约束，与已同步的 AutoDL 型号目录求交集。
-// 不联网、不调用模型、不操作页面。模型只在 ai.mjs 中补充规则读不出的约束；合并时规则优先，模型的引用必须出现在原文中。
+// 规则估算（没有 API Key 时的参考结果）：从项目资料读出常见写法的约束，与已同步的 AutoDL 型号目录求交集。
+// 不联网、不调用模型、不操作页面。有 Key 时由 gpu-advisor.mjs 让模型判断；本文件的版本比较、镜像选择与检查命令两边共用。
 // GPU 规格按公开规格整理；名称识别不出或同名有多种显存版本时标为“需核对”，不猜。
 import { fail } from './errors.mjs';
+import { parseGpuCount } from './config.mjs';
+import { gpuSpec, ARCH_NEEDS, FEATURE_NEEDS, FINETUNE_TABLE } from './gpu-knowledge.mjs';
 export const PLAN_TEXT_LIMIT = 24000;
 export function normalizePlanInput(input) {
   if (!input || typeof input !== 'object' || Array.isArray(input)) fail('PLAN_INPUT', '规划输入必须是对象');
   const field = (value, limit, label) => { if (value !== undefined && (typeof value !== 'string' || value.length > limit)) fail('PLAN_INPUT', label + '格式无效或超过 ' + limit + ' 字符'); return (value || '').trim(); };
   const request = field(input.request, 1200, '需求说明'), projectText = field(input.projectText, PLAN_TEXT_LIMIT, '项目资料');
   if (!request && !projectText) fail('PLAN_INPUT', '请粘贴项目资料（README、requirements.txt、environment.yml 或报错）');
-  const gpuCount = input.gpuCount === undefined ? 1 : Number(input.gpuCount);
-  if (!Number.isInteger(gpuCount) || gpuCount < 1 || gpuCount > 12) fail('PLAN_INPUT', 'GPU 数量需为 1～12 的整数');
-  const useModel = input.useModel === true;
-  if (useModel && input.consent !== true) fail('AI_CONSENT', '请先确认将本次资料交给所选模型分析');
-  return { request, projectText, gpuCount, useModel };
+  const gpuCount = parseGpuCount(input.gpuCount);
+  if (gpuCount === null) fail('PLAN_INPUT', 'GPU 数量必须是 AutoDL 支持的 1–8、10 或 12 张');
+  return { request, projectText, gpuCount };
 }
 
 // ---- 版本条件，如 ">=1.12,<2.2"、"==2.1.0"、"~=3.10"；"==2.1" 视为 2.1.x ----
@@ -70,42 +70,8 @@ export function unsatisfiable(spec) {
   if (low && up && (compareVersions(low, up[0]) > 0 || (compareVersions(low, up[0]) === 0 && !up[1]))) return true;
   return pins.some(a => pins.some(b => !prefixMatch(a, b) && !prefixMatch(b, a)));
 }
-// ---- GPU 规格：按 AutoDL 型号名识别架构（计算能力 sm）与单卡显存（GB）----
-// 顺序从具体到一般。名称里带“NNGB”时以名称为准；“x2”等改装/拼卡写法、同名多显存版本的显存记为未知。
-const ARCH = { 60: 'Pascal', 61: 'Pascal', 70: 'Volta', 75: 'Turing', 80: 'Ampere', 86: 'Ampere', 89: 'Ada', 90: 'Hopper', 100: 'Blackwell', 120: 'Blackwell' };
-const N = '(?!\\d)';
-const GPU_TABLE = [
-  [/RTX\s*PRO\s*6000|PRO\s*6000/i, 120, 96], [/RTX\s*PRO\s*5000/i, 120, 48], [/RTX\s*PRO\s*4500/i, 120, 32], [/RTX\s*PRO\s*4000/i, 120, 24],
-  [/5090\s*D(?![a-z\d])/i, 120, null], [new RegExp('RTX\\s*5090' + N, 'i'), 120, 32],
-  [new RegExp('RTX\\s*5080' + N, 'i'), 120, 16], [new RegExp('RTX\\s*5070\\s*Ti', 'i'), 120, 16], [new RegExp('RTX\\s*5070' + N, 'i'), 120, 12],
-  [/\bG?B200\b|\bB100\b/i, 100, null],
-  [/\bH200\b/i, 90, 141], [/\bH100\b/i, 90, 80], [/\bH800\b/i, 90, 80], [/\bH20\b/i, 90, 96], [/\bGH200\b/i, 90, null],
-  [/RTX\s*6000\s*Ada/i, 89, 48], [/RTX\s*5000\s*Ada/i, 89, 32], [/RTX\s*4500\s*Ada/i, 89, 24], [/RTX\s*4000\s*Ada/i, 89, 20],
-  [/\bL40S?\b/i, 89, 48], [/\bL20\b/i, 89, 48], [/\bL4\b/i, 89, 24],
-  [new RegExp('4090\\s*D?' + N, 'i'), 89, 24], [new RegExp('4080\\s*(?:S(?:uper)?)?' + N, 'i'), 89, 16],
-  [new RegExp('4070\\s*Ti\\s*S', 'i'), 89, 16], [new RegExp('4070\\s*Ti', 'i'), 89, 12], [new RegExp('4060\\s*Ti', 'i'), 89, null],
-  [/\bA100\b/i, 80, null], [/\bA800\b/i, 80, null], [/\bA30\b/i, 80, 24],
-  [/\bA40\b/i, 86, 48], [/\bA10\b/i, 86, 24], [/RTX\s*A6000|\bA6000\b/i, 86, 48], [/RTX\s*A5000|\bA5000\b/i, 86, 24], [/RTX\s*A4000|\bA4000\b/i, 86, 16],
-  [new RegExp('3090\\s*(?:Ti)?' + N, 'i'), 86, 24], [new RegExp('3080\\s*Ti', 'i'), 86, 12], [new RegExp('3080' + N, 'i'), 86, null],
-  [new RegExp('3070\\s*(?:Ti)?' + N, 'i'), 86, 8], [new RegExp('3060' + N, 'i'), 86, null],
-  [/\bV100\b/i, 70, null], [/TITAN\s*V\b/i, 70, 12],
-  [new RegExp('2080\\s*Ti', 'i'), 75, 11], [new RegExp('2080' + N, 'i'), 75, 8], [/\bT4\b/i, 75, 16], [/TITAN\s*RTX/i, 75, 24],
-  [new RegExp('1080\\s*Ti', 'i'), 61, 11], [/TITAN\s*Xp/i, 61, 12], [/\bP100\b/i, 60, 16], [/\bP40\b/i, 61, 24],
-];
-export function gpuSpec(model) {
-  const name = String(model || '').trim();
-  if (/^CPU\b/i.test(name)) return { cpu: true, sm: null, arch: null, vramGB: null };
-  const row = GPU_TABLE.find(([pattern]) => pattern.test(name));
-  const named = name.match(/(\d{1,3})\s*GB/i), doubled = /x\s*\d\s*$/i.test(name);
-  const vramGB = named ? Number(named[1]) : doubled ? null : row?.[2] ?? null;
-  return { cpu: false, sm: row?.[1] ?? null, arch: row ? ARCH[row[1]] : null, vramGB };
-}
-// 各架构对环境的最低要求：CUDA 版本按 AutoDL 下单前提示（Ampere 11.0、Ada 11.3、Blackwell 12.8），
-// PyTorch 版本按首个带该架构内核的正式版（Ampere 1.7、Hopper 2.0、Blackwell 2.7）。Hopper 低于 CUDA 11.8 只能靠 PTX 即时编译，仅提示。
-const ARCH_NEEDS = { 80: { cuda: '11.0', torch: '1.7' }, 86: { cuda: '11.0', torch: '1.7' }, 89: { cuda: '11.3', torch: '1.7' },
-  90: { cuda: '11.8', torch: '2.0', soft: true }, 100: { cuda: '12.8', torch: '2.7' }, 120: { cuda: '12.8', torch: '2.7' } };
-const FEATURE_NEEDS = { 'flash-attn': { sm: 80, label: 'FlashAttention 2 需要 Ampere 及以上（sm_80+）' },
-  bf16: { sm: 80, label: 'BF16 需要 Ampere 及以上（sm_80+）', soft: true }, fp8: { sm: 89, label: 'FP8 需要 Ada / Hopper 及以上（sm_89+）' } };
+// ---- GPU 规格与各架构要求：来自 GPU 知识库（gpu-knowledge.mjs），AI 选卡与本文件的规则共用一份，每条有出处 ----
+export { gpuSpec };
 // ---- 规则提取：只认明确写法；读不准的留给模型或人工 ----
 const lineAt = (text, index) => {
   const start = text.lastIndexOf('\n', index - 1) + 1, end = text.indexOf('\n', index);
@@ -173,6 +139,12 @@ function versionField(text, rules) {
   const spec = [...seen.values()];
   return { spec, evidence: evidence.slice(0, 4), source: 'rule', ...(unsatisfiable(spec) ? { ambiguous: true, note: '资料中的版本要求互相冲突' } : {}) };
 }
+// AI 引用只核对能从明确语法读出的版本限制，保留比较方向和精确版本。
+export function quotedVersionSpec(field, quote) {
+  const rules = { torch: TORCH_RULES, python: PY_RULES, cuda: CUDA_RULES }[field];
+  const result = versionField(quote, rules);
+  return result && !result.ambiguous ? result.spec : null;
+}
 function numberField(text, rules, { max, integer = false }) {
   const values = [], evidence = [];
   for (const hit of hits(text, rules)) {
@@ -194,14 +166,21 @@ function framework(text) {
 }
 // ---- 资料没写显存时，按参数量估算（确定性公式，不用模型）----
 // 推理：权重显存 = 参数量 × 每参数字节（FP16/BF16 为 2，INT8 为 1，INT4 为 0.5），总显存 ≈ 1.2 × 权重显存（EleutherAI《Transformer Math 101》）。
-// 微调：按 LLaMA-Factory README“硬件依赖”估算表，参数量不在表中时按最近一列等比换算。
-const FT_TABLE = { full: { 7: 120, 14: 240, 30: 600, 70: 1200, label: '全参数（bf16/fp16 混合精度）' },
-  lora: { 7: 16, 14: 32, 30: 64, 70: 160, label: 'LoRA / Freeze（16 比特）' },
-  qlora8: { 7: 10, 14: 20, 30: 40, 70: 80, label: 'QLoRA 8 比特' }, qlora4: { 7: 6, 14: 12, 30: 24, 70: 48, label: 'QLoRA 4 比特' },
-  qlora2: { 7: 4, 14: 8, 30: 16, 70: 24, label: 'QLoRA 2 比特' } };
-const TASK_RULES = [['qlora', /q[-\s]?lora/i], ['full', /全参|全量|full[\s-]?(?:fine-?tun|ft|parameter)|预训练|pre-?train/i],
-  ['lora', /lora|微调|fine-?tun|训练|\btrain|sft|p-?tuning|freeze/i], ['infer', /推理|部署|运行|对话|生成|服务|inference|serve|serving|deploy|\brun\b|chat/i]];
-const PRECISION = [[0.5, 'INT4', /int4|4[\s-]?bit|4\s*比特|\bq4|awq|gptq|nf4|gguf/i], [1, 'INT8', /int8|8[\s-]?bit|8\s*比特|\bq8|fp8/i], [4, 'FP32', /fp32|float32|全精度/i]];
+// 微调：按 LLaMA-Factory README“硬件依赖”估算表（GPU 知识库），参数量不在表中时按最近一列等比换算。
+const FT_TABLE = FINETUNE_TABLE;
+const TASK_RULES = [
+  ['qlora', /q[-\s]?lora/i],
+  ['full', /全参|全量(?:微调|训练)|full[\s-]?(?:fine-?tun|ft|parameter)|预训练|\bpre[\s-]?train(?:ing)?\b/i],
+  ['lora', /lora|微调|fine[\s-]?tun|\bsft\b|p-?tuning|\bfreeze\b/i],
+  ['full', /训练|\btrain(?:ing)?\b/i],
+  ['infer', /推理|部署|运行|对话|生成|服务|\binfer(?:ence)?\b|serve|serving|deploy|\brun\b|chat/i],
+];
+function taskFromText(text) {
+  const actions = text.replace(/\bpre[\s-]?trained\b|预训练(?:好)?(?:的|模型)|(?:已|已经)训练好的/gi, ' ');
+  return TASK_RULES.find(([, pattern]) => pattern.test(actions))?.[0];
+}
+const PRECISION = [[0.5, 'INT4', /int4|4[\s-]?bit|4\s*比特|\bq4|awq|gptq|nf4/i], [1, 'FP8', /\bfp8\b/i],
+  [1, 'INT8', /int8|8[\s-]?bit|8\s*比特|\bq8/i], [4, 'FP32', /fp32|float32|全精度/i]];
 const PARAM_RE = /(?<![\w.])(\d{1,4}(?:\.\d{1,2})?)\s*[Bb](?![a-zA-Z0-9]|\s*(?:tokens?|tok)\b)|(\d{1,5}(?:\.\d)?)\s*亿(?:参数|个参数)?/g;
 const MOE_RE = /(?<![\w.])(\d{1,2})\s*[x×]\s*(\d{1,3}(?:\.\d)?)\s*[Bb](?![a-zA-Z0-9])/g;
 function paramSizes(text) {
@@ -222,7 +201,7 @@ export function sizeEstimate(text, request = '') {
     note: '资料中有多个参数量，没有估算显存；请在“你要做什么”里写明要用的模型大小' };
   if (!size) return null;
   const hint = req + '\n' + brief;
-  let task = (TASK_RULES.find(([, re]) => re.test(req)) || TASK_RULES.find(([, re]) => re.test(brief)) || ['infer'])[0];
+  let task = taskFromText(req) || taskFromText(brief) || 'infer';
   // 量化底座上的参数高效微调（如“INT4 量化下做 P-Tuning”）按 QLoRA 估算
   const quantBits = /int4|4[\s-]?bit|4\s*比特|nf4/i.test(hint) ? '4' : /int8|8[\s-]?bit|8\s*比特/i.test(hint) ? '8' : '';
   if (task === 'lora' && quantBits) task = 'qlora';
@@ -255,15 +234,17 @@ function vramFit(c) {
   }
   return 'applies';
 }
-// 本次判断用的单卡显存要求：资料写明的值优先；资料中有多个值时取最大的（保守）；都没有时用参数量估算（多卡平分）。
+// 按资料里写明的单卡显存判断。只有估算时，按卡数平分给出下限，并保留不分片时的显存需求。
 // 写明的数字说的是别的模型大小时改用估算；说不清是哪个模型且估算更大时，介于两者之间的卡标为有风险（warnUntil）。
 export function vramNeed(c, gpuCount = 1) {
-  const est = c.size && !c.size.ambiguous && c.size.totalGB ? Math.ceil(c.size.totalGB / Math.max(1, gpuCount)) : null;
+  const total = c.size?.totalGB;
+  const est = total ? Math.ceil(total / Math.max(1, gpuCount)) : null;
+  const estimated = est ? { gb: est, basis: 'estimate', ...(est < total ? { parallelGB: total } : {}) } : null;
   const stated = !c.vramGB ? null : !c.vramGB.ambiguous ? { gb: c.vramGB.value, basis: 'stated' }
     : c.vramGB.candidates?.length ? { gb: Math.max(...c.vramGB.candidates), basis: 'max' } : null;
-  if (!stated) return est ? { gb: est, basis: 'estimate' } : null;
+  if (!stated) return estimated;
   const fit = vramFit(c);
-  if (fit === 'other' && est) return { gb: est, basis: 'estimate', ignoredGB: stated.gb };
+  if (fit === 'other' && estimated) return { ...estimated, ignoredGB: stated.gb };
   if ((fit === 'nosize' || fit === 'mixed') && est > stated.gb) return { ...stated, warnUntil: est };
   if (fit === 'uncovered') return { ...stated, uncovered: Math.max(...c.size.candidates.map(parseFloat)) };
   return stated;
@@ -283,75 +264,6 @@ export function extractConstraints(input, { request = '' } = {}) {
     features, archList: arch.length ? { value: arch, evidence: [lineAt(text, archHit)], source: 'rule' } : null,
     size: sizeEstimate(text, request),
   };
-}
-// ---- 模型补充：只收白名单字段；引用须是原文连续片段且含有该值，否则丢弃并写明原因 ----
-const MODEL_FIELDS = ['framework', 'torch', 'python', 'cuda', 'vramGB', 'gpuCount', 'feature'];
-const FRAMEWORKS = { pytorch: 'PyTorch', torch: 'PyTorch', tensorflow: 'TensorFlow', paddlepaddle: 'PaddlePaddle', paddle: 'PaddlePaddle', jax: 'JAX' };
-const FRAMEWORK_WORDS = { PyTorch: /torch/i, TensorFlow: /tensorflow/i, PaddlePaddle: /paddle/i, JAX: /\bjax\b/i };
-const FEATURE_WORDS = { 'flash-attn': /flash[\s_-]?att/i, bf16: /bf16|bfloat16/i, fp8: /fp8|transformer[-_\s]?engine/i };
-const squash = s => String(s ?? '').replace(/\s+/g, ' ').trim();
-// 版本号按完整数字比较：2.1 不匹配 2.10、12.1，可匹配 2.1.0；CUDA 也认 cu121 这种写法。
-const reEscape = s => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-const hasVersion = (text, v, cuda) => new RegExp('(?<![\\d.])' + reEscape(v) + '(?!\\d)').test(text)
-  || (cuda && new RegExp('cu' + v.replace('.', '') + '(?!\\d)', 'i').test(text));
-// 显存数字必须紧跟 GB/GiB/G；卡数不能是版本号、参数量（7B）或显存（8GB）的一部分。
-const VRAM_NUM = /(?<![\d.])(\d+(?:\.\d+)?)\s*(?:GB|GiB|G)(?![A-Za-z])/gi;
-const COUNT_NUM = /(?<![\d.])(\d{1,2})(?![\d.]|\s*(?:GB|GiB|G\b|[bB]\b))/g;
-export function checkModelItems(items, sourceText) {
-  const source = squash(sourceText), accepted = [], rejected = [], list = Array.isArray(items) ? items : [];
-  for (const item of list.slice(0, 12)) {
-    const field = String(item?.field ?? ''), raw = squash(item?.value).slice(0, 80), evidence = squash(item?.evidence).slice(0, 300);
-    const reject = reason => rejected.push({ field, value: raw, evidence, reason });
-    if (!MODEL_FIELDS.includes(field)) { reject('不在允许的字段内'); continue; }
-    if (evidence.length < 4 || !source.includes(evidence)) { reject('引用不是输入资料中的原文'); continue; }
-    if (['torch', 'python', 'cuda'].includes(field)) {
-      const spec = parseSpec(normalizeSpecText(/^[\d.]+$/.test(raw) ? '==' + raw : raw));
-      if (!spec) { reject('版本条件格式无效'); continue; }
-      const digits = spec.map(([, v]) => v), compact = evidence.replace(/\s+/g, '');
-      if (!digits.every(v => hasVersion(compact, v, field === 'cuda'))) { reject('引用中没有该版本号'); continue; }
-      accepted.push({ field, spec, evidence });
-    } else if (field === 'vramGB' || field === 'gpuCount') {
-      const n = Number(raw.replace(/\s*(?:GB|GiB|G|张|卡|块)$/i, ''));
-      if (!Number.isFinite(n) || n < 1 || n > (field === 'vramGB' ? 2000 : 64) || (field === 'gpuCount' && !Number.isInteger(n))) { reject('数值无效'); continue; }
-      const seen = [...evidence.matchAll(field === 'vramGB' ? VRAM_NUM : COUNT_NUM)].map(m => Number(m[1]));
-      if (!seen.some(x => field === 'vramGB' ? Math.abs(x - n) <= 0.5 || Math.ceil(x) === n : x === n)) { reject('引用中没有该数值'); continue; }
-      accepted.push({ field, value: n, evidence });
-    } else if (field === 'framework') {
-      const name = FRAMEWORKS[raw.toLowerCase().replace(/[\s_-]/g, '')];
-      if (!name || !FRAMEWORK_WORDS[name].test(evidence)) { reject('框架名称无效或引用中没有'); continue; }
-      accepted.push({ field, value: name, evidence });
-    } else {
-      const key = Object.keys(FEATURE_WORDS).find(k => k === raw.toLowerCase() || FEATURE_WORDS[k].test(raw));
-      if (!key || !FEATURE_WORDS[key].test(evidence)) { reject('特性名称无效或引用中没有'); continue; }
-      accepted.push({ field: 'feature', value: key, evidence });
-    }
-  }
-  if (list.length > 12) rejected.push({ field: '其余条目', value: String(list.length - 12) + ' 条', evidence: '', reason: '超过 12 条的部分未核对，已丢弃' });
-  return { accepted, rejected };
-}
-// 合并：依赖文件里的版本、框架以规则为准，模型只填空；显存与卡数取决于用户要跑什么，引用核对通过时以模型为准，并记下规则读到的值。
-export function mergeConstraints(rules, accepted = []) {
-  const merged = structuredClone(rules), sameSpec = (a, b) => formatSpec(a) === formatSpec(b);
-  for (const item of accepted) {
-    const model = { source: 'model', evidence: [item.evidence] };
-    if (['torch', 'python', 'cuda'].includes(item.field)) {
-      const rule = merged[item.field];
-      if (!rule) merged[item.field] = { ...model, spec: item.spec };
-      else if (!sameSpec(rule.spec, item.spec)) rule.note = [rule.note, '模型读到 ' + formatSpec(item.spec) + '，以依赖文件为准'].filter(Boolean).join('；');
-    } else if (item.field === 'vramGB' || item.field === 'gpuCount') {
-      const rule = merged[item.field];
-      // 规则读到一个明确的显存数字时，模型只能调高，不能调低：防止模型读错或资料中夹带的文字把显存不够的卡放进来。
-      // 例外：规则读到的那句说的是别的模型大小（或同一句里有几种大小）。
-      if (item.field === 'vramGB' && rule?.source === 'rule' && !rule.ambiguous && item.value < rule.value && !['other', 'mixed'].includes(vramFit(merged))) {
-        rule.note = [rule.note, '模型读到较低的 ' + item.value + 'GB，以资料写明的 ' + rule.value + 'GB 为准'].filter(Boolean).join('；');
-        continue;
-      }
-      const note = !rule ? '' : rule.ambiguous ? '资料中另有 ' + rule.candidates.join('、') + '，按需求选用此值' : rule.value !== item.value ? '规则读到 ' + rule.value + '，按需求选用此值' : '';
-      if (!rule || rule.value !== item.value) merged[item.field] = { ...model, value: item.value, ...(note ? { note } : {}) };
-    } else if (item.field === 'framework') { if (!merged.framework) merged.framework = { ...model, value: item.value }; }
-    else if (!merged.features.some(f => f.value === item.value)) merged.features.push({ ...model, value: item.value });
-  }
-  return merged;
 }
 // ---- 求解：每个型号给出 可用(ok) / 有风险(warn) / 需核对(check) / 不满足(excluded) 及原因 ----
 const RANK = { ok: 0, warn: 1, check: 2, excluded: 3 };
@@ -377,28 +289,31 @@ export function assessGpu(spec, c, gpuCount = 1) {
     reasons.push('单卡 ' + spec.vramGB + 'GB ≥ ' + basis + ' ' + mem.gb + 'GB');
     // 写明的数字说不清是哪个模型、而按要跑的模型大小估算需要更多时，介于两者之间的卡标为有风险。
     if (mem.warnUntil && spec.vramGB < mem.warnUntil) flag('warn', '按要跑的模型大小估算约需 ' + mem.warnUntil + 'GB；资料写的 ' + mem.gb + 'GB 可能对应别的模型或量化方式，需核对');
+    if (mem.parallelGB && spec.vramGB < mem.parallelGB) flag('warn', '估算依赖多卡分片。' +
+      (c.size.task === 'infer' ? '请确认推理框架支持张量或流水线并行。' : '请确认训练配置使用 ZeRO-3、FSDP 等分片。') +
+      '未分片时估计每卡需约 ' + mem.parallelGB + 'GB');
     if (mem.uncovered) flag('warn', '资料中最大的模型是 ' + mem.uncovered + 'B，写明的显存要求没有提到它；若要跑它，需核对');
-    // 显存要求来自模型补充时，结论依赖模型对原文的理解（可能读错行列或把可选模式当成要求），标为有风险并给出原文。
-    if (mem.basis !== 'estimate' && c.vramGB?.source === 'model') flag('warn', '显存要求来自模型补充，请核对原文：' + String(c.vramGB.evidence?.[0] || '').slice(0, 80));
   }
   if (spec.sm === null) { flag('check', '未能从型号名识别 GPU 架构，需自行核对与 CUDA / PyTorch 的兼容性'); return { status, reasons }; }
   const name = spec.arch + '（sm_' + spec.sm + '）', need = ARCH_NEEDS[spec.sm];
   const torch = c.torch && !c.torch.ambiguous ? c.torch.spec : null, cuda = c.cuda && !c.cuda.ambiguous ? c.cuda.spec : null;
-  // 版本要求来自模型补充时在原因里注明，便于用户对照原文判断是否真的是要求
-  const byModel = f => f?.source === 'model' ? '（来自模型补充，请核对原文）' : '';
   if (need && cuda && excludesFrom(cuda, need.cuda)) flag(need.soft ? 'warn' : 'excluded', need.soft
-    ? name + '在 CUDA ' + need.cuda + ' 以下没有原生内核，只能靠 PTX 即时编译，需实测；资料要求 CUDA ' + formatSpec(cuda) + byModel(c.cuda)
-    : name + '需要 CUDA ≥ ' + need.cuda + '，资料要求 CUDA ' + formatSpec(cuda) + byModel(c.cuda));
+    ? name + '在 CUDA ' + need.cuda + ' 以下没有原生内核，只能靠 PTX 即时编译，需实测；资料要求 CUDA ' + formatSpec(cuda)
+    : name + '需要 CUDA ≥ ' + need.cuda + '，资料要求 CUDA ' + formatSpec(cuda));
   if (need && torch && excludesFrom(torch, need.torch)) flag(need.soft ? 'warn' : 'excluded', need.soft
-    ? name + '在 PyTorch ' + need.torch + ' 以下没有原生内核，需实测；资料要求 torch ' + formatSpec(torch) + byModel(c.torch)
-    : name + '需要 PyTorch ≥ ' + need.torch + '，资料要求 torch ' + formatSpec(torch) + byModel(c.torch));
+    ? name + '在 PyTorch ' + need.torch + ' 以下没有原生内核，需实测；资料要求 torch ' + formatSpec(torch)
+    : name + '需要 PyTorch ≥ ' + need.torch + '，资料要求 torch ' + formatSpec(torch));
+  if (need?.verifyRuntime && (!requiresAtLeast(cuda, need.cuda) ||
+    (c.framework?.value || 'PyTorch') === 'PyTorch' && !requiresAtLeast(torch, need.torch))) {
+    flag('warn', '需要核对运行环境是否满足该型号的 CUDA 与框架版本要求');
+  }
   if (spec.sm < 75 && cuda && requiresAtLeast(cuda, '13.0')) flag('excluded', 'CUDA 13 已不支持 ' + name);
   else if (spec.sm < 75 && cuda && requiresAtLeast(cuda, '12.8') && (c.framework?.value || 'PyTorch') === 'PyTorch')
     flag('warn', 'PyTorch 的 CUDA 12.8 及以上构建已不含 ' + name + ' 的内核，需使用 cu126 及以下构建，需核对');
   for (const f of c.features || []) {
     const n = FEATURE_NEEDS[f.value];
     if (!n) continue;
-    if (spec.sm < n.sm) flag(f.source === 'model' && !n.soft ? 'excluded' : 'warn', n.label + '，本卡为 ' + name + (f.source === 'rule' ? '；资料中提到，若你的用法需要则不可用' : ''));
+    if (spec.sm < n.sm) flag('warn', n.label + '，本卡为 ' + name + '；资料中提到，若你的用法需要则不可用');
     else if (f.value === 'flash-attn' && spec.sm >= 100) flag('warn', 'FlashAttention 对 Blackwell 的支持取决于其版本，需核对');
   }
   const list = c.archList?.value;
@@ -413,11 +328,15 @@ export function planGpus(catalog, constraints, { gpuCount = 1 } = {}) {
   const byModel = new Map();
   for (const row of catalog?.regions || []) for (const item of row.models || []) {
     const entry = byModel.get(item.model) || { model: item.model, regions: [] };
-    entry.regions.push({ region: row.region, available: item.available, total: item.total, disabled: item.disabled === true });
+    entry.regions.push({ region: row.region, available: item.available, total: item.total, disabled: item.disabled === true || row.disabled === true || row.missing === true || !!row.error });
     byModel.set(item.model, entry);
   }
   return [...byModel.values()].map(entry => {
     const spec = gpuSpec(entry.model), verdict = assessGpu(spec, constraints, gpuCount);
+    if (entry.regions.every(region => region.disabled)) {
+      if (verdict.status !== 'excluded') verdict.status = 'check';
+      verdict.reasons.push('已同步地区都不可选，请刷新型号目录后再核对');
+    }
     const idle = entry.regions.reduce((sum, r) => sum + (r.disabled ? 0 : r.available || 0), 0);
     return { ...entry, ...verdict, vramGB: spec.vramGB, arch: spec.arch, sm: spec.sm, idle, enough: entry.regions.some(r => !r.disabled && (r.available || 0) >= gpuCount) };
   }).sort((a, b) => RANK[a.status] - RANK[b.status] || Number(b.enough) - Number(a.enough) || b.idle - a.idle || (a.vramGB ?? 999) - (b.vramGB ?? 999) || a.model.localeCompare(b.model));
@@ -438,32 +357,73 @@ export function normalizeImageHint(input) {
 }
 const labelVersion = label => String(label).match(/^\s*(?:CUDA\s*)?(\d+\.\d+(?:\.\d+)?)/i)?.[1] || null;
 const because = parts => parts.filter(Boolean).join('；');
-// 返回 {label, reason}；label 为 null 表示这一级没有满足条件的官方选项，需要用户自行选择。
-export function pickImageOption(level, options, hint) {
+// 只返回满足本级版本要求的标签，按优先级排序。
+function imageOptionChoices(level, options, hint) {
   const usable = (options || []).filter(o => o && !o.disabled && typeof o.label === 'string');
   const versioned = (cond, min, max) => usable.map(o => ({ o, v: labelVersion(o.label) })).filter(x => x.v && satisfies(x.v, parseSpec(normalizeSpecText(cond)))
     && (!min || compareVersions(x.v, min) >= 0) && (!max || compareVersions(x.v, max) < 0));
   if (level === 0) {
     const want = hint.framework.toLowerCase(), hit = usable.find(o => o.label.toLowerCase().replace(/\s/g, '') === want);
-    return hit ? { label: hit.label, reason: hint.frameworkGuessed ? '资料未写明框架，按 PyTorch 选择' : '资料使用 ' + hint.framework }
-      : { label: null, reason: '官方菜单中没有 ' + hint.framework };
+    return hit ? { labels: [hit.label], reason: hint.frameworkGuessed ? '资料未写明框架，按 PyTorch 选择' : '资料使用 ' + hint.framework }
+      : { labels: [], reason: '官方菜单中没有 ' + hint.framework };
   }
-  if (hint.framework !== 'PyTorch') return { label: null, reason: '非 PyTorch 框架的版本请自行选择' };
+  if (hint.framework !== 'PyTorch') return { labels: [], reason: '非 PyTorch 框架的版本请自行选择' };
   if (level === 1) {
     const list = versioned(hint.torch, hint.minTorch).sort((a, b) => compareVersions(b.v, a.v));
     const why = because([hint.torch && 'torch ' + hint.torch, hint.minTorch && '所选型号需要 ≥ ' + hint.minTorch]);
-    return list.length ? { label: list[0].o.label, reason: why ? '在满足条件（' + why + '）的版本中选最高' : '资料未限定版本，选最新' }
-      : { label: null, reason: '官方镜像没有满足条件（' + (why || '无') + '）的 PyTorch 版本，可改用 Miniconda 自行安装' };
+    return list.length ? { labels: list.map(({ o }) => o.label), reason: why ? '在满足条件（' + why + '）的版本中优先尝试较新版本' : '资料未限定版本，优先尝试较新版本' }
+      : { labels: [], reason: '官方镜像没有满足条件（' + (why || '无') + '）的 PyTorch 版本，可改用 Miniconda 自行安装' };
   }
   if (level === 2) {
     const list = versioned(hint.python).sort((a, b) => compareVersions(b.v, a.v));
-    return list.length ? { label: list[0].o.label, reason: hint.python ? '满足 Python ' + hint.python : '该版本可选的 Python' }
-      : { label: null, reason: '没有满足 Python ' + hint.python + ' 的选项' };
+    return list.length ? { labels: list.map(({ o }) => o.label), reason: hint.python ? '满足 Python ' + hint.python : '该版本可选的 Python' }
+      : { labels: [], reason: '没有满足 Python ' + hint.python + ' 的选项' };
   }
   const list = versioned(hint.cuda, hint.minCuda, hint.maxCuda).sort((a, b) => compareVersions(a.v, b.v));
   const why = because([hint.cuda && 'CUDA ' + hint.cuda, hint.minCuda && '所选型号需要 ≥ ' + hint.minCuda, hint.maxCuda && '所选型号需要 < ' + hint.maxCuda]);
-  return list.length ? { label: list[0].o.label, reason: (why ? '在满足条件（' + why + '）的选项中' : '') + '选最低 CUDA，宿主驱动更容易满足' }
-    : { label: null, reason: '没有满足条件（' + why + '）的 CUDA 选项，请改选其他 PyTorch 版本' };
+  return list.length ? { labels: list.map(({ o }) => o.label), reason: (why ? '在满足条件（' + why + '）的选项中' : '') + '选最低 CUDA，宿主驱动更容易满足' }
+    : { labels: [], reason: '没有满足条件（' + why + '）的 CUDA 选项，请改选其他 PyTorch 版本' };
+}
+export function pickImageOption(level, options, hint) {
+  const { labels, reason } = imageOptionChoices(level, options, hint);
+  return { label: labels[0] ?? null, reason };
+}
+// 逐个尝试满足要求的版本分支。整个路径都满足后，才作为可填入的镜像返回。
+export async function findOfficialImagePath(readMenu, hint, { maxMenus = 24, maxDurationMs = 20000 } = {}) {
+  const deadline = Date.now() + maxDurationMs;
+  let reads = 0, limited = false, best = { path: [], levels: [] };
+  function remember(path, levels) {
+    if (levels.length > best.levels.length) best = { path, levels };
+  }
+  async function search(path, levels) {
+    const level = path.length;
+    if (level === 4) return { path, levels };
+    if (reads >= maxMenus || Date.now() >= deadline) { limited = true; return null; }
+    reads++;
+    let menu;
+    try { menu = await readMenu(path); }
+    catch (error) {
+      if (level === 0 || error.code !== 'IMAGE_EMPTY') throw error;
+      remember(path, [...levels, { level, options: [], label: null, reason: '该分支暂未读到可用的官方选项' }]);
+      return null;
+    }
+    const { options, checkedAt } = menu;
+    const { labels, reason } = imageOptionChoices(level, options, hint);
+    remember(path, [...levels, { level, options, checkedAt, label: null, reason: labels.length ? '此分支没有核实到完整镜像' : reason }]);
+    for (const label of labels) {
+      const result = await search([...path, label], [...levels, { level, options, checkedAt, label, reason }]);
+      if (result) return result;
+      if (limited) break;
+    }
+    return null;
+  }
+  const result = await search([], []);
+  if (result) return { ...result, complete: true, checkedAt: Date.now() };
+  if (limited) {
+    const level = best.path.length;
+    best.levels[level] = { ...best.levels[level], level, label: null, reason: '已达到自动查询上限，仍有分支可以手动核对' };
+  }
+  return { ...best, complete: false, checkedAt: Date.now() };
 }
 // 拿到实例后在实例终端里手动运行的只读检查；本工具不执行。
 export function setupCommands(c) {
@@ -491,7 +451,7 @@ export function constraintRows(c, gpuCount = 1) {
   if (s?.ambiguous) rows.push({ key: 'size', label: '模型大小', value: '多个候选：' + s.candidates.join('、'), source: 'estimate', evidence: s.evidence, ambiguous: true, note: s.note });
   else if (s) {
     const used = mem?.basis === 'estimate', per = Math.ceil(s.totalGB / Math.max(1, gpuCount));
-    rows.push({ key: 'size', label: '显存估算（按模型大小）', value: s.paramsB + 'B · ' + s.label + ' · 约 ' + s.totalGB + 'GB' + (gpuCount > 1 ? '，' + gpuCount + ' 卡平分每卡约 ' + per + 'GB' : ''),
+    rows.push({ key: 'size', label: '显存估算（按模型大小）', value: s.paramsB + 'B · ' + s.label + ' · 约 ' + s.totalGB + 'GB' + (gpuCount > 1 ? '，' + gpuCount + ' 卡分片时每卡约 ' + per + 'GB' : ''),
       source: 'estimate', evidence: s.evidence, ambiguous: false,
       note: [s.formula, s.note, used ? (gpuCount > 1 ? '多卡需框架支持张量或流水线并行' : '')
         : mem?.warnUntil ? '资料写的 ' + mem.gb + 'GB 与估算不一致，介于两者之间的卡标为有风险' : '资料写明了显存要求，以资料为准'].filter(Boolean).join('；') });
@@ -506,8 +466,9 @@ export function buildPlan(constraints, catalog, { gpuCount = 1 } = {}) {
   if (!mem) notices.push('没有读出显存要求，也没有模型大小可以估算，所以没有型号能判为“可用”。请在“你要做什么”里写明模型和大小（例如“推理 Qwen2.5-27B”“LoRA 微调 7B”，量化部署可写 int4），或粘贴写有显存要求的 README 段落。');
   else if (mem.ignoredGB) notices.push('资料写的 ' + mem.ignoredGB + 'GB 说的是别的模型大小，与你要跑的 ' + constraints.size.paramsB + 'B 不符；改按模型大小估算为每卡约 ' + mem.gb + 'GB（' + constraints.size.label + '）。');
   else if (mem.basis === 'estimate') notices.push('资料没有写显存要求，按模型大小估算为每卡约 ' + mem.gb + 'GB（' + constraints.size.label + '）。估算不含长上下文与大批量，实际以实测为准。');
-  else if (mem.basis === 'max') notices.push('资料中有多个显存数字，选卡按其中最大的 ' + mem.gb + 'GB 判断；写明要跑哪个模型，或勾选让 AI 按需求选择，可以更准。');
+  else if (mem.basis === 'max') notices.push('资料中有多个显存数字，选卡按其中最大的 ' + mem.gb + 'GB 判断；写明要跑哪个模型，或用 AI 选卡按需求判断，可以更准。');
   if (mem?.warnUntil) notices.push('资料写的 ' + mem.gb + 'GB 没说清对应哪个模型；按你要跑的模型大小估算约需 ' + mem.warnUntil + 'GB，显存介于两者之间的卡标为“有风险”。');
+  if (mem?.parallelGB) notices.push('多卡估算假定模型能切分到各卡。请核对项目的并行配置和实际每卡显存。');
   if (mem?.uncovered) notices.push('资料中最大的模型是 ' + mem.uncovered + 'B，写明的显存要求没有提到它；要跑它请在“你要做什么”里写明，可按模型大小估算。');
   return { constraints: constraintRows(constraints, gpuCount), gpus, notices, vramNeed: mem, catalogCheckedAt: catalog?.checkedAt || null, setupCommands: setupCommands(constraints),
     draft: top ? { gpuModel: top.model, gpuCount, status: top.status, regions: top.regions.filter(r => !r.disabled).map(r => r.region), imageHint: imageHint(constraints, top.model) } : null };

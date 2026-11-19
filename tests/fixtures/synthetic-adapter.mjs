@@ -1,6 +1,7 @@
 // 仅供隔离测试注入，生产入口从不导入此适配器。
 import { wantsDataDisk, requiredDiskGB } from '../../src/matching.mjs';
 import { AppError } from '../../src/errors.mjs';
+import { createImageSource, imageRefKey } from '../../src/images.mjs';
 import { syntheticGpuCatalog } from './gpu-catalog.mjs';
 export class SyntheticAdapter {
   constructor({ clock = () => Date.now(), availableAfter = 1, copyFailure = false } = {}) { this.clock = clock; this.availableAfter=availableAfter; this.copyFailure=copyFailure; }
@@ -21,7 +22,9 @@ export class SyntheticAdapter {
     return { host, gpuCount: c.gpuCount, hourly: host.price * c.gpuCount,
       storageDaily: Math.round(requiredDiskGB(c, source) * 0.0066 * 100) / 100,
       extraDiskGB: requiredDiskGB(c, source), copyDataDisk: wantsDataDisk(c),
-      baselineIds: [], imageVerified: true };
+      baselineIds: [], imageVerified: true,
+      // 我的镜像/社区镜像：合成报价带上与任务一致的镜像身份（真实适配器取自页面读到的值）。
+      ...(c.mode === 'create' && createImageSource(c) !== 'official' ? { imageKey: imageRefKey(createImageSource(c), c.imageRef, c.cuda) } : {}) };
   }
   async submit(task, quote, mark) {
     mark(); // 与真实适配器相同：持久化点击边界之后才可提交。

@@ -14,9 +14,9 @@ function submission({mode = 'create', extraDiskGB = 0, gpuModel = 'RTX 4090', co
   const image = config.imagePath.join(' / ');
   const quote = {host,gpuCount:1,hourly:1.98,storageDaily:0,extraDiskGB,copyDataDisk:mode==='clone' && copyDataDisk,
     imageVerified:true,image,baselineIds:[],preparedAt:Date.now()};
-  const task = {id:'synthetic-task',config,operation:{stage:'intent',quote,baselineIds:[]}};
+  const task = {id:'synthetic-task',config,deadlineAt:quote.preparedAt+600000,operation:{stage:'intent',quote,baselineIds:[]}};
   // AutoDL 克隆对话框不勾选数据盘时 copy_data_disk 为空字符串（不是 "0"）。
-  const view = {url:mode==='clone'?'https://www.autodl.com/cloneInstance?region=beijing-B&id=synthetic-source&copy_data_disk='+ (copyDataDisk?'1':'')+'&use_address=&image_cuda=12.1':'https://www.autodl.com/create',
+  const view = {url:mode==='clone'?'https://www.autodl.com/cloneInstance?region=beijing-B&id=synthetic-source&copy_data_disk='+ (copyDataDisk?'1':'')+'&use_address=&image_cuda=12.1&expand_size=0':'https://www.autodl.com/create',
     image,hourly:1.98,storageDaily:0,extraDiskGB,expand:extraDiskGB>0,checked:new Map(),events:[],submitEnabled:true,failAfterClick:false,
     afterClick:'accept',signals:{toasts:[],dialogs:[]},instances:[],seen:new Set()};
   const adapter = new AutoDLBrowserAdapter('unused-synthetic-submission-profile');
@@ -35,7 +35,8 @@ function submission({mode = 'create', extraDiskGB = 0, gpuModel = 'RTX 4090', co
       const all = [...view.signals.toasts.map(text => 'toast:' + text), ...view.signals.dialogs.map(text => 'dialog:' + text)];
       if (mode === 'mark') { all.forEach(item => view.seen.add(item)); return null; }
       const fresh = all.filter(item => !view.seen.has(item));
-      return { toasts: fresh.filter(i => i.startsWith('toast:')).map(i => i.slice(6)), dialogs: fresh.filter(i => i.startsWith('dialog:')).map(i => i.slice(7)), others: [] };
+      return { toasts: fresh.filter(i => i.startsWith('toast:')).map(i => i.slice(6)), dialogs: fresh.filter(i => i.startsWith('dialog:')).map(i => i.slice(7)), others: [], path: new URL(view.url).pathname,
+        button: view.buttonMissing ? null : { disabled: !view.submitEnabled, loading: false } };
     },
     locator(selector) {
       if (selector === 'body') return {innerText:async () => `配置费用：￥${view.hourly}/时\n日常费用：￥${view.storageDaily}/日`};
@@ -45,7 +46,8 @@ function submission({mode = 'create', extraDiskGB = 0, gpuModel = 'RTX 4090', co
     },
     getByRole(role) {
       if (role === 'spinbutton') return {inputValue:async () => String(view.extraDiskGB)};
-      if (role === 'button') return {count:async () => view.buttons ?? 1,isEnabled:async () => view.submitEnabled,click:async () => {
+      if (role === 'button') return {count:async () => view.buttons ?? 1,isEnabled:async () => view.submitEnabled,click:async options => {
+        view.clickTimeout = options?.timeout;
         view.events.push('click');
         if (view.failAfterClick) throw Error('synthetic connection interrupted after click');
         // 合成点击结果：跳回实例列表、出现报错提示、出现弹窗，或无变化。
@@ -71,6 +73,13 @@ test('GPU数量或基础镜像被修改时阻断点击', async () => {
   await assert.rejects(count.submit,error=>error.code==='GPU_COUNT'&&error.race===true&&error.hostProblem===true);assert.deepEqual(count.view.events,[]);
   const image=submission();image.view.image='unexpected image';
   await assert.rejects(image.submit,error=>error.code==='IMAGE_CHANGED');assert.deepEqual(image.view.events,[]);
+});
+test('新建表单在点击前跳到其他页面，即使原选项仍显示也停止', async () => {
+ const s=submission();
+ await assert.rejects(s.adapter.submit(s.task,s.quote,()=>s.view.events.push('mark'),async()=>{
+   s.view.url='https://www.autodl.com/cloneInstance';
+ }),{code:'CREATE_URL'});
+ assert.deepEqual(s.view.events,[]);
 });
 test('扩容开关或扩容容量变化阻断点击', async () => {
   const expand=submission();expand.view.expand=true;
@@ -148,6 +157,23 @@ test('报错但实例列表出现无法归属的新实例：不清除提交记�
  const extra=submission();extra.view.afterClick='toast';extra.view.instances=[{id:'synthetic-unexpected'}];
  await assert.rejects(extra.submit,e=>e.code==='SUBMIT_UNCLEAR'&&e.notCreated!==true&&/synthetic-unexpected/.test(e.message));
 });
+test('平台明确拒绝后先保存拒绝信号，再读取实例列表', async () => {
+  const s = submission();
+  s.view.afterClick = 'toast';
+  await assert.rejects(s.adapter.submit(s.task, s.quote, () => {
+    s.view.events.push('mark');
+    s.task.operation.stage = 'click_started';
+  }, undefined, { markRejected: () => s.view.events.push('rejected') }), error => error.notCreated === true);
+  assert.deepEqual(s.view.events, ['mark', 'click', 'rejected', 'list', 'list']);
+});
+test('明确拒绝后的列表读取失败不丢失拒绝信号，后续不能自动绑定', async () => {
+  const s = submission();
+  s.view.afterClick = 'toast';
+  s.adapter.instances = async () => { throw Error('合成实例列表读取失败'); };
+  await assert.rejects(s.submit, error => error.code === 'SUBMIT_UNCLEAR'
+    && error.noAutoBind === true && error.notCreated !== true);
+  assert.deepEqual(s.view.events, ['mark', 'click']);
+});
 test('点击后出现未识别弹窗或页面没有任何结果：不立即判定未创建，保留提交记录，约2分钟后再核对实例列表',async()=>{
  // 实例可能延迟出现在列表中：立即判定“未创建”会让下一轮再点一次而多租。
  const dialog=submission();dialog.view.afterClick='dialog';
@@ -209,7 +235,8 @@ test('创建按钮缺失时在点击前停止，不进入点击边界',async()=>
 test('克隆：准备阶段刚复核过源实例时提交前不再另开页面复核；超过15秒才复核',async()=>{
  const fresh=submission({mode:'clone'});let calls=0;fresh.adapter.revalidateSource=async()=>{calls++;};fresh.adapter.prepared.sourceCheckedAt=Date.now();
  await fresh.submit();assert.equal(calls,0);
- const stale=submission({mode:'clone'});stale.adapter.revalidateSource=async()=>{calls++;};stale.adapter.prepared.sourceCheckedAt=Date.now()-16000;
+ const stale=submission({mode:'clone'});const revalidate=stale.adapter.revalidateSource;
+ stale.adapter.revalidateSource=async()=>{calls++;return revalidate();};stale.adapter.prepared.sourceCheckedAt=Date.now()-16000;
  await stale.submit();assert.equal(calls,1);
 });
 test('按钮仍在加载时出现的失败提示不当作结果；平台拒绝后列表出现新实例不自动绑定；跳回列表后读列表失败仍记为已受理',async()=>{
@@ -224,21 +251,51 @@ test('按钮仍在加载时出现的失败提示不当作结果；平台拒绝�
  const accepted=submission();accepted.adapter.scanInstances=async()=>{throw Object.assign(Error('list loading'),{code:'LIST_LOADING'});};
  const receipt=await accepted.submit();assert.equal(receipt.instanceId,null);assert.equal(receipt.evidence,'accepted-navigation-only');assert.ok(receipt.acceptedAt);
 });
-test('复制数据盘时克隆页地址的源数据盘容量为空不能当作 0',()=>{
- const s=submission({mode:'clone'});s.view.url='https://www.autodl.com/cloneInstance?region=beijing-B&id=synthetic-source&copy_data_disk=1&use_address=&image_cuda=12.1&expand_size=';
- assert.throws(()=>s.adapter.readClonePage(s.task.config),{code:'DISK_UNKNOWN'});
- s.view.url+='0';assert.equal(s.adapter.readClonePage(s.task.config).extraDiskGB,0);
+test('复制数据盘时，源数据盘容量为空或缺失均不能当作 0',()=>{
+ const s=submission({mode:'clone'}), url=s.view.url;
+ for (const suffix of ['', '&expand_size=']) {
+   s.view.url=url.replace('&expand_size=0', suffix);
+   assert.throws(()=>s.adapter.readClonePage(s.task.config),{code:'DISK_UNKNOWN'});
+ }
+ s.view.url=url;assert.equal(s.adapter.readClonePage(s.task.config).extraDiskGB,0);
 });
-test('实例列表同一页两行读成同一个实例 ID 时停止对账；新实例沿用源实例名称时仍按它自己的 ID 认作新实例',async()=>{
- const s=submission();const a=s.adapter;a.settle=async()=>{};a.checkPage=async()=>{};
- a.page={locator:()=>({count:async()=>0,isEnabled:async()=>false})};
- a.readInstancePage=async()=>({texts:['x'],instances:[{id:'stable-diffusion1',ids:['stable-diffusion1','realaaaa-000001']},{id:'stable-diffusion1',ids:['stable-diffusion1','realbbbb-000002']}]});
- await assert.rejects(AutoDLBrowserAdapter.prototype.scanInstances.call(a,'',{settled:true}),{code:'DOM_CHANGED'});
- // 基线里只有源实例这一行（名称片段 + 源实例 ID）；新实例名称相同，但它自己的 ID 不在基线中
- s.task.operation={stage:'accepted',quote:s.quote,baselineIds:['stable-diffusion1','sourceaa-000001']};
- const rows=[{id:'stable-diffusion1',ids:['stable-diffusion1','sourceaa-000001'],region:'北京B区',gpuModel:'RTX 4090',gpuCount:1,hostNumber:'900机'},
-   {id:'stable-diffusion1',ids:['stable-diffusion1','newclone-000002'],region:'北京B区',gpuModel:'RTX 4090',gpuCount:1,hostNumber:'922机'}];
- assert.deepEqual(a.newTargets(rows,s.task).map(i=>i.id),['newclone-000002']);
+test('克隆准备后 CUDA 或待复制的数据盘容量变化时，点击前停止', async () => {
+ for (const [before, after, code] of [
+   ['image_cuda=12.1', 'image_cuda=12.4', 'SOURCE_CHANGED'],
+   ['image_cuda=12.1', 'image_cuda=12.123', 'CUDA_SOURCE'],
+   ['expand_size=0', 'expand_size=1073741824', 'SOURCE_CHANGED'],
+ ]) {
+   const s=submission({mode:'clone'});
+   await assert.rejects(s.adapter.submit(s.task,s.quote,()=>s.view.events.push('mark'),async()=>{
+     s.view.url=s.view.url.replace(before, after);
+   }),{code});
+   assert.deepEqual(s.view.events,[]);
+ }
+});
+test('克隆源重新核验时发现卡数变化，点击前停止', async () => {
+ const s=submission({mode:'clone'}), revalidate=s.adapter.revalidateSource;
+ s.adapter.revalidateSource=async()=>({...await revalidate(),gpuCount:2});
+ await assert.rejects(s.submit,{code:'SOURCE_CHANGED'});
+ assert.deepEqual(s.view.events,[]);
+});
+test('按钮仅标记为禁用但已有失败提示时，保留待核对状态', async () => {
+ const s=submission();s.view.afterClick='toast';const read=s.adapter.page.evaluate;
+ s.adapter.page.evaluate=async(fn,args)=>{
+   const r=await read(fn,args);return args[0]==='read'?{...r,button:{disabled:true,loading:false}}:r;
+ };
+ await assert.rejects(s.submit,e=>e.code==='SUBMIT_UNCLEAR'&&e.notCreated!==true);
+ assert.deepEqual(s.view.events,['mark','click']);
+});
+test('点击后提交按钮消失且有失败提示，保留待核对状态', async () => {
+ const s=submission();s.view.afterClick='toast';s.view.buttonMissing=true;
+ await assert.rejects(s.submit,e=>e.code==='SUBMIT_UNCLEAR'&&e.notCreated!==true);
+ assert.deepEqual(s.view.events,['mark','click']);
+});
+test('新实例沿用源实例名称时仍按自己的正式 ID 对账', () => {
+  const s = submission();
+  s.task.operation = { stage:'accepted', quote:s.quote, baselineIds:['sourceaa-000001'] };
+  const rows = ['sourceaa-000001','newclone-000002'].map(id => ({ id, name: 'stable-diffusion1', region:'北京B区', gpuModel:'RTX 4090', gpuCount:1, hostNumber:'922机' }));
+  assert.deepEqual(s.adapter.newTargets(rows,s.task).map(i=>i.id),['newclone-000002']);
 });
 test('先前被拒绝的点击之后，别的主机上出现的相符新实例会被报告为可能多租；别的任务已绑定的实例不算',()=>{
  const s=submission();const a=s.adapter;
@@ -251,4 +308,69 @@ test('先前被拒绝的点击之后，别的主机上出现的相符新实例�
  a.claimedIds=()=>new Set(['late0001-aaaaaa']);assert.deepEqual(a.strays(s.task,rows,'bound001-aaaaaa'),[]);
  assert.deepEqual(a.newTargets(rows,s.task).map(i=>i.id),['bound001-aaaaaa']);
  s.task.submitRejections=[];assert.deepEqual(a.strays(s.task,rows,'bound001-aaaaaa'),[]);
+});
+
+test('报价在标记页面提示期间过期时不标记点击', async t => {
+  const s = submission();
+  let now = s.quote.preparedAt + 59900;
+  t.mock.method(Date, 'now', () => now);
+  s.adapter.markClickSignals = async () => { now += 101; };
+  await assert.rejects(s.submit, { code: 'QUOTE_STALE' });
+  assert.deepEqual(s.view.events, []);
+});
+
+test('克隆源状态在最终表单读取期间过期时不标记点击', async t => {
+  const s = submission({ mode: 'clone' });
+  let now = s.quote.preparedAt;
+  t.mock.method(Date, 'now', () => now);
+  s.adapter.prepared.sourceCheckedAt = now - 14000;
+  const verify = s.adapter.verifyPreparedForm.bind(s.adapter);
+  let checks = 0;
+  s.adapter.verifyPreparedForm = async (...args) => {
+    const result = await verify(...args);
+    if (++checks === 2) now += 1001;
+    return result;
+  };
+  await assert.rejects(s.submit, { code: 'SOURCE_STALE' });
+  assert.deepEqual(s.view.events, []);
+});
+
+test('重新读取克隆源状态过久时不把读取完成时点当成新快照', async t => {
+  const s = submission({ mode: 'clone' });
+  let now = s.quote.preparedAt;
+  t.mock.method(Date, 'now', () => now);
+  s.adapter.prepared.sourceCheckedAt = now - 16000;
+  const readSource = s.adapter.revalidateSource;
+  s.adapter.revalidateSource = async task => {
+    now += 16000;
+    return readSource(task);
+  };
+  await assert.rejects(s.submit, { code: 'SOURCE_STALE' });
+  assert.deepEqual(s.view.events, []);
+});
+
+
+test('付费按钮的等待上限按任务截止时间与写盘耗时收紧', async t => {
+  const s = submission();
+  let now = s.quote.preparedAt;
+  t.mock.method(Date, 'now', () => now);
+  s.task.deadlineAt = now + 1000;
+  await s.adapter.submit(s.task, s.quote, () => {
+    s.view.events.push('mark');
+    now += 250;
+  });
+  assert.deepEqual(s.view.events, ['mark', 'click']);
+  assert.equal(s.view.clickTimeout, 750);
+});
+
+test('写入提交标记期间超过时限时不向浏览器发送点击', async t => {
+  const s = submission();
+  let now = s.quote.preparedAt;
+  t.mock.method(Date, 'now', () => now);
+  s.task.deadlineAt = now + 100;
+  await assert.rejects(s.adapter.submit(s.task, s.quote, () => {
+    s.view.events.push('mark');
+    now += 100;
+  }), { code: 'TASK_EXPIRED' });
+  assert.deepEqual(s.view.events, ['mark']);
 });

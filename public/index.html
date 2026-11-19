@@ -5,7 +5,7 @@
   <meta name="local-token" content="__LOCAL_TOKEN__">
   <title>GPU 候机室 · AutoDL 监测台</title>
   <link rel="icon" type="image/svg+xml" href="/favicon.svg"><link rel="stylesheet" href="/style.css">
-  <script src="/app.js" defer></script><script src="/account.js" defer></script><script src="/images.js" defer></script><script src="/ai.js" defer></script><script src="/plan.js" defer></script>
+  <script src="/app.js" defer></script><script src="/account.js" defer></script><script src="/images.js" defer></script><script src="/ai.js" defer></script><script src="/plan.js" type="module"></script>
 </head>
 <body>
   <aside class="sidebar">
@@ -15,7 +15,7 @@
     <button class="nav-item" data-view="notifications"><span><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 8a6 6 0 0 0-12 0c0 7-3 7-3 9h18c0-2-3-2-3-9M10 21h4"/></svg></span>消息中心 <b id="unread" class="count">0</b></button>
     <button class="nav-item" data-view="ai"><span><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m12 3 2.6 6.4L21 12l-6.4 2.6L12 21l-2.6-6.4L3 12l6.4-2.6L12 3Z"/><path d="M20 2v4m-2-2h4"/></svg></span>AI 环境与选卡 <small>可选</small></button>
     <button class="nav-item" data-view="settings"><span><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9.5 3-.7 2.3-2 .9L4.5 6l-2 3.5L4 11.2v2L2.5 15l2 3.5 2.3-.2 2 .9.7 2.3h5l.7-2.3 2-.9 2.3.2 2-3.5-1.5-1.8v-2l1.5-1.7-2-3.5-2.3.2-2-.9-.7-2.3h-5Z"/><circle cx="12" cy="12" r="3"/></svg></span>通知设置</button>
-    <div class="sidebar-bottom"><span class="online-dot"></span>本地服务 <span id="connection">连接中</span><p>电脑与服务持续运行时监测。<br>从发现空卡到分配成功仍有竞争。</p><span class="version">v0.2.1 · 普通容器实例</span></div>
+    <div class="sidebar-bottom"><span class="online-dot"></span>本地服务 <span id="connection">连接中</span><p>电脑与服务持续运行时监测。<br>从发现空卡到分配成功仍有竞争。</p><span class="version">v0.3.0 · 普通容器实例</span></div>
   </aside>
   <main>
     <header class="topbar"><span class="breadcrumb">工作空间 <span>/</span> <b id="view-title">资源监测</b></span><div class="top-actions"><span id="clock"></span><button id="desktop-notify" class="button small">开启桌面提醒</button></div></header>
@@ -25,11 +25,11 @@
       <div class="metrics"><article><span>监测与执行中</span><strong id="metric-active">0</strong><small>任务持久化保存</small></article><article><span>已完成任务</span><strong id="metric-done">0</strong><small>真实 AutoDL 任务</small></article><article><span>需要你处理</span><strong id="metric-attention">0</strong><small>登录、核对或复制失败</small></article><article class="gpu-metric"><span>本次目标资源</span><strong id="metric-gpu-model">尚未选择</strong><small id="metric-gpu-detail">由你指定，不自动代选</small></article></div>
       <div class="workspace-grid">
         <section class="panel composer"><div class="panel-heading"><div><h2>建立监测任务</h2><p>连接 AutoDL 账号后，按你的配置持续监测。</p></div><span class="step-tag">01 / 配置</span></div>
-          <div class="mode-tabs" role="tablist" aria-label="任务模式"><button type="button" class="mode active" data-mode="create" role="tab" aria-selected="true">＋ 新建实例<small>按环境与预算抢卡</small></button><button type="button" class="mode" data-mode="clone" role="tab" aria-selected="false">⇄ 迁移克隆<small>保留系统与数据盘</small></button></div>
+          <div class="mode-tabs" role="tablist" aria-label="任务模式"><button type="button" class="mode active" data-mode="create" role="tab" aria-selected="true">＋ 新建实例<small>按环境与预算监测资源</small></button><button type="button" class="mode" data-mode="clone" role="tab" aria-selected="false">⇄ 迁移克隆<small>保留系统与数据盘</small></button></div>
           <form id="task-form">
             <label>任务名称<input name="name" placeholder="例如：今晚的训练任务" maxlength="80"></label>
             <div class="field-grid"><label>运行平台<input value="AutoDL 真实账号" readonly aria-label="运行平台"></label><label>发现空卡后<select name="action"><option value="execute" selected>自动创建并开机</option><option value="observe">只通知，停在提交之前</option></select></label></div>
-            <div id="live-note" class="notice">请先打开专用浏览器登录。默认找到空闲 GPU 后自动创建并开机，需要勾选下方费用授权；想先试运行可选“只通知”。不能保证抢到资源。</div>
+            <div id="live-note" class="notice">请先打开专用浏览器登录。默认找到空闲 GPU 后自动创建并开机，需要勾选下方费用授权；想先试运行可选“只通知”。空闲状态以提交时为准。</div>
             <fieldset class="region-field"><legend id="region-label">监测地区 <small>可多选</small></legend><div id="regions" class="region-options"></div></fieldset>
             <label><span id="gpu-model-title">GPU 精确型号</span><select name="gpuModel" required aria-describedby="gpu-model-hint"><option value="" disabled selected>请先点“同步 AutoDL 型号”</option><option value="__custom__">其他型号（精确填写）</option></select></label>
             <label id="custom-gpu-field" class="hidden">其他 GPU 精确型号<input name="customGpuModel" maxlength="80" placeholder="按 AutoDL 完整名称填写，如 A100 80GB" aria-describedby="gpu-model-hint" disabled></label>
@@ -39,15 +39,36 @@
             <input name="cuda" type="hidden" value="">
             <p id="cuda-hint" class="hint">新建时 CUDA 随下方选择的官方镜像带入，宿主驱动需支持它；扩容数据盘可能在关机后继续计费。</p>
             <div id="create-fields" class="image-picker">
+              <fieldset class="image-source"><legend>镜像来源</legend><div class="image-source-options">
+                <label><input type="radio" name="imageSource" value="official" checked>官方基础镜像</label>
+                <label><input type="radio" name="imageSource" value="private">我的镜像</label>
+                <label><input type="radio" name="imageSource" value="community">社区镜像</label>
+              </div></fieldset>
+              <div id="official-image-fields">
               <div class="image-picker-heading"><strong>AutoDL 官方基础镜像</strong><button id="sync-images" type="button" class="button small">同步官方镜像</button></div>
-              <p id="image-status" class="hint" role="status" aria-live="polite">登录后点击同步，依次选择框架、框架版本、Python 和 CUDA。</p>
+              <p id="image-status" class="hint" role="status" aria-live="polite">优先恢复上次选择和已读菜单；缺少选项时手动补读，需要更新时再刷新。</p>
               <div class="field-grid"><label>框架名称<select id="image-framework" aria-label="镜像框架" disabled><option value="">请先同步官方镜像</option></select></label><label>框架版本<select id="image-version" aria-label="镜像框架版本" disabled><option value="">请先选择框架</option></select></label><label>Python 版本（系统）<select id="image-python" aria-label="镜像 Python 版本" disabled><option value="">请先选择框架版本</option></select></label><label>CUDA 版本<select id="image-cuda" aria-label="镜像 CUDA 版本" disabled><option value="">请先选择 Python</option></select></label></div>
               <label>已选镜像完整路径<input name="imagePath" value="" placeholder="完成上方四级选择后自动生成" readonly aria-describedby="image-status"></label>
-              <p class="hint">选项按上一级从 AutoDL 当前基础镜像菜单读取，不自动拼接或替换版本。提交前会再次核对；克隆继承源实例环境。</p>
+              <p class="hint">已读菜单和上次选择保存在当前浏览器；未读分支手动补读，不自动拼接或替换版本。实际创建前会再次核对；克隆继承源实例环境。</p>
+              </div>
+              <div id="private-image-fields" class="hidden">
+                <div class="image-picker-heading"><strong>我的镜像</strong><button id="sync-private-images" type="button" class="button small">同步我的镜像</button></div>
+                <p id="private-image-status" class="hint" role="status" aria-live="polite">登录后点“同步我的镜像”，只读读取 AutoDL“我的镜像”列表的名称、UUID、状态和 CUDA。</p>
+                <label>选择镜像<select id="private-image" aria-describedby="private-image-status" disabled><option value="">请先同步我的镜像</option></select></label>
+                <p class="hint">列表只保存在当前页面，重新登录后需再同步。AutoDL 创建页只按名称选择镜像，重名、未就绪或读不出 CUDA 的镜像不能选。实际创建前会重新读取列表，核对 UUID、名称、状态和 CUDA。</p>
+              </div>
+              <div id="community-image-fields" class="hidden">
+                <div class="image-picker-heading"><strong>社区镜像</strong></div>
+                <div class="community-search"><label>完整镜像名称<input id="community-image-name" maxlength="160" autocomplete="off" spellcheck="false" placeholder="与 AutoDL 搜索结果中的名称完全一致，不含“:v版本”" aria-describedby="community-image-status"></label><button id="search-community-image" type="button" class="button small">搜索版本</button></div>
+                <p id="community-image-status" class="hint" role="status" aria-live="polite">按完整名称只读搜索，列出各版本写明的 CUDA；名称不完全相同的结果不会被选用。</p>
+                <label>镜像版本<select id="community-image-version" aria-describedby="community-image-status" disabled><option value="">请先搜索镜像版本</option></select></label>
+                <p class="hint">实际创建前会在新建表单中重新搜索并选择这一版本，核对页面显示的“名称:v版本”和 CUDA；版本不可用时停止，不改用其他版本。</p>
+              </div>
             </div>
             <div id="clone-fields" class="hidden">
               <div id="live-source-fields"><label>选择源实例<select name="sourceId" aria-describedby="source-summary"><option value="">请先同步 AutoDL 实例</option></select></label><button id="refresh-sources" type="button" class="button small">同步实例列表</button><p id="source-summary" class="hint" role="status">选中已关机的源实例后，地区固定为源实例所在地区，GPU 型号和数量默认与源实例相同、可以更换。源实例只被读取，不会被改动。</p></div>
               <label class="check-label"><input type="checkbox" name="copyDataDisk" checked>同时复制数据盘</label>
+              <div class="model-sync"><p id="clone-model-status" class="hint" role="status" aria-live="polite">请选择源实例和目标型号，再核对克隆菜单。</p><button id="check-clone-model" type="button" class="button small" aria-describedby="clone-model-status" disabled>核对克隆型号</button></div>
               <div id="copy-disk-note" class="notice">克隆系统盘并复制数据盘，目标扩容至少等于源扩容。源实例会保留。</div>
             </div>
             <div class="form-divider"><span>AutoDL 官方报价</span><small>人民币 · 按量计费</small></div>
@@ -94,49 +115,37 @@
     <section id="notifications" class="view hidden"><div class="page-heading"><div><span class="eyebrow">ONLY WHEN IT MATTERS</span><h1>消息中心</h1><p>资源命中、完成、失败和需要操作时，在这里查看。</p></div><button id="read-notifications" class="button">全部标为已读</button></div><section class="panel" id="notification-list"></section></section>
     <section id="settings" class="view hidden"><div class="page-heading"><div><span class="eyebrow">STAY CONNECTED</span><h1>通知设置</h1><p>站内消息始终开启。可同时发送到自己的 Webhook 和 AutoDL 微信。</p></div></div><section class="panel settings-panel"><form id="settings-form"><h2>Webhook</h2><label class="check-label"><input type="checkbox" name="webhookEnabled">启用 HTTPS Webhook</label><label>接收地址<input name="webhookUrl" type="text" placeholder="https://你的服务/notify" autocomplete="off"></label><label>Bearer Token（可选）<input name="webhookToken" type="password" autocomplete="new-password"></label><p class="hint">使用通用 JSON 格式，字段见 README。含签名或特殊消息格式的机器人需要你自己的转发服务。</p><div class="form-divider"><span>AutoDL 官方微信</span></div><label class="check-label"><input type="checkbox" name="wechatEnabled">启用 AutoDL 微信通知</label><label>开发者 Token<input name="wechatToken" type="password" autocomplete="new-password"></label><p class="hint">需先在 AutoDL 绑定微信，再在账号页面获取 Token。程序不会代你创建 Token 或绑定账号。</p><label class="check-label"><input type="checkbox" name="rememberCredentials" checked>在本机加密记住通知凭据</label><div id="notification-storage-hint" class="notice">未勾选时凭据仅在本次服务中使用。记住时由当前 Windows 用户保护；请勿分享 .runtime 目录。</div><button class="button primary" type="submit">保存通知设置</button></form></section></section>
     <section id="ai" class="view hidden">
-      <div class="page-heading"><div><span class="eyebrow">ENVIRONMENT &amp; GPU PLANNING</span><h1>AI 环境与选卡</h1><p>读懂项目的运行条件，算出哪些 GPU 型号能用，再一键填入新建任务。规则部分不需要模型；需要时用你自己的模型 API Key（DeepSeek、百炼等）补充规则读不出的内容。</p></div><span id="ai-status" class="badge neutral">未启用</span></div>
+      <div class="page-heading"><div><span class="eyebrow">ENVIRONMENT &amp; GPU PLANNING</span><h1>AI 环境与选卡</h1><p>选择项目文件夹，写下运行目标，由你自己 API Key 上的 DeepSeek 建议 GPU、卡数与环境；程序按知识库和已同步的 AutoDL 型号目录核验，配置可填入新建任务。</p></div><span id="ai-status" class="badge neutral">未启用</span></div>
       <section class="panel ai-panel plan-panel" aria-labelledby="plan-title"><form id="plan-form">
-        <div class="panel-heading"><div><h2 id="plan-title">环境与选卡规划</h2><p>粘贴 README、requirements.txt、environment.yml 或报错日志。程序读出版本与显存要求，对照“同步 AutoDL 型号”得到的目录，给出可用型号、各地区空闲数和官方镜像。</p></div><span class="step-tag">AI · 规划</span></div>
-        <label>你要做什么（可选，模型据此在多个显存数字中选择）<input name="request" maxlength="1200" placeholder="例如：LoRA 微调 7B 模型；推理 Vicuna-13B"></label>
-        <label>项目资料<textarea name="projectText" rows="7" maxlength="24000" placeholder="粘贴项目的 README 片段、依赖文件或报错。克隆到其他型号前，可在源实例运行下方命令，把输出贴进来检查目标卡能否运行。"></textarea></label>
-        <label class="ai-file-label">或选择文本文件追加到上方<input id="plan-file" type="file" accept=".txt,.md,.yml,.yaml,.toml,.cfg,.ini,.py,.log,.json"></label>
-        <div class="field-grid"><label>计划卡数<select name="gpuCount"><option>1</option><option>2</option><option>4</option><option>8</option></select></label>
-          <label class="check-label plan-model"><input type="checkbox" name="useModel">让 AI 补充规则读不出的约束</label></div>
-        <label id="plan-consent" class="check-label hidden"><input type="checkbox" name="consent"><span id="plan-consent-text">我已检查本次文本，同意交给所选模型分析</span></label>
-        <div class="ai-actions"><button class="button primary" id="plan-submit" type="submit">分析并选卡</button></div>
-        <p id="plan-status" class="hint" role="status" aria-live="polite">只读取本表单文本，不连接 AutoDL、不创建任务。型号结论依赖上次同步的型号目录。</p>
+        <div class="panel-heading"><div><h2 id="plan-title">AI 选卡</h2><p>AI 会读项目资料、对照知识库和型号目录给出每张卡的结论；信息不够时先问你几个问题。只读取本表单文本和本机保存的型号目录，不创建任务。</p></div><span class="step-tag">AI · 选卡</span></div>
+        <p id="plan-setup" class="notice hidden">还没有可用的 API Key：在下方“DeepSeek 设置”填写你自己的 Key 并启用。没有 Key 时也可以点“按规则估算”，结果只作参考。</p>
+        <label>你要做什么<input name="request" maxlength="1200" placeholder="例如：推理 Qwen2.5-14B；LoRA 微调 7B 模型；跑 Stable Diffusion WebUI 出图"></label>
+        <label class="ai-file-label">选择项目文件夹<input id="plan-folder" type="file" webkitdirectory multiple aria-describedby="plan-folder-hint plan-folder-status"></label>
+        <p id="plan-folder-hint" class="hint">先在本机整理依赖、配置、启动代码和相关说明，再由你检查后发送。跳过运行资料、密钥文件、数据和缓存；权重只取名称与大小。重新选择会替换下方资料，也可以直接粘贴文本。</p>
+        <div id="plan-project-summary" hidden><p id="plan-folder-status" class="hint" role="status" aria-live="polite"></p><details id="plan-project-files"><summary>查看已整理的文件与行号</summary><ul class="plan-file-list"></ul></details><button id="plan-folder-clear" type="button" class="button small">清除项目资料</button></div>
+        <label>项目资料预览（可检查与删改）<textarea name="projectText" rows="9" maxlength="24000" placeholder="选择文件夹后，这里显示准备发送的资料；也可以直接粘贴配置、启动代码或检查输出。没有 README 或 requirements 也能从代码整理；材料不足时 AI 会追问。"></textarea></label>
+        <div class="field-grid"><label>计划卡数<select name="gpuCount"><option value="auto" selected>让 AI 建议</option><option value="1">1 张（固定）</option><option value="2">2 张（固定）</option><option value="3">3 张（固定）</option><option value="4">4 张（固定）</option><option value="5">5 张（固定）</option><option value="6">6 张（固定）</option><option value="7">7 张（固定）</option><option value="8">8 张（固定）</option><option value="10">10 张（固定）</option><option value="12">12 张（固定）</option></select></label></div>
+        <p class="hint">已指定卡数时按该值分析；让 AI 建议时会给出卡数与依据。型号和库存来自上次同步的目录，费用以 AutoDL 官方报价为准。</p>
+        <label id="plan-consent" class="check-label"><input type="checkbox" name="consent"><span id="plan-consent-text">我已检查本次文本，同意发送给 DeepSeek 分析（使用自己的 API Key，可能产生费用）</span></label>
+        <div class="ai-actions"><button class="button primary" id="plan-submit" type="submit">AI 分析并选卡</button><button class="button small" id="plan-cancel" type="button" disabled>取消等待</button><button class="button small" id="plan-rules" type="button">按规则估算</button></div>
+        <p id="plan-status" class="hint" role="status" aria-live="polite">分析只读取本表单文本和本机保存的型号目录，不连接 AutoDL、不创建任务。型号结论依赖上次同步的型号目录。</p>
       </form></section>
+      <section class="panel ai-panel plan-questions" id="plan-questions" hidden aria-live="polite"><form id="plan-answers"></form></section>
       <section class="panel ai-panel ai-results" id="plan-results" hidden aria-live="polite"></section>
-      <div class="ai-layout">
-        <section class="panel ai-panel"><form id="ai-settings-form">
-          <h2>模型设置（可选）</h2>
-          <label class="check-label"><input type="checkbox" name="enabled">启用 AI 分析</label>
-          <label>模型接口<select name="provider" id="ai-provider"></select></label>
-          <label>Base URL<input name="baseUrl" type="url" placeholder="模型服务的 HTTPS 基础地址" maxlength="2048" autocomplete="off"></label>
-          <p class="hint" id="ai-provider-hint"></p>
-          <label>模型 ID<input name="model" placeholder="填写账号已开通的模型 ID" maxlength="150" autocomplete="off"></label>
-          <label>API Key<input name="apiKey" type="password" placeholder="填写自己的 Key；留空可保留当前连接已有 Key" maxlength="2048" autocomplete="new-password" spellcheck="false"></label>
-          <p class="hint" id="ai-key-status">尚未配置 API Key。</p>
-          <label class="check-label"><input type="checkbox" name="rememberKey">记住 API Key 到本机</label>
-          <p id="ai-storage-hint" class="hint">勾选记住后由当前 Windows 用户加密保护，下次自动恢复为已配置；真实 Key 不回填页面。不勾选时仅在本次服务中使用。</p>
-          <div class="field-grid"><label>超时（秒）<input name="timeoutSeconds" type="number" min="5" max="120" value="60" required></label><label>输出 Token 上限<input name="maxTokens" type="number" min="256" max="4096" value="2048" required></label></div>
-          <p class="hint">更换接口类型或 Base URL 时需重新填写 Key。保存设置不会请求模型；分析可能产生服务商费用，输出上限不代表费用封顶。</p>
-          <div class="ai-actions"><button class="button primary" type="submit">保存 AI 设置</button><button class="button small" id="ai-clear-key" type="button">清除 Key 并停用</button></div>
-        </form></section>
-        <section class="panel ai-panel"><form id="ai-analysis-form">
-          <h2>分析项目或错误日志（文字建议）</h2>
-          <label>分析目标<select name="mode"><option value="plan">新建前：理解项目环境要求</option><option value="diagnose">运行后：诊断环境或启动问题</option></select></label>
-          <label>你的需求与硬约束<textarea name="request" rows="3" maxlength="1200" placeholder="例如：只使用我选择的 GPU 型号，请根据下面的依赖判断环境需求，指出还需要核实什么。" required></textarea></label>
-          <label>项目说明与依赖<textarea name="projectText" rows="6" maxlength="12000" placeholder="粘贴 README 相关片段、requirements.txt 或 environment.yml。不会自动读取你的仓库或数据盘。"></textarea></label>
-          <label class="ai-file-label">或选择文本文件追加到上方<input id="ai-project-file" type="file" accept=".txt,.md,.yml,.yaml,.toml,.json,.log,.sh,.py,.cfg,.ini"></label>
-          <label>脱敏后的错误日志<textarea name="errorText" rows="5" maxlength="12000" placeholder="故障诊断时必填。请移除密码、登录凭证及私有数据。"></textarea></label>
-          <p class="hint">三项文本合计最多 16000 字符。仅发送本表单文本；不会自动附加任务记录、账号凭证或数据盘文件。基础脱敏不能替代人工检查。</p>
-          <label class="check-label"><input type="checkbox" name="consent" required>我已检查本次文本，同意发送给所选模型服务商分析</label>
-          <div class="ai-actions"><button class="button primary" id="ai-analyze" type="submit" disabled>发送并分析</button><button class="button small" id="ai-cancel" type="button" disabled>取消等待</button></div>
-          <p id="ai-analysis-status" class="hint" role="status" aria-live="polite">填写并保存模型设置后可使用。</p>
-        </form></section>
-      </div>
-      <section class="panel ai-panel ai-results" id="ai-results" hidden aria-live="polite"></section>
+      <section class="panel ai-panel ai-settings-panel"><form id="ai-settings-form">
+        <h2>DeepSeek 设置</h2>
+        <label class="check-label"><input type="checkbox" name="enabled">启用 AI 选卡</label>
+        <input type="hidden" name="provider" value="deepseek">
+        <div class="field-grid"><label>DeepSeek 接口<input name="baseUrl" type="text" value="https://api.deepseek.com" readonly></label><label>模型 ID<input name="model" placeholder="deepseek-flash" maxlength="150" autocomplete="off"></label></div>
+        <p class="hint" id="ai-provider-hint"></p>
+        <label>API Key<input name="apiKey" type="password" placeholder="填写自己的 DeepSeek API Key；留空可保留当前已有的 Key" maxlength="2048" autocomplete="new-password" spellcheck="false"></label>
+        <p class="hint" id="ai-key-status">尚未配置 API Key。</p>
+        <label class="check-label"><input type="checkbox" name="rememberKey">记住 API Key 到本机</label>
+        <p id="ai-storage-hint" class="hint">勾选记住后由当前 Windows 用户加密保护，下次自动恢复为已配置；真实 Key 不回填页面。不勾选时仅在本次服务中使用。</p>
+        <div class="field-grid"><label>超时（秒）<input name="timeoutSeconds" type="number" min="5" max="180" value="90" required></label><label>输出 Token 上限<input name="maxTokens" type="number" min="256" max="8192" value="4096" required></label></div>
+        <p class="hint">保存设置不会请求模型。每次分析按 DeepSeek 的价格计费，输出上限不代表费用封顶。</p>
+        <div class="ai-actions"><button class="button primary" type="submit">保存设置</button><button class="button small" id="ai-clear-key" type="button">清除 Key 并停用</button></div>
+      </form></section>
     </section>
     <footer>GPU 候机室 <span>·</span> 本地工具，与 AutoDL 官方无隶属关系 <span>·</span> <span id="last-updated">等待首次连接</span></footer>
   </main>

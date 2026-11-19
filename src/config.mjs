@@ -1,8 +1,15 @@
 import { fail } from './errors.mjs';
 import { archCudaProblem } from './matching.mjs';
+import { CREATE_IMAGE_SOURCES, createImageSource, imageCuda, normalizeImageRef } from './images.mjs';
 export const REGIONS = ['北京B区', '西北B区', '重庆A区', '内蒙B区', '北京A区', '佛山区'];
 // GPU 型号不再内置预设：表单从 AutoDL 创建页按地区同步官方型号（gpu-catalog.mjs），其他型号由用户精确填写。
 export const GPU_MODEL_MAX_LENGTH = 80;
+export const GPU_COUNTS = Object.freeze([1, 2, 3, 4, 5, 6, 7, 8, 10, 12]);
+export function parseGpuCount(value, fallback = 1) {
+  if (value === undefined) return fallback;
+  const count = typeof value === 'string' && /^\d+$/.test(value.trim()) ? Number(value) : value;
+  return GPU_COUNTS.includes(count) ? count : null;
+}
 export const POLL_SECONDS = Object.freeze({ min: 1, max: 600, default: 1 });
 // 首页优先：每轮只读各地区第一页，命中即核验；后续页面按间隔完整翻页兜底。默认值按用户要求设为20秒，不是测得的最优值。
 export const SCAN_SCOPES = ['full', 'first-page'];
@@ -34,24 +41,33 @@ export function normalizeConfig(input = {}) {
   if (!['observe', 'execute'].includes(action)) fail('CONFIG', '执行方式无效');
   if (action === 'execute' && input.paidConsent !== true) fail('CONSENT', '自动创建会产生 AutoDL 费用，请在表单中明确启用并确认预算');
   const gpuModel = normalizeGpuModel(input.gpuModel);
-  const regions = [...new Set((Array.isArray(input.regions) ? input.regions : ['北京B区']).map(x => text(x, 20)))];
+  if (input.regions !== undefined && (!Array.isArray(input.regions) || input.regions.some(region => typeof region !== 'string')))
+    fail('CONFIG', '地区必须由有效地区组成');
+  const regions = [...new Set((input.regions ?? ['北京B区']).map(x => x.trim()))];
   if (!regions.length || regions.some(x => !REGIONS.includes(x))) fail('CONFIG', '至少选择一个有效地区');
   if (mode === 'clone' && regions.length !== 1) fail('CONFIG', '克隆任务必须指定源实例所在的单个地区');
-  // 克隆继承源实例的系统盘环境，CUDA 在首次检查时从 AutoDL 克隆页读取，不再由用户填写；新建按所选镜像。
-  const cuda = mode === 'clone' ? '' : text(input.cuda || '12.1', 10);
-  if (mode === 'create' && !/^1\d\.\d{1,2}$/.test(cuda)) fail('CONFIG', 'CUDA 版本请写成 12.1、12.8、13.0 等格式');
-  const gpuCount = num(input.gpuCount, 1, 1, 12, 'GPU 数量', true);
-  if (![1,2,3,4,5,6,7,8,10,12].includes(gpuCount)) fail('CONFIG', 'AutoDL 数量选项不支持此 GPU 数量');
+  // 旧新建任务使用基础镜像，克隆继续从源实例读取 CUDA。
+  const imageSource = mode === 'clone' ? null : createImageSource(input);
+  if (mode === 'create' && !CREATE_IMAGE_SOURCES.includes(imageSource)) fail('CONFIG', '镜像来源无效');
+  const customImage = mode === 'create' && imageSource !== 'official';
+  const imageRef = customImage ? normalizeImageRef(imageSource, input.imageRef) : null;
+  const cuda = mode === 'clone' ? '' : customImage ? input.cuda : text(input.cuda || '12.1', 10);
+  if (mode === 'create' && (typeof cuda !== 'string' || !/^1\d\.\d{1,2}$/.test(cuda)))
+    fail('CONFIG', customImage ? '所选镜像的 CUDA 未确认，请重新读取镜像目录' : 'CUDA 版本请写成 12.1、12.8、13.0 等格式');
+  const gpuCount = parseGpuCount(input.gpuCount);
+  if (gpuCount === null) fail('CONFIG', 'GPU 数量必须是 AutoDL 支持的 1–8、10 或 12 张');
   const sourceId = text(input.sourceId, 80);
   if (mode === 'clone' && !/^[a-zA-Z0-9]+-[a-zA-Z0-9]+$/.test(sourceId)) fail('CONFIG', '请填写完整源实例 ID（含中间横线）');
-  const imagePath = (Array.isArray(input.imagePath) ? input.imagePath : text(input.imagePath, 500).split('/')).map(x => text(x, 150)).filter(Boolean);
-  if (mode === 'create') {
+  const imagePath = imageSource === 'official'
+    ? (Array.isArray(input.imagePath) ? input.imagePath : text(input.imagePath, 500).split('/')).map(x => text(x, 150)).filter(Boolean)
+    : [];
+  if (imageSource === 'official') {
     if (imagePath.length !== 4) fail('CONFIG', '请填写基础镜像四级完整路径：框架 / 框架版本 / Python(系统) / CUDA');
-    const imageCuda = imagePath.at(-1).match(/^(?:CUDA\s*)?(1\d\.\d{1,2})$/i)?.[1];
-    if (imageCuda !== cuda) fail('CONFIG', '镜像路径最后一级 CUDA 必须与任务 CUDA 完全一致');
-    // AutoDL 下单前会对这种组合弹出架构提示，本程序不代为确认，因此建任务时就拒绝。
+    if (imageCuda(imagePath.at(-1)) !== cuda) fail('CONFIG', '镜像路径最后一级 CUDA 必须与任务 CUDA 完全一致');
+  }
+  if (mode === 'create') {
     const arch = archCudaProblem(gpuModel, cuda);
-    if (arch) fail('CONFIG', arch + '。AutoDL 会在下单前提示该架构的 GPU 需要更高的 CUDA，请改选 CUDA 12.8 及以上的官方镜像或其他 GPU 型号');
+    if (arch) fail('CONFIG', arch + '。请改选 CUDA 12.8 及以上的镜像或其他 GPU 型号');
   }
   // 旧任务继续尊重既有价格边界；新表单明确选择按官方实时报价。
   const pricePolicy=input.pricePolicy ?? 'limits';
@@ -66,7 +82,7 @@ export function normalizeConfig(input = {}) {
     name: text(input.name || `${mode === 'clone' ? '迁移克隆' : '新建实例'} · ${gpuModel}`, 80),
     provider, mode, action, paidConsent: action === 'execute', gpuModel, gpuCount, regions, cuda,
     sourceId: mode === 'clone' ? sourceId : '',
-    imagePath: mode === 'create' ? imagePath : [],
+    imageSource, imagePath, imageRef,
     copyDataDisk: mode === 'clone' && input.copyDataDisk !== false,
     balanceGuard: input.balanceGuard === true, includeVouchers: input.includeVouchers === true,
     expectedHours: num(input.expectedHours, 1, 0.1, 8760, '预计运行小时'),

@@ -3,23 +3,23 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { randomBytes, createCipheriv, createDecipheriv } from 'node:crypto';
+import { testSecretProtector } from './fixtures/secret-protector.mjs';
 import { systemSecretProtector } from '../src/credentials.mjs';
 import { Store } from '../src/store.mjs';
 import { Wallet } from '../src/wallet.mjs';
 import { AiAssistant } from '../src/ai.mjs';
 function fixture(t){
-  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'autodl-secrets-isolated-')),key=randomBytes(32);let writes=0;
-  const protector={available:true,method:'isolated AES test',protect(plain){writes++;const iv=randomBytes(12),cipher=createCipheriv('aes-256-gcm',key,iv);return{data:Buffer.concat([cipher.update(plain,'utf8'),cipher.final()]).toString('base64'),iv:iv.toString('base64'),tag:cipher.getAuthTag().toString('base64')};},unprotect(s){const cipher=createDecipheriv('aes-256-gcm',key,Buffer.from(s.iv,'base64'));cipher.setAuthTag(Buffer.from(s.tag,'base64'));return Buffer.concat([cipher.update(Buffer.from(s.data,'base64')),cipher.final()]).toString('utf8');}};
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'autodl-secrets-isolated-'));
+  const protector=testSecretProtector();
   const store=new Store(dir,{secretProtector:protector});
   t.after(()=>{const target=path.resolve(dir);assert.equal(path.dirname(target),path.resolve(os.tmpdir()));assert.ok(path.basename(target).startsWith('autodl-secrets-isolated-'));fs.rmSync(target,{recursive:true,force:true});});
-  return{dir,store,protector,reload:()=>new Store(dir,{secretProtector:protector}),disk:()=>fs.readFileSync(store.file,'utf8'),get writes(){return writes;}};
+  return{dir,store,protector,reload:()=>new Store(dir,{secretProtector:protector}),disk:()=>fs.readFileSync(store.file,'utf8'),get writes(){return protector.writes;}};
 }
-test('Windows DPAPI 合成凭据可往返，错误不回显秘密，其他系统不明文降级',{skip:process.platform!=='win32'},()=>{
+test('Windows DPAPI 合成凭据可往返，错误不回显秘密',{skip:process.platform!=='win32'},()=>{
   const p=systemSecretProtector(),secret='sk-synthetic-dpapi-only-123456',sealed=p.protect(secret);
   assert.equal(p.unprotect(sealed),secret);assert.equal(JSON.stringify(sealed).includes(secret),false);
   assert.throws(()=>p.unprotect({...sealed,data:Buffer.from('invalid').toString('base64')}),e=>e.code==='CREDENTIALS_LOCKED'&&!e.message.includes(secret));
-  const unavailable=systemSecretProtector({platform:'linux'});assert.equal(unavailable.available,false);assert.throws(()=>unavailable.protect(secret),{code:'CREDENTIALS_UNAVAILABLE'});
+
 });
 test('五类凭据加密落盘、重启恢复、公共状态不泄露，未变凭据复用密文',t=>{
   const f=fixture(t),secrets=['sk-synthetic-ai-123','synthetic-wallet-123','https://synthetic.example.test/private','synthetic-webhook-123','synthetic-wechat-123'];

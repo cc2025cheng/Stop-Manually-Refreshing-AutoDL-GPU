@@ -1,3 +1,5 @@
+import { createImageSource, imageRefKey } from './images.mjs';
+
 export function gpuKey(value) { return String(value || '').toUpperCase().replace(/[\s_-]/g, ''); }
 export function cudaParts(value) {
   if (!/^1\d\.\d{1,2}$/.test(String(value))) return null;
@@ -58,6 +60,8 @@ export function verifyQuote(quote, config, source) {
   if (!(Number.isFinite(quote.storageDaily) && quote.storageDaily >= 0 && (officialPricing(config) || quote.storageDaily <= config.maxStorageDaily))) reasons.push('磁盘日费未知、无效或超限');
   if (!Number.isFinite(quote.extraDiskGB) || quote.extraDiskGB < requiredDiskGB(config, source)) reasons.push('目标扩容小于源数据盘或未知');
   if (quote.imageVerified !== true) reasons.push('镜像/源环境未确认');
+  if (config.mode === 'create' && createImageSource(config) !== 'official'
+    && quote.imageKey !== imageRefKey(createImageSource(config), config.imageRef, config.cuda)) reasons.push('报价镜像与任务不一致');
   if (config.mode === 'clone' && quote.copyDataDisk !== wantsDataDisk(config)) reasons.push(wantsDataDisk(config) ? '未确认复制数据盘' : '数据盘复制选项与任务不一致');
   return reasons;
 }

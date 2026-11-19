@@ -3,7 +3,7 @@ let accountBusy = null, instanceSignature = null, sourceLocked = false, manualRe
 let pricingSnapshot = null, pricingFormSignature = null, pricingError = '', pricingRevision = 0, walletSettingsLoaded = false;
 function currentPricingSignature() {
   const c=taskPayload();
-  return JSON.stringify([c.provider,c.mode,c.gpuModel,c.gpuCount,c.regions,c.cuda,c.sourceId,c.imagePath,c.copyDataDisk,c.extraDiskGB]);
+  return JSON.stringify([c.provider,c.mode,c.gpuModel,c.gpuCount,c.regions,c.cuda,c.sourceId,c.imageSource??null,c.imageRef??null,c.imagePath,c.copyDataDisk,c.extraDiskGB]);
 }
 function clearPricing() { pricingSnapshot=null;pricingFormSignature=null;pricingError='';pricingRevision++;renderPricing(); }
 function currentQuote() {

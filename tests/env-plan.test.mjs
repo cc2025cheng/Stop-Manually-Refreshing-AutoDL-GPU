@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { parseSpec, satisfies, excludesFrom, unsatisfiable, normalizeSpecText, gpuSpec, extractConstraints, checkModelItems,
-  mergeConstraints, planGpus, buildPlan, imageHint, pickImageOption, normalizeImageHint, archFit, sizeEstimate, vramNeed } from '../src/env-plan.mjs';
+import { parseSpec, satisfies, excludesFrom, unsatisfiable, normalizeSpecText, gpuSpec, extractConstraints,
+  planGpus, buildPlan, imageHint, pickImageOption, normalizeImageHint, archFit, sizeEstimate, vramNeed } from '../src/env-plan.mjs';
 import { syntheticImageOptions } from './fixtures/images.mjs';
 
 // 合成型号目录：名称取自 AutoDL 创建页的真实写法，库存为虚构数字。
@@ -42,22 +42,6 @@ test('规则只认明确写法：依赖固定版本、CUDA 构建、Python、显
   assert.equal(many.vramGB.ambiguous, true); assert.deepEqual(many.vramGB.candidates, [14, 28]);
   assert.deepEqual(extractConstraints("['sm_50', 'sm_80', 'sm_86', 'sm_90']").archList.value, ['sm_50', 'sm_80', 'sm_86', 'sm_90']);
 });
-test('模型补充：只收白名单字段，引用必须是原文且包含该值；依赖版本以规则为准，显存按需求取模型的值', () => {
-  const source = 'Vicuna-7B requires around 14GB of GPU memory. Vicuna-13B requires around 28GB of GPU memory.\ntorch==2.1.0';
-  const { accepted, rejected } = checkModelItems([
-    { field: 'vramGB', value: '28', evidence: 'Vicuna-13B requires around 28GB of GPU memory.' },
-    { field: 'torch', value: '>=2.3', evidence: 'torch==2.1.0' },
-    { field: 'vramGB', value: '40', evidence: '训练需要 40GB 显存' },
-    { field: 'gpuCount', value: '2', evidence: 'Vicuna-13B requires around 28GB' },
-    { field: 'command', value: 'rm -rf /', evidence: 'torch==2.1.0' },
-    { field: 'feature', value: 'flash-attn', evidence: 'torch==2.1.0' },
-  ], source);
-  assert.deepEqual(accepted.map(a => a.field), ['vramGB']);
-  assert.deepEqual(rejected.map(r => r.reason), ['引用中没有该版本号', '引用不是输入资料中的原文', '引用中没有该数值', '不在允许的字段内', '特性名称无效或引用中没有']);
-  const merged = mergeConstraints(extractConstraints(source), [...accepted, { field: 'torch', spec: [['>=', '2.0']], evidence: 'torch==2.1.0' }]);
-  assert.equal(merged.vramGB.value, 28); assert.equal(merged.vramGB.source, 'model'); assert.match(merged.vramGB.note, /14、28/);
-  assert.deepEqual(merged.torch.spec, [['==', '2.1.0']]); assert.match(merged.torch.note, /以依赖文件为准/);
-});
 test('选卡：旧 CUDA 排除 Ampere/Ada/Blackwell，torch 2.1 排除 Blackwell，显存不足排除，CPU 排除，未知型号需核对', () => {
   // 架构与版本的判断（写明显存需求，只看架构）
   const old = verdicts('torch==1.8.1+cu102\n需要至少 8GB 显存');
@@ -68,10 +52,8 @@ test('选卡：旧 CUDA 排除 Ampere/Ada/Blackwell，torch 2.1 排除 Blackwell
   assert.equal(mid['RTX 3080 Ti'], 'excluded'); assert.equal(mid['CPU'], 'excluded'); assert.equal(mid['vGPU-32GB'], 'check'); assert.equal(mid['RTX 6000D'], 'check');
   const fresh = verdicts('torch>=2.7\npip install torch --index-url https://download.pytorch.org/whl/cu128\n需要至少 8GB 显存');
   assert.equal(fresh['RTX 5090'], 'ok'); assert.equal(fresh['V100-SXM2-32GB'], 'warn');
-  // 资料里出现 flash-attn 只提醒；模型按用户目标确认需要时才排除
+  // 规则估算里资料出现 flash-attn 只提醒（是否必须由 AI 选卡按用户目标判断）
   assert.equal(verdicts('flash-attn\n需要至少 8GB 显存')['V100-SXM2-32GB'], 'warn');
-  const needs = mergeConstraints(extractConstraints('训练需要 flash-attn\n需要至少 8GB 显存'), [{ field: 'feature', value: 'flash-attn', evidence: '训练需要 flash-attn' }]);
-  assert.equal(planGpus(CATALOG, needs).find(g => g.model === 'V100-SXM2-32GB').status, 'excluded');
 });
 test('克隆前检查：源环境 get_arch_list 不含目标卡可用内核时排除，同主版本低版本内核视为兼容', () => {
   assert.equal(archFit(89, ['sm_80', 'sm_86']), 'compatible'); assert.equal(archFit(120, ['sm_80', 'sm_90']), 'none');
@@ -134,29 +116,22 @@ test('资料写明的显存是别的模型大小时改按估算；说不清是�
   // 没写需求、资料有多个模型大小而写明的显存没提到最大的那个：满足的卡也只是有风险
   assert.equal(st('the 2B model needs at least 8GB VRAM\nWe also release a 27B model.')['A800-80GB-NVLink'], 'warn');
   // 写明的显存与需求是同一大小时照常以资料为准
-  assert.equal(st('Vicuna-13B requires around 28GB of GPU memory.', '推理 Vicuna-13B')['RTX 5090'], 'ok');
+  assert.equal(st('Vicuna-13B requires around 28GB of GPU memory.', '推理 Vicuna-13B')['RTX 5090'], 'warn');
+  assert.equal(st('Vicuna-13B requires around 28GB of GPU memory.\ntorch==2.7.0+cu128', '推理 Vicuna-13B')['RTX 5090'], 'ok');
 });
-test('模型补充的数值与版本按完整数字核对；规则读到明确的显存时模型只能调高', () => {
-  const src = 'Vicuna-13B requires around 28GB of GPU memory.\ntorch==2.1.0\nPython 3.10\nWe recommend Qwen-14B.\nPyTorch 2.10\nCUDA 12.8\n+cu121';
-  const { accepted, rejected } = checkModelItems([
-    { field: 'vramGB', value: '13', evidence: 'Vicuna-13B requires around 28GB' }, { field: 'vramGB', value: '2', evidence: 'torch==2.1.0' },
-    { field: 'vramGB', value: '0.5', evidence: 'torch==2.1.0' }, { field: 'vramGB', value: '3', evidence: 'Python 3.10' }, { field: 'vramGB', value: '14', evidence: 'We recommend Qwen-14B.' },
-    { field: 'torch', value: '==2.1', evidence: 'PyTorch 2.10' }, { field: 'torch', value: '==2.8', evidence: 'CUDA 12.8' }, { field: 'python', value: '==3.1', evidence: 'Python 3.10' },
-    { field: 'vramGB', value: '28', evidence: 'Vicuna-13B requires around 28GB' }, { field: 'torch', value: '==2.1', evidence: 'torch==2.1.0' },
-    { field: 'python', value: '==3.10', evidence: 'Python 3.10' }, { field: 'cuda', value: '12.1', evidence: '+cu121' },
-  ], src);
-  assert.deepEqual(accepted.map(a => a.field), ['vramGB', 'torch', 'python', 'cuda']); assert.equal(accepted[0].value, 28);
-  assert.equal(rejected.length, 8); assert.equal(rejected[2].reason, '数值无效');
-  const many = checkModelItems(Array.from({ length: 14 }, () => ({ field: 'vramGB', value: '28', evidence: 'Vicuna-13B requires around 28GB' })), src);
-  assert.equal(many.accepted.length, 12); assert.match(many.rejected[0].reason, /超过 12 条/);
-  const rules = extractConstraints('推理需要至少 24GB 显存\n小模型 14GB 也可以');
-  const lower = mergeConstraints(rules, [{ field: 'vramGB', value: 14, evidence: '小模型 14GB 也可以' }]);
-  assert.equal(lower.vramGB.value, 24); assert.equal(lower.vramGB.source, 'rule'); assert.match(lower.vramGB.note, /较低的 14GB/);
-  assert.equal(mergeConstraints(rules, [{ field: 'vramGB', value: 40, evidence: '推理需要至少 24GB 显存' }]).vramGB.value, 40);
-  const other = extractConstraints('the 70B model needs at least 140GB VRAM\nthe 7B model needs 16GB', { request: '推理 7B' });
-  assert.equal(mergeConstraints(other, [{ field: 'vramGB', value: 16, evidence: 'the 7B model needs 16GB' }]).vramGB.value, 16);
-  const byModel = mergeConstraints(extractConstraints('需要至少 24GB 显存\nTested with torch 2.1'), [{ field: 'torch', spec: [['==', '2.1']], evidence: 'Tested with torch 2.1' }]);
-  assert.match(planGpus(CATALOG, byModel).find(g => g.model === 'RTX 5090').reasons.join(' '), /来自模型补充，请核对原文/);
+test('规则识别预训练模型的推理任务，多卡全参训练需核对分片', () => {
+  for (const request of ['用预训练的 7B 模型推理', 'Inference with a pre-trained 7B model', '从已训练好的 7B 模型开始推理']) {
+    assert.equal(sizeEstimate('', request).task, 'infer', request);
+    assert.equal(sizeEstimate('', request).totalGB, 17, request);
+  }
+  assert.equal(sizeEstimate('', '从头预训练一个 7B 模型').task, 'full');
+  assert.equal(sizeEstimate('', '推理 7B GGUF').totalGB, 17);
+  assert.equal(sizeEstimate('', '推理 7B GGUF Q4_K_M').totalGB, 5);
+  const constraints = extractConstraints('全参数微调 7B');
+  const g = planGpus(CATALOG, constraints, { gpuCount: 8 }).find(g => g.model === 'RTX 4090');
+  assert.equal(vramNeed(constraints, 8).gb, 15);
+  assert.equal(g.status, 'warn');
+  assert.match(g.reasons.join(' '), /ZeRO-3、FSDP/);
 });
 test('超长空白输入不会让规划规则长时间占用后台；常见写法仍能读出', () => {
   const n = 23900;

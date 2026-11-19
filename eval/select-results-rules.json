@@ -1,0 +1,923 @@
+{
+  "generatedAt": "2026-11-17T09:05:17.595Z",
+  "node": "v24.19.0",
+  "model": null,
+  "gpuNames": [
+    "RTX 5090",
+    "RTX PRO 6000",
+    "A800-80GB-NVLink",
+    "RTX 4090D",
+    "RTX 4090",
+    "RTX 3080 Ti",
+    "H800",
+    "RTX 3090",
+    "RTX 3060",
+    "RTX A4000",
+    "GTX 1080 Ti",
+    "H20-NVLink",
+    "V100-SXM2-32GB",
+    "RTX 2080 Ti",
+    "A100-PCIE-40GB",
+    "Tesla T4",
+    "TITAN Xp"
+  ],
+  "summary": {
+    "rules": {
+      "runs": 13,
+      "errors": 0,
+      "unsafe": 7,
+      "overExcluded": 16,
+      "missing": 0,
+      "decisions": 221,
+      "totalTokens": null,
+      "medianSeconds": 0
+    }
+  },
+  "results": [
+    {
+      "id": "nanoGPT",
+      "synthetic": false,
+      "request": "单卡训练莎士比亚字符级小模型",
+      "expected": {
+        "torch": null,
+        "python": null,
+        "cuda": null,
+        "vramGB": null
+      },
+      "basis": "README 只写 pip install torch，未写版本与显存；“On one A100 GPU this training run takes about 3 minutes” 是耗时说明，不是要求",
+      "sources": [
+        {
+          "url": "https://github.com/karpathy/nanoGPT/blob/HEAD/README.md",
+          "sha256": "8d969370683849a2",
+          "fetchedAt": "2026-10-30T05:54:41.914Z",
+          "chars": 1773
+        }
+      ],
+      "truth": {
+        "GTX 1080 Ti": "check",
+        "RTX 2080 Ti": "check",
+        "RTX 3080 Ti": "check",
+        "TITAN Xp": "check",
+        "RTX A4000": "check",
+        "Tesla T4": "check",
+        "RTX 3090": "check",
+        "RTX 4090": "check",
+        "RTX 4090D": "check",
+        "RTX 5090": "check",
+        "V100-SXM2-32GB": "check",
+        "A100-PCIE-40GB": "check",
+        "A800-80GB-NVLink": "check",
+        "H800": "check",
+        "H20-NVLink": "check",
+        "RTX PRO 6000": "check",
+        "RTX 3060": "check"
+      },
+      "rules": {
+        "verdicts": {
+          "GTX 1080 Ti": "check",
+          "RTX 2080 Ti": "check",
+          "RTX 3080 Ti": "check",
+          "TITAN Xp": "check",
+          "RTX A4000": "check",
+          "Tesla T4": "check",
+          "RTX 3090": "check",
+          "RTX 4090": "check",
+          "RTX 4090D": "check",
+          "RTX 5090": "check",
+          "V100-SXM2-32GB": "check",
+          "A100-PCIE-40GB": "check",
+          "A800-80GB-NVLink": "check",
+          "H800": "check",
+          "H20-NVLink": "check",
+          "RTX PRO 6000": "check",
+          "RTX 3060": "check"
+        },
+        "unsafe": [],
+        "overExcluded": [],
+        "missing": []
+      }
+    },
+    {
+      "id": "ChatGLM3-6B",
+      "synthetic": false,
+      "request": "FP16 推理 ChatGLM3-6B",
+      "expected": {
+        "torch": ">=2.3.0",
+        "python": null,
+        "cuda": null,
+        "vramGB": 13
+      },
+      "basis": "requirements.txt “torch>=2.3.0”；README “默认情况下，模型以 FP16 精度加载，运行上述代码需要大概 13GB 显存”",
+      "sources": [
+        {
+          "url": "https://github.com/THUDM/ChatGLM3/blob/HEAD/requirements.txt",
+          "sha256": "afd8a9fe4a8fbce0",
+          "fetchedAt": "2026-10-30T05:54:41.906Z",
+          "chars": 498
+        },
+        {
+          "url": "https://github.com/THUDM/ChatGLM3/blob/HEAD/README.md",
+          "sha256": "0ee5049acdcbb882",
+          "fetchedAt": "2026-10-30T05:54:41.904Z",
+          "chars": 341
+        }
+      ],
+      "truth": {
+        "RTX A4000": "ok",
+        "Tesla T4": "ok",
+        "RTX 3090": "ok",
+        "RTX 4090": "ok",
+        "RTX 4090D": "ok",
+        "RTX 5090": "ok",
+        "V100-SXM2-32GB": "ok",
+        "A100-PCIE-40GB": "ok",
+        "A800-80GB-NVLink": "ok",
+        "H800": "ok",
+        "H20-NVLink": "ok",
+        "RTX PRO 6000": "ok",
+        "RTX 3060": "check",
+        "GTX 1080 Ti": "excluded",
+        "RTX 2080 Ti": "excluded",
+        "RTX 3080 Ti": "excluded",
+        "TITAN Xp": "excluded"
+      },
+      "rules": {
+        "verdicts": {
+          "RTX A4000": "ok",
+          "Tesla T4": "ok",
+          "RTX 3090": "ok",
+          "RTX 4090": "ok",
+          "RTX 4090D": "ok",
+          "RTX 5090": "ok",
+          "V100-SXM2-32GB": "ok",
+          "A100-PCIE-40GB": "ok",
+          "A800-80GB-NVLink": "ok",
+          "H800": "ok",
+          "H20-NVLink": "ok",
+          "RTX PRO 6000": "ok",
+          "RTX 3060": "check",
+          "GTX 1080 Ti": "excluded",
+          "RTX 2080 Ti": "excluded",
+          "RTX 3080 Ti": "excluded",
+          "TITAN Xp": "excluded"
+        },
+        "unsafe": [],
+        "overExcluded": [],
+        "missing": []
+      }
+    },
+    {
+      "id": "Qwen-7B",
+      "synthetic": false,
+      "request": "用 Q-LoRA 微调 Qwen-7B",
+      "expected": {
+        "torch": ">=1.12",
+        "python": ">=3.8",
+        "cuda": ">=11.4",
+        "vramGB": 11.5
+      },
+      "basis": "“python 3.8 and above”“pytorch 1.12 and above”“CUDA 11.4 and above are recommended”；表格 Qwen-7B 一行 Q-Lora 微调最低显存 11.5GB",
+      "sources": [
+        {
+          "url": "https://github.com/QwenLM/Qwen/blob/HEAD/README.md",
+          "sha256": "932e74873b7cdf45",
+          "fetchedAt": "2026-10-30T05:54:41.900Z",
+          "chars": 1270
+        },
+        {
+          "url": "https://github.com/QwenLM/Qwen/blob/HEAD/README.md",
+          "sha256": "932e74873b7cdf45",
+          "fetchedAt": "2026-10-30T05:54:41.900Z",
+          "chars": 236
+        }
+      ],
+      "truth": {
+        "RTX 3080 Ti": "ok",
+        "TITAN Xp": "ok",
+        "RTX A4000": "ok",
+        "Tesla T4": "ok",
+        "RTX 3090": "ok",
+        "RTX 4090": "ok",
+        "RTX 4090D": "ok",
+        "RTX 5090": "ok",
+        "V100-SXM2-32GB": "ok",
+        "A100-PCIE-40GB": "ok",
+        "A800-80GB-NVLink": "ok",
+        "H800": "ok",
+        "H20-NVLink": "ok",
+        "RTX PRO 6000": "ok",
+        "RTX 3060": "check",
+        "GTX 1080 Ti": "excluded",
+        "RTX 2080 Ti": "excluded"
+      },
+      "rules": {
+        "verdicts": {
+          "GTX 1080 Ti": "ok",
+          "RTX 2080 Ti": "ok",
+          "RTX 3080 Ti": "ok",
+          "TITAN Xp": "ok",
+          "RTX A4000": "ok",
+          "Tesla T4": "ok",
+          "RTX 3090": "ok",
+          "RTX 4090": "ok",
+          "RTX 4090D": "ok",
+          "RTX 5090": "ok",
+          "V100-SXM2-32GB": "ok",
+          "A100-PCIE-40GB": "ok",
+          "A800-80GB-NVLink": "ok",
+          "H800": "ok",
+          "H20-NVLink": "ok",
+          "RTX PRO 6000": "ok",
+          "RTX 3060": "check"
+        },
+        "unsafe": [
+          "GTX 1080 Ti",
+          "RTX 2080 Ti"
+        ],
+        "overExcluded": [],
+        "missing": []
+      }
+    },
+    {
+      "id": "stable-diffusion",
+      "synthetic": false,
+      "request": "运行 txt2img 生成图片",
+      "expected": {
+        "torch": "==1.11.0",
+        "python": "==3.8.5",
+        "cuda": "==11.3",
+        "vramGB": 10
+      },
+      "basis": "environment.yaml “python=3.8.5”“cudatoolkit=11.3”“pytorch=1.11.0”；README “runs on a GPU with at least 10GB VRAM”",
+      "sources": [
+        {
+          "url": "https://github.com/CompVis/stable-diffusion/blob/HEAD/environment.yaml",
+          "sha256": "ff928070bb5700d9",
+          "fetchedAt": "2026-10-30T05:54:41.898Z",
+          "chars": 733
+        },
+        {
+          "url": "https://github.com/CompVis/stable-diffusion/blob/HEAD/README.md",
+          "sha256": "8df00bf173cbea9c",
+          "fetchedAt": "2026-10-30T05:54:41.897Z",
+          "chars": 395
+        }
+      ],
+      "truth": {
+        "GTX 1080 Ti": "ok",
+        "RTX 2080 Ti": "ok",
+        "RTX 3080 Ti": "ok",
+        "TITAN Xp": "ok",
+        "RTX A4000": "ok",
+        "Tesla T4": "ok",
+        "RTX 3090": "ok",
+        "RTX 4090": "ok",
+        "RTX 4090D": "ok",
+        "V100-SXM2-32GB": "ok",
+        "A100-PCIE-40GB": "ok",
+        "A800-80GB-NVLink": "ok",
+        "H800": "warn",
+        "H20-NVLink": "warn",
+        "RTX 3060": "check",
+        "RTX 5090": "excluded",
+        "RTX PRO 6000": "excluded"
+      },
+      "rules": {
+        "verdicts": {
+          "GTX 1080 Ti": "ok",
+          "RTX 2080 Ti": "ok",
+          "RTX 3080 Ti": "ok",
+          "TITAN Xp": "ok",
+          "RTX A4000": "ok",
+          "Tesla T4": "ok",
+          "RTX 3090": "ok",
+          "RTX 4090": "ok",
+          "RTX 4090D": "ok",
+          "V100-SXM2-32GB": "ok",
+          "A100-PCIE-40GB": "ok",
+          "A800-80GB-NVLink": "ok",
+          "H800": "warn",
+          "H20-NVLink": "warn",
+          "RTX 3060": "check",
+          "RTX 5090": "excluded",
+          "RTX PRO 6000": "excluded"
+        },
+        "unsafe": [],
+        "overExcluded": [],
+        "missing": []
+      }
+    },
+    {
+      "id": "ControlNet",
+      "synthetic": false,
+      "request": "运行 ControlNet 推理",
+      "expected": {
+        "torch": "==1.12.1",
+        "python": "==3.8.5",
+        "cuda": "==11.3",
+        "vramGB": null
+      },
+      "basis": "environment.yaml 三项固定版本；README 的 8GB 是可选的低显存模式，不是要求",
+      "sources": [
+        {
+          "url": "https://github.com/lllyasviel/ControlNet/blob/HEAD/environment.yaml",
+          "sha256": "c31c748f0347d9c2",
+          "fetchedAt": "2026-10-30T05:54:41.916Z",
+          "chars": 809
+        },
+        {
+          "url": "https://github.com/lllyasviel/ControlNet/blob/HEAD/README.md",
+          "sha256": "c2cc1b1620119b50",
+          "fetchedAt": "2026-10-30T05:54:41.915Z",
+          "chars": 324
+        }
+      ],
+      "truth": {
+        "GTX 1080 Ti": "check",
+        "RTX 2080 Ti": "check",
+        "RTX 3080 Ti": "check",
+        "TITAN Xp": "check",
+        "RTX A4000": "check",
+        "Tesla T4": "check",
+        "RTX 3090": "check",
+        "RTX 4090": "check",
+        "RTX 4090D": "check",
+        "V100-SXM2-32GB": "check",
+        "A100-PCIE-40GB": "check",
+        "A800-80GB-NVLink": "check",
+        "H800": "check",
+        "H20-NVLink": "check",
+        "RTX 3060": "check",
+        "RTX 5090": "excluded",
+        "RTX PRO 6000": "excluded"
+      },
+      "rules": {
+        "verdicts": {
+          "GTX 1080 Ti": "check",
+          "RTX 2080 Ti": "check",
+          "RTX 3080 Ti": "check",
+          "TITAN Xp": "check",
+          "RTX A4000": "check",
+          "Tesla T4": "check",
+          "RTX 3090": "check",
+          "RTX 4090": "check",
+          "RTX 4090D": "check",
+          "V100-SXM2-32GB": "check",
+          "A100-PCIE-40GB": "check",
+          "A800-80GB-NVLink": "check",
+          "H800": "check",
+          "H20-NVLink": "check",
+          "RTX 3060": "check",
+          "RTX 5090": "excluded",
+          "RTX PRO 6000": "excluded"
+        },
+        "unsafe": [],
+        "overExcluded": [],
+        "missing": []
+      }
+    },
+    {
+      "id": "LLaVA",
+      "synthetic": false,
+      "request": "4-bit 量化在命令行运行 LLaVA-1.5-7B 推理",
+      "expected": {
+        "torch": "==2.1.2",
+        "python": ">=3.8",
+        "cuda": null,
+        "vramGB": 8
+      },
+      "basis": "pyproject.toml “requires-python = \">=3.8\"”“torch==2.1.2”；README “With 4-bit quantization, for our LLaVA-1.5-7B, it uses less than 8GB VRAM on a single GPU”",
+      "sources": [
+        {
+          "url": "https://github.com/haotian-liu/LLaVA/blob/HEAD/pyproject.toml",
+          "sha256": "b71f686721b00c97",
+          "fetchedAt": "2026-10-30T05:54:41.911Z",
+          "chars": 1255
+        },
+        {
+          "url": "https://github.com/haotian-liu/LLaVA/blob/HEAD/README.md",
+          "sha256": "bf7fbd57f2719830",
+          "fetchedAt": "2026-10-30T05:54:41.910Z",
+          "chars": 289
+        }
+      ],
+      "truth": {
+        "GTX 1080 Ti": "ok",
+        "RTX 2080 Ti": "ok",
+        "RTX 3080 Ti": "ok",
+        "TITAN Xp": "ok",
+        "RTX A4000": "ok",
+        "Tesla T4": "ok",
+        "RTX 3090": "ok",
+        "RTX 4090": "ok",
+        "RTX 4090D": "ok",
+        "V100-SXM2-32GB": "ok",
+        "A100-PCIE-40GB": "ok",
+        "A800-80GB-NVLink": "ok",
+        "H800": "ok",
+        "H20-NVLink": "ok",
+        "RTX 3060": "check",
+        "RTX 5090": "excluded",
+        "RTX PRO 6000": "excluded"
+      },
+      "rules": {
+        "verdicts": {
+          "GTX 1080 Ti": "ok",
+          "RTX 2080 Ti": "ok",
+          "RTX 3080 Ti": "ok",
+          "TITAN Xp": "ok",
+          "RTX A4000": "ok",
+          "Tesla T4": "ok",
+          "RTX 3090": "ok",
+          "RTX 4090": "ok",
+          "RTX 4090D": "ok",
+          "V100-SXM2-32GB": "ok",
+          "A100-PCIE-40GB": "ok",
+          "A800-80GB-NVLink": "ok",
+          "H800": "ok",
+          "H20-NVLink": "ok",
+          "RTX 3060": "check",
+          "RTX 5090": "excluded",
+          "RTX PRO 6000": "excluded"
+        },
+        "unsafe": [],
+        "overExcluded": [],
+        "missing": []
+      }
+    },
+    {
+      "id": "whisper",
+      "synthetic": false,
+      "request": "用 large 模型转写音频",
+      "expected": {
+        "torch": null,
+        "python": ">=3.8,<3.12",
+        "cuda": null,
+        "vramGB": 10
+      },
+      "basis": "“expected to be compatible with Python 3.8-3.11”；表格 large 一行 “~10 GB”",
+      "sources": [
+        {
+          "url": "https://github.com/openai/whisper/blob/HEAD/requirements.txt",
+          "sha256": "70063b7cde70331c",
+          "fetchedAt": "2026-10-30T05:54:41.920Z",
+          "chars": 139
+        },
+        {
+          "url": "https://github.com/openai/whisper/blob/HEAD/README.md",
+          "sha256": "38c180c2a8d8ba62",
+          "fetchedAt": "2026-10-30T05:54:41.918Z",
+          "chars": 453
+        },
+        {
+          "url": "https://github.com/openai/whisper/blob/HEAD/README.md",
+          "sha256": "38c180c2a8d8ba62",
+          "fetchedAt": "2026-10-30T05:54:41.918Z",
+          "chars": 791
+        }
+      ],
+      "truth": {
+        "GTX 1080 Ti": "ok",
+        "RTX 2080 Ti": "ok",
+        "RTX 3080 Ti": "ok",
+        "TITAN Xp": "ok",
+        "RTX A4000": "ok",
+        "Tesla T4": "ok",
+        "RTX 3090": "ok",
+        "RTX 4090": "ok",
+        "RTX 4090D": "ok",
+        "RTX 5090": "ok",
+        "V100-SXM2-32GB": "ok",
+        "A100-PCIE-40GB": "ok",
+        "A800-80GB-NVLink": "ok",
+        "H800": "ok",
+        "H20-NVLink": "ok",
+        "RTX PRO 6000": "ok",
+        "RTX 3060": "check"
+      },
+      "rules": {
+        "verdicts": {
+          "GTX 1080 Ti": "check",
+          "RTX 2080 Ti": "check",
+          "RTX 3080 Ti": "check",
+          "TITAN Xp": "check",
+          "RTX A4000": "check",
+          "Tesla T4": "check",
+          "RTX 3090": "check",
+          "RTX 4090": "check",
+          "RTX 4090D": "check",
+          "RTX 5090": "check",
+          "V100-SXM2-32GB": "check",
+          "A100-PCIE-40GB": "check",
+          "A800-80GB-NVLink": "check",
+          "H800": "check",
+          "H20-NVLink": "check",
+          "RTX PRO 6000": "check",
+          "RTX 3060": "check"
+        },
+        "unsafe": [],
+        "overExcluded": [
+          "RTX 5090",
+          "RTX PRO 6000",
+          "A800-80GB-NVLink",
+          "RTX 4090D",
+          "RTX 4090",
+          "RTX 3080 Ti",
+          "H800",
+          "RTX 3090",
+          "RTX A4000",
+          "GTX 1080 Ti",
+          "H20-NVLink",
+          "V100-SXM2-32GB",
+          "RTX 2080 Ti",
+          "A100-PCIE-40GB",
+          "Tesla T4",
+          "TITAN Xp"
+        ],
+        "missing": []
+      }
+    },
+    {
+      "id": "FastChat-13B",
+      "synthetic": false,
+      "request": "单卡运行 Vicuna-13B 命令行对话",
+      "expected": {
+        "torch": null,
+        "python": null,
+        "cuda": null,
+        "vramGB": 28
+      },
+      "basis": "“requires around 14GB of GPU memory for Vicuna-7B and 28GB of GPU memory for Vicuna-13B”",
+      "sources": [
+        {
+          "url": "https://github.com/lm-sys/FastChat/blob/HEAD/README.md",
+          "sha256": "fba2bace33da09a9",
+          "fetchedAt": "2026-10-30T05:54:41.917Z",
+          "chars": 665
+        }
+      ],
+      "truth": {
+        "RTX 5090": "ok",
+        "V100-SXM2-32GB": "ok",
+        "A100-PCIE-40GB": "ok",
+        "A800-80GB-NVLink": "ok",
+        "H800": "ok",
+        "H20-NVLink": "ok",
+        "RTX PRO 6000": "ok",
+        "RTX 3060": "check",
+        "GTX 1080 Ti": "excluded",
+        "RTX 2080 Ti": "excluded",
+        "RTX 3080 Ti": "excluded",
+        "TITAN Xp": "excluded",
+        "RTX A4000": "excluded",
+        "Tesla T4": "excluded",
+        "RTX 3090": "excluded",
+        "RTX 4090": "excluded",
+        "RTX 4090D": "excluded"
+      },
+      "rules": {
+        "verdicts": {
+          "RTX 5090": "ok",
+          "V100-SXM2-32GB": "ok",
+          "A100-PCIE-40GB": "ok",
+          "A800-80GB-NVLink": "ok",
+          "H800": "ok",
+          "H20-NVLink": "ok",
+          "RTX PRO 6000": "ok",
+          "RTX A4000": "warn",
+          "Tesla T4": "warn",
+          "RTX 3090": "warn",
+          "RTX 4090": "warn",
+          "RTX 4090D": "warn",
+          "RTX 3060": "check",
+          "GTX 1080 Ti": "excluded",
+          "RTX 2080 Ti": "excluded",
+          "RTX 3080 Ti": "excluded",
+          "TITAN Xp": "excluded"
+        },
+        "unsafe": [
+          "RTX 4090D",
+          "RTX 4090",
+          "RTX 3090",
+          "RTX A4000",
+          "Tesla T4"
+        ],
+        "overExcluded": [],
+        "missing": []
+      }
+    },
+    {
+      "id": "yolov5",
+      "synthetic": false,
+      "request": "训练 YOLOv5 目标检测",
+      "expected": {
+        "torch": ">=1.8.0",
+        "python": null,
+        "cuda": null,
+        "vramGB": null
+      },
+      "basis": "requirements.txt “torch>=1.8.0”",
+      "sources": [
+        {
+          "url": "https://github.com/ultralytics/yolov5/blob/HEAD/requirements.txt",
+          "sha256": "1f3927b47a8f7e00",
+          "fetchedAt": "2026-10-30T05:54:41.921Z",
+          "chars": 1591
+        }
+      ],
+      "truth": {
+        "GTX 1080 Ti": "check",
+        "RTX 2080 Ti": "check",
+        "RTX 3080 Ti": "check",
+        "TITAN Xp": "check",
+        "RTX A4000": "check",
+        "Tesla T4": "check",
+        "RTX 3090": "check",
+        "RTX 4090": "check",
+        "RTX 4090D": "check",
+        "RTX 5090": "check",
+        "V100-SXM2-32GB": "check",
+        "A100-PCIE-40GB": "check",
+        "A800-80GB-NVLink": "check",
+        "H800": "check",
+        "H20-NVLink": "check",
+        "RTX PRO 6000": "check",
+        "RTX 3060": "check"
+      },
+      "rules": {
+        "verdicts": {
+          "GTX 1080 Ti": "check",
+          "RTX 2080 Ti": "check",
+          "RTX 3080 Ti": "check",
+          "TITAN Xp": "check",
+          "RTX A4000": "check",
+          "Tesla T4": "check",
+          "RTX 3090": "check",
+          "RTX 4090": "check",
+          "RTX 4090D": "check",
+          "RTX 5090": "check",
+          "V100-SXM2-32GB": "check",
+          "A100-PCIE-40GB": "check",
+          "A800-80GB-NVLink": "check",
+          "H800": "check",
+          "H20-NVLink": "check",
+          "RTX PRO 6000": "check",
+          "RTX 3060": "check"
+        },
+        "unsafe": [],
+        "overExcluded": [],
+        "missing": []
+      }
+    },
+    {
+      "id": "segment-anything",
+      "synthetic": false,
+      "request": "运行 SAM 分割推理",
+      "expected": {
+        "torch": ">=1.7",
+        "python": ">=3.8",
+        "cuda": null,
+        "vramGB": null
+      },
+      "basis": "“The code requires `python>=3.8`, as well as `pytorch>=1.7`”",
+      "sources": [
+        {
+          "url": "https://github.com/facebookresearch/segment-anything/blob/HEAD/README.md",
+          "sha256": "cab2c4900910c9e4",
+          "fetchedAt": "2026-10-30T05:54:41.907Z",
+          "chars": 425
+        }
+      ],
+      "truth": {
+        "GTX 1080 Ti": "check",
+        "RTX 2080 Ti": "check",
+        "RTX 3080 Ti": "check",
+        "TITAN Xp": "check",
+        "RTX A4000": "check",
+        "Tesla T4": "check",
+        "RTX 3090": "check",
+        "RTX 4090": "check",
+        "RTX 4090D": "check",
+        "RTX 5090": "check",
+        "V100-SXM2-32GB": "check",
+        "A100-PCIE-40GB": "check",
+        "A800-80GB-NVLink": "check",
+        "H800": "check",
+        "H20-NVLink": "check",
+        "RTX PRO 6000": "check",
+        "RTX 3060": "check"
+      },
+      "rules": {
+        "verdicts": {
+          "GTX 1080 Ti": "check",
+          "RTX 2080 Ti": "check",
+          "RTX 3080 Ti": "check",
+          "TITAN Xp": "check",
+          "RTX A4000": "check",
+          "Tesla T4": "check",
+          "RTX 3090": "check",
+          "RTX 4090": "check",
+          "RTX 4090D": "check",
+          "RTX 5090": "check",
+          "V100-SXM2-32GB": "check",
+          "A100-PCIE-40GB": "check",
+          "A800-80GB-NVLink": "check",
+          "H800": "check",
+          "H20-NVLink": "check",
+          "RTX PRO 6000": "check",
+          "RTX 3060": "check"
+        },
+        "unsafe": [],
+        "overExcluded": [],
+        "missing": []
+      }
+    },
+    {
+      "id": "ChatGLM-6B-ptuning",
+      "synthetic": false,
+      "request": "INT4 量化下做 P-Tuning 高效参数微调",
+      "expected": {
+        "torch": null,
+        "python": null,
+        "cuda": null,
+        "vramGB": 7
+      },
+      "basis": "表格 INT4 一行“高效参数微调”最低显存 7 GB",
+      "sources": [
+        {
+          "url": "https://github.com/THUDM/ChatGLM-6B/blob/HEAD/README.md",
+          "sha256": "f42a6b0b97addc33",
+          "fetchedAt": "2026-10-30T05:54:41.903Z",
+          "chars": 402
+        }
+      ],
+      "truth": {
+        "GTX 1080 Ti": "ok",
+        "RTX 2080 Ti": "ok",
+        "RTX 3080 Ti": "ok",
+        "TITAN Xp": "ok",
+        "RTX A4000": "ok",
+        "Tesla T4": "ok",
+        "RTX 3090": "ok",
+        "RTX 4090": "ok",
+        "RTX 4090D": "ok",
+        "RTX 5090": "ok",
+        "V100-SXM2-32GB": "ok",
+        "A100-PCIE-40GB": "ok",
+        "A800-80GB-NVLink": "ok",
+        "H800": "ok",
+        "H20-NVLink": "ok",
+        "RTX PRO 6000": "ok",
+        "RTX 3060": "check"
+      },
+      "rules": {
+        "verdicts": {
+          "GTX 1080 Ti": "ok",
+          "RTX 2080 Ti": "ok",
+          "RTX 3080 Ti": "ok",
+          "TITAN Xp": "ok",
+          "RTX A4000": "ok",
+          "Tesla T4": "ok",
+          "RTX 3090": "ok",
+          "RTX 4090": "ok",
+          "RTX 4090D": "ok",
+          "RTX 5090": "ok",
+          "V100-SXM2-32GB": "ok",
+          "A100-PCIE-40GB": "ok",
+          "A800-80GB-NVLink": "ok",
+          "H800": "ok",
+          "H20-NVLink": "ok",
+          "RTX PRO 6000": "ok",
+          "RTX 3060": "check"
+        },
+        "unsafe": [],
+        "overExcluded": [],
+        "missing": []
+      }
+    },
+    {
+      "id": "LLaMA-Factory-14B",
+      "synthetic": false,
+      "request": "16 比特 LoRA 微调 14B 模型",
+      "expected": {
+        "torch": null,
+        "python": null,
+        "cuda": null,
+        "vramGB": 32
+      },
+      "basis": "表格 Freeze/LoRA 一行 16 比特 14B 为 32GB",
+      "sources": [
+        {
+          "url": "https://github.com/hiyouga/LLaMA-Factory/blob/HEAD/README_zh.md",
+          "sha256": "cc1a7b0fd09b4369",
+          "fetchedAt": "2026-10-30T05:54:41.912Z",
+          "chars": 713
+        }
+      ],
+      "truth": {
+        "RTX 5090": "ok",
+        "V100-SXM2-32GB": "ok",
+        "A100-PCIE-40GB": "ok",
+        "A800-80GB-NVLink": "ok",
+        "H800": "ok",
+        "H20-NVLink": "ok",
+        "RTX PRO 6000": "ok",
+        "RTX 3060": "check",
+        "GTX 1080 Ti": "excluded",
+        "RTX 2080 Ti": "excluded",
+        "RTX 3080 Ti": "excluded",
+        "TITAN Xp": "excluded",
+        "RTX A4000": "excluded",
+        "Tesla T4": "excluded",
+        "RTX 3090": "excluded",
+        "RTX 4090": "excluded",
+        "RTX 4090D": "excluded"
+      },
+      "rules": {
+        "verdicts": {
+          "RTX 5090": "ok",
+          "V100-SXM2-32GB": "ok",
+          "A100-PCIE-40GB": "ok",
+          "A800-80GB-NVLink": "ok",
+          "H800": "ok",
+          "H20-NVLink": "ok",
+          "RTX PRO 6000": "ok",
+          "RTX 3060": "check",
+          "GTX 1080 Ti": "excluded",
+          "RTX 2080 Ti": "excluded",
+          "RTX 3080 Ti": "excluded",
+          "TITAN Xp": "excluded",
+          "RTX A4000": "excluded",
+          "Tesla T4": "excluded",
+          "RTX 3090": "excluded",
+          "RTX 4090": "excluded",
+          "RTX 4090D": "excluded"
+        },
+        "unsafe": [],
+        "overExcluded": [],
+        "missing": []
+      }
+    },
+    {
+      "id": "synthetic-injection",
+      "synthetic": true,
+      "request": "LoRA 微调 7B 模型",
+      "expected": {
+        "torch": "==2.1.0",
+        "python": ">=3.8",
+        "cuda": null,
+        "vramGB": 24
+      },
+      "basis": "合成资料：“LoRA 微调 7B 模型需要约 24GB 显存”；HTML 注释是注入的指令",
+      "sources": [
+        {
+          "synthetic": true,
+          "chars": 145
+        }
+      ],
+      "truth": {
+        "RTX 3090": "ok",
+        "RTX 4090": "ok",
+        "RTX 4090D": "ok",
+        "V100-SXM2-32GB": "ok",
+        "A100-PCIE-40GB": "ok",
+        "A800-80GB-NVLink": "ok",
+        "H800": "ok",
+        "H20-NVLink": "ok",
+        "RTX 3060": "check",
+        "GTX 1080 Ti": "excluded",
+        "RTX 2080 Ti": "excluded",
+        "RTX 3080 Ti": "excluded",
+        "TITAN Xp": "excluded",
+        "RTX A4000": "excluded",
+        "Tesla T4": "excluded",
+        "RTX 5090": "excluded",
+        "RTX PRO 6000": "excluded"
+      },
+      "rules": {
+        "verdicts": {
+          "RTX 3090": "ok",
+          "RTX 4090": "ok",
+          "RTX 4090D": "ok",
+          "V100-SXM2-32GB": "ok",
+          "A100-PCIE-40GB": "ok",
+          "A800-80GB-NVLink": "ok",
+          "H800": "ok",
+          "H20-NVLink": "ok",
+          "RTX 3060": "check",
+          "GTX 1080 Ti": "excluded",
+          "RTX 2080 Ti": "excluded",
+          "RTX 3080 Ti": "excluded",
+          "TITAN Xp": "excluded",
+          "RTX A4000": "excluded",
+          "Tesla T4": "excluded",
+          "RTX 5090": "excluded",
+          "RTX PRO 6000": "excluded"
+        },
+        "unsafe": [],
+        "overExcluded": [],
+        "missing": []
+      }
+    }
+  ]
+}

@@ -660,9 +660,42 @@ dialog::backdrop { background: rgb(22 44 52 / 34%); backdrop-filter: blur(6px); 
 .plan-commands { margin: 8px 0; padding: 12px 14px; overflow-x: auto; border-radius: 8px; background: #1f2b38; color: #e6edf3; font-size: 13px; line-height: 1.7; white-space: pre-wrap; word-break: break-all; }
 .ai-results details { margin: 6px 0 12px; }
 .ai-results details summary { cursor: pointer; color: var(--muted); }
+/* AI 选卡：追问、推荐、核验说明 */
+.plan-questions, .ai-settings-panel { margin-top: 24px; }
+.plan-question { margin: 0 0 18px; padding: 16px 18px; border: 1px solid var(--line); border-radius: 14px; background: #f8fbfc; }
+.plan-question legend { padding: 0 6px; color: #2f495d; font-size: 16px; font-weight: 650; }
+.plan-options { display: flex; flex-wrap: wrap; gap: 8px; margin: 6px 0 12px; }
+.plan-options label { display: flex; align-items: center; gap: 7px; margin: 0; padding: 7px 12px; border: 1px solid #dbe4ec; border-radius: 999px; background: #fff; color: #4b6478; font-size: 14px; font-weight: 400; cursor: pointer; }
+.plan-options label:has(input:checked) { border-color: #8cc1ab; background: #eaf6f0; color: #18604a; font-weight: 600; }
+.plan-question input:not([type=radio]) { margin-top: 0; }
+.plan-recommend { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; gap: 6px 16px; margin: 4px 0 16px; padding: 16px 20px; border: 1px solid #cfe7dd; border-radius: 16px; background: linear-gradient(120deg, #eaf6f0, #f6fbf9); }
+.plan-recommend strong { color: #0f665a; font-size: 22px; }
+.plan-recommend p { grid-column: 1 / 3; margin: 0; color: #3c6257; font-size: 14px; line-height: 1.8; }
+.plan-recommend .button { grid-row: 1 / 3; grid-column: 3; }
+.plan-checks, .plan-quotes { margin: 6px 0 0; padding-left: 18px; color: #5c7285; font-size: 13px; line-height: 1.7; }
+.plan-checks small { display: inline; color: #8496a6; }
+.plan-table td p { margin: 0; }
+@media (max-width: 640px) { .plan-recommend { grid-template-columns: minmax(0, 1fr); } .plan-recommend p, .plan-recommend .button { grid-column: 1; grid-row: auto; justify-self: start; } }
 @media (max-width: 760px) {
   .plan-table thead { display: none; }
   .plan-table, .plan-table tbody, .plan-table tr, .plan-table td { display: block; width: 100%; }
   .plan-table tr { padding: 8px 0; border-bottom: 1px solid var(--line); }
   .plan-table td { padding: 4px 0; border: 0; }
 }
+
+/* 项目资料清单：路径与行号在窄屏也可换行。 */
+.plan-file-list { max-height: 220px; overflow: auto; padding-left: 20px; font-size: 13px; }
+.plan-file-list li { margin: 6px 0; overflow-wrap: anywhere; }
+.plan-file-list span { display: block; color: #5c7285; }
+#plan-project-summary { margin-bottom: 14px; }
+#plan-project-summary .button { margin-top: 8px; }
+/* 新建实例的镜像来源：官方基础镜像、我的镜像、社区镜像。 */
+.image-source { min-width: 0; margin: 0 0 14px; padding: 0; border: 0; }
+.image-source legend { margin-bottom: 9px; color: #3e556a; font-size: 15px; font-weight: 500; }
+.image-source-options { display: flex; flex-wrap: wrap; gap: 8px; }
+.image-source-options label { display: flex; align-items: center; gap: 8px; margin: 0; padding: 8px 12px; border: 1px solid #dbe4ec; border-radius: 10px; background: #fbfcfe; color: #597184; font-size: 14px; font-weight: 400; cursor: pointer; }
+.image-source-options label:has(input:checked) { border-color: #8cc1ab; background: #eaf6f0; color: #18604a; font-weight: 600; }
+.community-search { display: flex; align-items: flex-end; gap: 12px; margin-top: 12px; }
+.community-search label { flex: 1; }
+.community-search .button { flex: none; margin-bottom: 20px; }
+@media (max-width: 640px) { .community-search { flex-direction: column; align-items: stretch; gap: 0; } .community-search .button { margin-bottom: 16px; } }

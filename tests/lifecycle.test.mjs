@@ -8,23 +8,90 @@ import { SyntheticAdapter } from './fixtures/synthetic-adapter.mjs';
 import { AutoDLBrowserAdapter } from '../src/adapters/autodl.mjs';
 import { normalizeConfig } from '../src/config.mjs';
 import { Store } from '../src/store.mjs';
-import { randomBytes, createCipheriv, createDecipheriv } from 'node:crypto';
+import { testSecretProtector } from './fixtures/secret-protector.mjs';
+import { systemSecretProtector } from '../src/credentials.mjs';
 const config=(extra={})=>({provider:'autodl',mode:'create',action:'observe',gpuModel:'RTX 4090',regions:['北京B区'],cuda:'12.1',imagePath:['PyTorch','2.1.0','3.10(ubuntu22.04)','12.1'],pricePolicy:'official',...extra});
-async function fixture(t){
+async function fixture(t, secretProtector = testSecretProtector(), notifierOptions = {}) {
   const dir=fs.mkdtempSync(path.join(os.tmpdir(),'autodl-lifecycle-isolated-'));let ready=true,balance=100000,logouts=0,submits=0;
-  const key=randomBytes(32),secretProtector={available:true,method:'isolated AES test',protect(plain){const iv=randomBytes(12),c=createCipheriv('aes-256-gcm',key,iv),data=Buffer.concat([c.update(plain,'utf8'),c.final()]);return{data:data.toString('base64'),iv:iv.toString('base64'),tag:c.getAuthTag().toString('base64')};},unprotect(s){const c=createDecipheriv('aes-256-gcm',key,Buffer.from(s.iv,'base64'));c.setAuthTag(Buffer.from(s.tag,'base64'));return Buffer.concat([c.update(Buffer.from(s.data,'base64')),c.final()]).toString('utf8');}};
+
   const autodl=Object.assign(new SyntheticAdapter(),{sessionStatus:()=>({state:ready?'ready':'not_open',browserOpen:ready}),logout:async()=>{logouts++;ready=false;return{message:'isolated logout'};},submit:async()=>{submits++;throw Error('禁止提交');}});
-  const app=createApplication({runtimeDir:dir,startEngine:false,secretProtector,adapters:{autodl},aiOptions:{fetchImpl:()=>{throw Error('禁止模型请求');}},walletOptions:{fetchImpl:async()=>new Response(JSON.stringify({code:'Success',data:{assets:balance,voucher_balance:0}}))}});
+  const app=createApplication({runtimeDir:dir,startEngine:false,secretProtector,notifierOptions,adapters:{autodl},aiOptions:{fetchImpl:()=>{throw Error('禁止模型请求');}},walletOptions:{fetchImpl:async()=>new Response(JSON.stringify({code:'Success',data:{assets:balance,voucher_balance:0}}))}});
   await new Promise(resolve=>app.server.listen(0,'127.0.0.1',resolve));const base='http://127.0.0.1:'+app.server.address().port;
   t.after(async()=>{await app.close();const target=path.resolve(dir);assert.equal(path.dirname(target),path.resolve(os.tmpdir()));assert.ok(path.basename(target).startsWith('autodl-lifecycle-isolated-'));fs.rmSync(target,{recursive:true,force:true});});
   return{app,dir,autodl,secretProtector,set balance(n){balance=n;},get logouts(){return logouts;},get submits(){return submits;},request:(url,data,extra={})=>fetch(base+url,{method:data===undefined?'GET':'POST',headers:{'X-Local-Token':app.token,...(data===undefined?{}:{'Content-Type':'application/json'}),...extra},...(data===undefined?{}:{body:JSON.stringify(data)})})};
 }
+test('后台停止时等待已开始的通知，页面操作结束前不开始发下一条', async t => {
+  const firstResponse = Promise.withResolvers();
+  const sent = [];
+  const f = await fixture(t, testSecretProtector(), {
+    fetchImpl: async (_url, { headers }) => {
+      sent.push(headers['Idempotency-Key']);
+      return firstResponse.promise;
+    },
+  });
+  const { app } = f;
+  const task = app.store.create(normalizeConfig(config()));
+  app.store.patchData({ settings: { webhookEnabled: true, webhookUrl: 'https://synthetic.example.test/notify' } });
+  app.store.enqueueNotification(task, 'first', '第一条合成通知');
+  app.store.enqueueNotification(task, 'second', '第二条合成通知');
+  const sending = app.engine.notifier.flush();
+  assert.equal(sent.length, 1);
+  app.engine.busy = true;
+  const closing = app.close();
+  try {
+    firstResponse.resolve(new Response('{}'));
+    await sending;
+    assert.equal(sent.length, 1);
+    assert.equal(app.store.data.notifications[0].deliveries.webhook.ok, true);
+    assert.equal(app.store.data.notifications[1].deliveries.webhook, undefined);
+  } finally {
+    app.engine.busy = false;
+    await closing;
+  }
+});
 test('HTTP记住三类凭据后磁盘及响应无明文，重载恢复为已配置',async t=>{
   const f=await fixture(t);assert.equal((await f.request('/api/ai/settings',{enabled:true,rememberKey:true,apiKey:'sk-synthetic-lifecycle-123456'})).status,200);
   assert.equal((await f.request('/api/wallet/token',{token:'synthetic-lifecycle-wallet',rememberToken:true})).status,200);
   assert.equal((await f.request('/api/notifications/settings',{wechatEnabled:true,wechatToken:'synthetic-lifecycle-wechat',rememberCredentials:true})).status,200);
   const raw=fs.readFileSync(path.join(f.dir,'state.json'),'utf8'),state=await(await f.request('/api/state')).json();assert.equal(raw.includes('synthetic-lifecycle'),false);assert.equal(JSON.stringify(state).includes('synthetic-lifecycle'),false);assert.equal(state.wallet.rememberToken,true);assert.equal(state.ai.hasKey,true);assert.equal(state.credentialStorage.available,true);
   const restored=new Store(f.dir,{secretProtector:f.secretProtector});assert.equal(restored.data.walletSettings.token,'synthetic-lifecycle-wallet');assert.equal(restored.data.aiSettings.apiKey,'sk-synthetic-lifecycle-123456');
+});
+test('macOS 模式使用内存凭据，关闭后重新读取状态不会恢复秘密', async t => {
+  const protector = systemSecretProtector({ platform: 'darwin', run: () => assert.fail('不应调用 DPAPI') });
+  const f = await fixture(t, protector);
+  const ai = { enabled: true, apiKey: 'sk-synthetic-macos-123456' };
+  const wallet = { token: 'synthetic-macos-wallet' };
+  const notifications = {
+    wechatEnabled: true, wechatToken: 'synthetic-macos-wechat',
+    webhookEnabled: true, webhookUrl: 'https://synthetic.example.test/macos', webhookToken: 'synthetic-macos-webhook',
+  };
+  for (const [route, remembered] of [
+    ['/api/ai/settings', { ...ai, rememberKey: true }],
+    ['/api/wallet/token', { ...wallet, rememberToken: true }],
+    ['/api/notifications/settings', { ...notifications, rememberCredentials: true }],
+  ]) {
+    const res = await f.request(route, remembered);
+    assert.equal((await res.json()).error, 'CREDENTIALS_UNAVAILABLE');
+  }
+  assert.equal((await f.request('/api/ai/settings', ai)).status, 200);
+  assert.equal((await f.request('/api/wallet/token', wallet)).status, 200);
+  assert.equal((await f.request('/api/notifications/settings', notifications)).status, 200);
+  const current = await (await f.request('/api/state')).json();
+  assert.equal(current.credentialStorage.available, false);
+  assert.equal(current.ai.ready, true);
+  assert.equal(current.wallet.configured, true);
+  assert.equal(current.settings.wechatEnabled, true);
+  assert.equal(current.settings.webhookEnabled, true);
+  assert.doesNotMatch(JSON.stringify(current), /synthetic-macos|synthetic\.example\.test/);
+  await f.app.close();
+  const file = fs.readFileSync(path.join(f.dir, 'state.json'), 'utf8');
+  assert.doesNotMatch(file, /synthetic-macos|synthetic\.example\.test|protectedSecrets/);
+  const reopened = new Store(f.dir, { secretProtector: protector });
+  assert.equal(reopened.data.aiSettings.enabled, true);
+  assert.equal(reopened.data.aiSettings.apiKey, undefined);
+  assert.equal(reopened.data.walletSettings.token, undefined);
+  assert.equal(reopened.data.settings.wechatEnabled, false);
+  assert.equal(reopened.data.settings.webhookEnabled, false);
 });
 test('退出暂停真实活动任务但保留提交记录及已完成任务，可选清除全部凭据',async t=>{
   const f=await fixture(t);f.app.ai.saveSettings({enabled:true,rememberKey:true,apiKey:'sk-synthetic-logout-123456'});f.app.wallet.setToken('synthetic-logout-wallet',{rememberToken:true});

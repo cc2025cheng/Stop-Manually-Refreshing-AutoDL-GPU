@@ -7,24 +7,34 @@ import os from 'node:os';
 import http from 'node:http';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { createApplication, inspectRunningBackend, describeRunningBackend, stopRunningBackend, lockReleased } from '../src/server.mjs';
+import { createHash } from 'node:crypto';
+import { createApplication, ROOT, resolveRuntimeDir, inspectRunningBackend, describeRunningBackend, stopRunningBackend, lockReleased } from '../src/server.mjs';
 import { normalizeConfig } from '../src/config.mjs';
 import { SyntheticAdapter } from './fixtures/synthetic-adapter.mjs';
 import { seedGpuCatalog } from './fixtures/gpu-catalog.mjs';
+import { gate } from './helpers.mjs';
+import { testSecretProtector } from './fixtures/secret-protector.mjs';
 async function localApp(t, aiOptions = {}, options = {}) {
   const dir=fs.mkdtempSync(path.join(os.tmpdir(),'autodl-http-isolated-'));
   // 真实账号适配器也是内存合成会话，不能连接平台或产生费用。
   const autodl=Object.assign(new SyntheticAdapter(),{imageOptions:syntheticImageOptions,instances:async(model)=>[{id:'synthetic-source',region:'北京B区',gpuModel:model||'RTX 4090',gpuCount:1,stopped:true,running:false}],sessionStatus:()=>({state:'ready',label:'合成会话，仅测试',message:'未连接真实账号',browserOpen:true,checkedAt:1})});
-  const app=createApplication({runtimeDir:dir,adapters:{autodl},startEngine:false,aiOptions,...options});
+  const app=createApplication({runtimeDir:dir,adapters:{autodl},startEngine:false,aiOptions,secretProtector:testSecretProtector(),...options});
   await new Promise((resolve,reject)=>{app.server.once('error',reject);app.server.listen(0,'127.0.0.1',resolve);});
   const base=`http://127.0.0.1:${app.server.address().port}`;
   t.after(async()=>{await app.close();const resolved=path.resolve(dir);if(!resolved.startsWith(path.resolve(os.tmpdir())+path.sep)||!path.basename(resolved).startsWith('autodl-http-isolated-'))throw Error('invalid test cleanup target');fs.rmSync(resolved,{recursive:true,force:true});});
   return {app,dir,base,request:(url,data)=>fetch(base+url,{method:data===undefined?'GET':'POST',headers:{'X-Local-Token':app.token,...(data===undefined?{}:{'Content-Type':'application/json'})},...(data===undefined?{}:{body:JSON.stringify(url==='/api/tasks'?configInput(data):data)})})};
 }
+test('Windows 与 macOS 的默认运行目录分开，且优先使用明确指定的目录', () => {
+  assert.equal(resolveRuntimeDir({ platform: 'win32', override: '' }), path.join(ROOT, '.runtime'));
+  assert.equal(resolveRuntimeDir({ platform: 'darwin', override: '' }), path.join(ROOT, '.runtime-macos'));
+  const custom = path.join(os.tmpdir(), 'synthetic runtime with spaces');
+  for (const platform of ['win32', 'darwin']) assert.equal(resolveRuntimeDir({ platform, override: custom }), custom);
+});
 test('本地HTTP健康、首页令牌注入与静态资源正常',async t=>{
   const f=await localApp(t);assert.equal((await (await fetch(f.base+'/api/health')).json()).ok,true);
   const home=await fetch(f.base);assert.match(await home.text(),new RegExp(f.app.token));assert.equal(home.headers.get('x-frame-options'),'DENY');assert.match(home.headers.get('content-security-policy'),/default-src 'self'/);
-  assert.equal((await fetch(f.base+'/app.js')).status,200);assert.equal((await fetch(f.base+'/not-a-page')).status,404);
+  assert.equal((await fetch(f.base+'/app.js')).status,200);
+  const projectModule=await fetch(f.base+'/project-files.js');assert.equal(projectModule.status,200);assert.equal(projectModule.headers.get('content-type'),'text/javascript; charset=utf-8');assert.match(await projectModule.text(),/export async function collectProjectFiles/);assert.equal((await fetch(f.base+'/not-a-page')).status,404);
 });
 test('任务接口要求本地令牌，合法请求返回队列状态',async t=>{
   const f=await localApp(t);assert.equal((await fetch(f.base+'/api/state')).status,403);
@@ -34,6 +44,25 @@ test('任务接口要求本地令牌，合法请求返回队列状态',async t=>
 test('HTTP暂停恢复停止不接触云端实例',async t=>{
   const f=await localApp(t),{task}=await (await f.request('/api/tasks',{provider:'autodl',gpuModel:'RTX 4090'})).json();
   for(const [action,state] of [['pause','paused'],['resume','watching'],['cancel','cancelled']]){const response=await f.request(`/api/tasks/${task.id}/${action}`,{});assert.equal(response.status,200);assert.equal((await response.json()).task.state,state);}
+});
+test('克隆任务等待读取源实例时收到正常停止请求，不新建或改写任务', async t => {
+  const f = await localApp(t, {}, { onStop: () => {} });
+  const original = f.app.store.create(normalizeConfig(configInput({ name: '合成既有任务' })));
+  const before = fs.readFileSync(f.app.store.file, 'utf8');
+  const started = gate(), release = gate(), list = f.app.adapters.autodl.instances;
+  f.app.adapters.autodl.instances = async model => { started.resolve(); await release.promise; return list(model); };
+  const creating = f.request('/api/tasks', { mode: 'clone', action: 'observe' });
+  try {
+    await Promise.race([started.promise, creating.then(() => assert.fail('未进入只读源查询'))]);
+    const stop = await f.request('/api/server/stop', { confirm: true });
+    assert.equal(stop.status, 202);
+    assert.equal(f.app.engine.stopping, true);
+  } finally { release.resolve(); }
+  const response = await creating;
+  assert.equal(response.status, 409);
+  assert.match((await response.json()).message, /后台正在停止/);
+  assert.deepEqual(f.app.store.tasks(), [original]);
+  assert.equal(fs.readFileSync(f.app.store.file, 'utf8'), before);
 });
 test('真实执行未经费用确认不创建任务，重复真实任务被阻止',async t=>{
   const f=await localApp(t);const live={gpuModel:'RTX 4090',provider:'autodl',mode:'clone',sourceId:'synthetic-source',maxGpuHourly:3,maxTotalHourly:4,maxStorageDaily:5};
@@ -50,15 +79,17 @@ test('单进程运行锁拒绝第二实例，关闭后移除且可再次启动',
 });
 
 const AI_TEST_KEY = 'sk-http-synthetic-not-real-123456789';
-const AI_TEST_INPUT = { consent: true, mode: 'plan', request: '请分析4090环境需求', projectText: 'torch==2.1.0', errorText: '' };
-const AI_TEST_RESULT = { summary: '需要核验环境', findings: [{ message: '项目指定torch', evidence: 'torch==2.1.0' }],
-  recommendations: [{ action: '核对依赖', reason: '尚未验证', verification: '在目标实例运行最小检查' }], questions: [], warnings: ['仅供建议'], paidConsent: true };
+const AI_TEST_INPUT = { consent: true, request: '推理 Qwen2.5-7B', projectText: 'pip install torch==2.1.0+cu121', gpuCount: 1 };
+const AI_TEST_RESULT = { status: 'ok', summary: '7B 推理，24GB 的卡即可', understanding: { model: 'Qwen2.5-7B', paramsB: 7, task: 'infer', precision: 'BF16', torch: '==2.1.0', vramBasis: 'estimated',
+  evidence: [{ field: 'torch', quote: 'torch==2.1.0+cu121' }] }, gpus: [{ model: 'RTX 4090', verdict: 'ok', reason: '24GB 够用' }, { model: 'L20', verdict: 'ok', reason: '48GB' }],
+  recommendation: { model: 'RTX 4090', why: '有空闲' }, paidConsent: true, action: 'execute' };
 test('AI接口要求本地令牌及同源，未启用时核心任务仍可建立', async t => {
-  let calls = 0; const f = await localApp(t, { fetchImpl: async () => { calls++; throw Error('不应调用'); } });
+  let calls = 0; const f = await localApp(t, { fetchImpl: async () => { calls++; throw Error('不应调用'); } }); seedGpuCatalog(f.app.store);
   assert.equal((await fetch(f.base + '/api/ai/settings', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' })).status, 403);
   assert.equal((await fetch(f.base + '/api/ai/settings', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Local-Token': f.app.token, Origin: 'https://untrusted.example.test' }, body: '{}' })).status, 403);
-  const result = await f.request('/api/ai/analyze', AI_TEST_INPUT); assert.equal(result.status, 409);
+  const result = await f.request('/api/plan/advise', AI_TEST_INPUT); assert.equal(result.status, 409);
   assert.equal((await result.json()).error, 'AI_DISABLED');
+  assert.equal((await f.request('/api/ai/analyze', AI_TEST_INPUT)).status, 404);
   assert.equal((await f.request('/api/tasks', { provider: 'autodl', gpuModel: 'RTX 4090', mode: 'clone' })).status, 201); assert.equal(calls, 0);
   assert.equal((await fetch(f.base + '/ai.js')).status, 200);
 });
@@ -67,7 +98,7 @@ test('HTTP配置及状态均不回显AI Key，默认不写磁盘，保存不触�
   const saved = await f.request('/api/ai/settings', { enabled: true, apiKey: AI_TEST_KEY }); assert.equal(saved.status, 200);
   assert.equal((await saved.text()).includes(AI_TEST_KEY), false);
   const state = await (await f.request('/api/state')).json(); assert.equal(state.ai.ready, true); assert.equal(state.ai.hasKey, true);
-  assert.equal(state.aiProviders.length, 3); assert.equal(JSON.stringify(state).includes(AI_TEST_KEY), false);
+  assert.deepEqual(state.aiProviders.map(p => p.id), ['deepseek']); assert.equal(JSON.stringify(state).includes(AI_TEST_KEY), false);
   assert.equal(fs.readFileSync(path.join(f.dir, 'state.json'), 'utf8').includes(AI_TEST_KEY), false); assert.equal(calls, 0);
 });
 test('AI设置与通知设置分别持久化，更新通知不会丢失已记住的模型配置', async t => {
@@ -79,17 +110,20 @@ test('AI设置与通知设置分别持久化，更新通知不会丢失已记住
   assert.equal(fs.readFileSync(path.join(f.dir, 'state.json'), 'utf8').includes(AI_TEST_KEY), false);
   assert.equal(f.app.store.data.settings.wechatToken, 'synthetic-wechat-private-token');
 });
-test('HTTP分析只返回建议与匹配证据，不创建任务或接受模型费用授权', async t => {
+test('HTTP AI 选卡只返回核验后的结论，不创建任务或接受模型费用授权；型号目录未同步时不请求模型', async t => {
   let calls = 0; const f = await localApp(t, { fetchImpl: async () => { calls++; return new Response(JSON.stringify({ choices: [{ message: { content: JSON.stringify(AI_TEST_RESULT) } }] })); } });
   await f.request('/api/ai/settings', { enabled: true, apiKey: AI_TEST_KEY });
-  const noConsent = await f.request('/api/ai/analyze', { ...AI_TEST_INPUT, consent: false }); assert.equal(noConsent.status, 400); assert.equal(calls, 0);
-  const result = await f.request('/api/ai/analyze', AI_TEST_INPUT); assert.equal(result.status, 200); const data = await result.json();
-  assert.equal(data.result.findings[0].evidenceMatched, true); assert.equal(data.result.paidConsent, undefined);
-  assert.equal(data.meta.automaticExecution, false); assert.equal(f.app.store.tasks().length, 0); assert.equal(calls, 1);
+  const noCatalog = await f.request('/api/plan/advise', AI_TEST_INPUT); assert.equal(noCatalog.status, 409); assert.equal((await noCatalog.json()).error, 'PLAN_CATALOG');
+  seedGpuCatalog(f.app.store);
+  const noConsent = await f.request('/api/plan/advise', { ...AI_TEST_INPUT, consent: false }); assert.equal(noConsent.status, 400); assert.equal(calls, 0);
+  const result = await f.request('/api/plan/advise', AI_TEST_INPUT); assert.equal(result.status, 200); const data = await result.json();
+  assert.equal(data.recommendation.model, 'RTX 4090'); assert.equal(data.understanding.evidence[0].verified, true);
+  assert.equal(data.paidConsent, undefined); assert.equal(data.action, undefined); assert.equal(data.draft.gpuModel, 'RTX 4090');
+  assert.equal(data.automaticExecution, false); assert.equal(f.app.store.tasks().length, 0); assert.equal(calls, 1);
 });
 test('HTTP模型鉴权失败不泄露Key，失败后仍可建立和暂停核心任务', async t => {
-  const f = await localApp(t, { fetchImpl: async () => new Response('upstream key=' + AI_TEST_KEY, { status: 401 }) });
-  await f.request('/api/ai/settings', { enabled: true, apiKey: AI_TEST_KEY }); const failed = await f.request('/api/ai/analyze', AI_TEST_INPUT);
+  const f = await localApp(t, { fetchImpl: async () => new Response('upstream key=' + AI_TEST_KEY, { status: 401 }) }); seedGpuCatalog(f.app.store);
+  await f.request('/api/ai/settings', { enabled: true, apiKey: AI_TEST_KEY }); const failed = await f.request('/api/plan/advise', AI_TEST_INPUT);
   assert.equal(failed.status, 502); const error = await failed.json(); assert.equal(error.error, 'AI_AUTH'); assert.equal(JSON.stringify(error).includes(AI_TEST_KEY), false);
   const { task } = await (await f.request('/api/tasks', { provider: 'autodl', gpuModel: 'RTX 4090' })).json();
   assert.equal((await f.request('/api/tasks/' + task.id + '/pause', {})).status, 200);
@@ -97,7 +131,7 @@ test('HTTP模型鉴权失败不泄露Key，失败后仍可建立和暂停核心�
 test('HTTP分析等待期间核心接口可用，取消AI不会暂停或取消核心任务', async t => {
   let entered; const entry = new Promise(resolve => { entered = resolve; });
   const f = await localApp(t, { fetchImpl: async (_url, { signal }) => { entered(); return new Promise((_resolve, reject) => signal.addEventListener('abort', () => reject(Error('aborted')), { once: true })); } });
-  await f.request('/api/ai/settings', { enabled: true, apiKey: AI_TEST_KEY }); const pending = f.request('/api/ai/analyze', AI_TEST_INPUT); await entry;
+  seedGpuCatalog(f.app.store); await f.request('/api/ai/settings', { enabled: true, apiKey: AI_TEST_KEY }); const pending = f.request('/api/plan/advise', AI_TEST_INPUT); await entry;
   const { task } = await (await f.request('/api/tasks', { provider: 'autodl', gpuModel: 'RTX 4090', mode: 'clone' })).json();
   assert.equal((await f.request('/api/state')).status, 200);
   assert.equal((await f.request('/api/ai/cancel', {})).status, 200); const cancelled = await pending;
@@ -348,33 +382,45 @@ test('正常停止接口需要本地令牌与明确确认，确认后才调用�
   assert.equal((await (await f.request('/api/state')).json()).server.canStop,true);
   const plain=await serverApp(t,{});assert.equal((await plain.request('/api/server/stop',{confirm:true})).status,409);
 });
-test('HTTP重新核对需要明确确认与可用会话；清除后可新建同型号任务',async t=>{
+test('HTTP重新核对需要明确确认与可用会话；空列表仍阻挡同型号任务',async t=>{
   const f=await localApp(t);const old=f.app.store.create(normalizeConfig(configInput({gpuModel:'RTX 4090'})));
   f.app.store.patch(old,{state:'cancelled',operation:{id:'synthetic-op',stage:'click_started',at:Date.now()-130000,baselineIds:['synthetic-existing']}});
   assert.equal((await f.request('/api/tasks',configInput({gpuModel:'RTX 4090'}))).status,409);
   assert.equal((await f.request(`/api/tasks/${old.id}/recheck`,{})).status,400);assert.ok(old.operation);
   const response=await f.request(`/api/tasks/${old.id}/recheck`,{confirmed:true});assert.equal(response.status,200);
-  const body=await response.json();assert.equal(body.result.cleared,true);assert.equal(old.operation,null);
-  assert.equal((await f.request('/api/tasks',configInput({gpuModel:'RTX 4090'}))).status,201);
+  const body=await response.json();assert.equal(body.result.cleared,false);assert.equal(old.operation.stage,'click_started');
+  assert.equal((await f.request('/api/tasks',configInput({gpuModel:'RTX 4090'}))).status,409);
 });
 test('再次启动时识别已在运行的后台：当前、代码已更新、旧版本与无响应，提示中不含令牌',async t=>{
   let code='synthetic-code-a';const originalNow=Date.now;let now=originalNow();Date.now=()=>now;let stops=0;
   try{
     const f=await serverApp(t,{fingerprint:()=>code,onStop:()=>{stops++;}});f.app.store.create(normalizeConfig(configInput({gpuModel:'RTX 4090'})));
-    const port=f.app.server.address().port;
+    const port=f.app.server.address().port,lockPath=path.join(f.dir,'server.lock');
     const current=await inspectRunningBackend(port);assert.equal(current.kind,'current');assert.equal(current.active,1);
-    const currentText=describeRunningBackend(current,{pid:4242,port});assert.match(currentText,/PID 4242/);assert.match(currentText,/关闭网页不会停止后台/);assert.match(currentText,/当前代码/);assert.equal(currentText.includes(f.app.token),false);
+    const currentText=describeRunningBackend(current,{pid:process.pid,port,lockPath});assert.ok(currentText.includes('PID '+process.pid));assert.match(currentText,/关闭网页不会停止后台/);assert.match(currentText,/当前代码/);assert.equal(currentText.includes(f.app.token),false);
     code='synthetic-code-b';now+=5001;
     const outdated=await inspectRunningBackend(port);assert.equal(outdated.kind,'outdated');assert.equal(outdated.canStop,true);
-    const outdatedText=describeRunningBackend(outdated,{pid:4242,port});assert.match(outdatedText,/1 个任务/);assert.equal(outdatedText.includes(f.app.token),false);
+    const outdatedText=describeRunningBackend(outdated,{pid:process.pid,port,lockPath});assert.match(outdatedText,/任务 1 个，尚未核对完成的提交 0 笔/);assert.equal(outdatedText.includes(f.app.token),false);
     assert.equal((await outdated.stop()).status,202);await new Promise(resolve=>setImmediate(resolve));assert.equal(stops,1);
   }finally{Date.now=originalNow;}
-  // 旧版后台的状态里没有 server 字段：只提示手动结束，不提供停止请求。
-  const legacyFetch=async url=>url.endsWith('/api/state')?new Response(JSON.stringify({tasks:[{state:'watching'},{state:'cancelled'}]})):new Response('<meta name="local-token" content="abc123">');
-  const legacy=await inspectRunningBackend(8787,{fetchImpl:legacyFetch});assert.deepEqual(legacy,{kind:'legacy',active:1});
-  const legacyText=describeRunningBackend(legacy,{pid:20524,port:8787});assert.match(legacyText,/不支持正常停止的旧版本/);assert.match(legacyText,/结束 PID 20524/);assert.match(legacyText,/1 个任务/);
+  const legacyFetch=async url=>url.endsWith('/api/server/status')?new Response('',{status:404}):new Response('<meta name="local-token" content="abc123">');
+  const legacy=await inspectRunningBackend(8787,{fetchImpl:legacyFetch});assert.deepEqual(legacy,{kind:'legacy'});
+  const legacyText=describeRunningBackend(legacy,{pid:20524,port:8787});assert.match(legacyText,/无法证明进程归属/);assert.match(legacyText,/Ctrl\+C/);
   const down=await inspectRunningBackend(8787,{fetchImpl:async()=>{throw Error('synthetic refused');}});assert.equal(down.kind,'unreachable');
-  assert.match(describeRunningBackend(down,{pid:7,port:8787}),/没有正常响应/);
+  assert.match(describeRunningBackend(down,{pid:7,port:8787}),/无法确认端口/);
+});
+test('重启检查计入已暂停和已停止的待核对提交，忽略未点击意图和完成记录', async t => {
+  const f = await serverApp(t, {});
+  const config = normalizeConfig(configInput());
+  for (const [state, stage] of [['paused', 'click_started'], ['cancelled', 'accepted'], ['submitting', 'intent'], ['completed', 'accepted']]) {
+    const task = f.app.store.create(config);
+    f.app.store.patch(task, { state, operation: { stage, at: Date.now() } });
+  }
+  const port = f.app.server.address().port;
+  const info = await inspectRunningBackend(port);
+  assert.equal(info.active, 1);
+  assert.equal(info.pendingSubmissions, 2);
+  assert.match(describeRunningBackend({ ...info, kind: 'outdated' }, { pid: process.pid, port, lockPath: path.join(f.dir, 'server.lock') }), /任务 1 个，尚未核对完成的提交 2 笔/);
 });
 test('重启时停止旧后台：先发完回复再停止，真实关闭后释放运行锁',async t=>{
   let code='synthetic-code-a';const originalNow=Date.now;let now=originalNow();Date.now=()=>now;
@@ -385,35 +431,54 @@ test('重启时停止旧后台：先发完回复再停止，真实关闭后释�
     const info=await inspectRunningBackend(port);assert.equal(info.kind,'outdated');
     const logs=[];
     assert.equal(await stopRunningBackend(info,{pid:process.pid,port,lockPath,waitSeconds:20,log:m=>logs.push(m),warn:m=>logs.push(m)}),true);
-    assert.match(logs[0],/已请求旧后台正常停止/);assert.equal(logs.length,1);assert.equal(fs.existsSync(lockPath),false);
+    assert.match(logs[0],/任务 0 个，尚未核对完成的提交 0 笔/);assert.match(logs[1],/已请求旧后台正常停止/);assert.equal(logs.length,2);assert.equal(fs.existsSync(lockPath),false);
   }finally{Date.now=originalNow;}
 });
-test('停止旧后台：回复丢失时先核对运行锁和端口，仍在运行才重发；被拒绝时写明原因，不强制结束',async()=>{
-  const socketLost=()=>{throw Object.assign(new TypeError('fetch failed'),{cause:{code:'UND_ERR_SOCKET'}});};
-  const timedOut=()=>{throw Object.assign(new Error('synthetic timeout'),{name:'TimeoutError'});};
-  const run=async({replies,releaseAt=Infinity,healthy=true,waitSeconds=40})=>{
+test('停止旧后台：回复丢失时重新核对进程和启动时间，身份变化时不再发请求',async t=>{
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'autodl-stop-isolated-'));
+  const lockPath=path.join(dir,'server.lock');fs.writeFileSync(lockPath,'4242');
+  const runtimeId=createHash('sha256').update(fs.realpathSync.native(dir)).digest('hex');
+  t.after(()=>{fs.unlinkSync(lockPath);fs.rmdirSync(dir);});
+  const run=async({replies,releaseAt=Infinity,changedAfterLoss=false,downAfterLoss=false,pid=4242,waitSeconds=40})=>{
     const logs=[],warns=[];let sends=0,checks=0;
-    const info={stop:async()=>{const reply=replies[Math.min(sends++,replies.length-1)];return typeof reply==='function'?reply():new Response(JSON.stringify(reply.body||{}),{status:reply.status});}};
-    const ok=await stopRunningBackend(info,{pid:4242,port:8787,waitSeconds,sleep:async()=>{},released:()=>++checks>=releaseAt,
-      fetchImpl:async()=>new Response('{}',{status:healthy?200:503}),log:m=>logs.push(m),warn:m=>warns.push(m)});
-    return {ok,logs,warns,sends,checks};
+    const fetchImpl=async (url,{method}={})=>{
+      if(method==='POST'){
+        const reply=replies[Math.min(sends++,replies.length-1)];
+        if(reply==='lost')throw Object.assign(new TypeError('fetch failed'),{cause:{code:'UND_ERR_SOCKET'}});
+        return new Response('{}',{status:reply});
+      }
+      if(sends&&downAfterLoss)throw Error('synthetic unavailable');
+      if(url.endsWith('/api/server/status'))return Response.json({pid,runtimeId,startedAt:sends&&changedAfterLoss?2:1,canStop:true});
+      return new Response('<meta name="local-token" content="abc123">');
+    };
+    const ok=await stopRunningBackend({pid:4242,runtimeId,startedAt:1},{pid:4242,port:8787,lockPath,waitSeconds,sleep:async()=>{},
+      released:()=>++checks>=releaseAt,fetchImpl,log:m=>logs.push(m),warn:m=>warns.push(m)});
+    return {ok,logs,warns,sends};
   };
-  let r=await run({replies:[{status:202}],releaseAt:3});
-  assert.equal(r.ok,true);assert.equal(r.sends,1);assert.match(r.logs[0],/已请求旧后台正常停止/);assert.deepEqual(r.warns,[]);
-  r=await run({replies:[{status:403,body:{message:'本地访问令牌无效'}}]});
-  assert.equal(r.ok,false);assert.equal(r.checks,0);assert.match(r.warns[0],/拒绝停止（HTTP 403，本地访问令牌无效），未做任何处理/);
-  // 旧后台已开始停止、回复没送到：不能报“未处理”，等运行锁释放后继续重启。
-  r=await run({replies:[socketLost],releaseAt:2});
-  assert.equal(r.ok,true);assert.equal(r.sends,1);assert.match(r.logs[0],/没有收到回复：连接中断（UND_ERR_SOCKET）.*可能已经开始停止/);assert.deepEqual(r.warns,[]);
-  // 回复丢失且旧后台仍在正常运行：请求没送到，第5秒重发。
-  r=await run({replies:[socketLost,{status:202}],releaseAt:9});
-  assert.equal(r.ok,true);assert.equal(r.sends,2);assert.match(r.logs[1],/重新发送停止请求并收到确认/);
-  // 端口已不响应：只等待，不重发。
-  r=await run({replies:[socketLost],healthy:false});
-  assert.equal(r.ok,false);assert.equal(r.sends,1);assert.match(r.warns[0],/等待40秒后旧后台仍未退出，未强制结束.*PID 4242/);
-  // 每次都超时：第5秒、第30秒各重发一次，到时限后报告。
-  r=await run({replies:[timedOut]});
-  assert.equal(r.ok,false);assert.equal(r.sends,3);assert.match(r.logs[0],/15秒内没有回复/);assert.match(r.warns[0],/仍未退出，未强制结束/);
+  let r=await run({replies:[202],releaseAt:3});
+  assert.equal(r.ok,true);assert.equal(r.sends,1);assert.match(r.logs[1],/已请求旧后台正常停止/);
+  r=await run({replies:[403]});assert.equal(r.ok,false);assert.equal(r.sends,1);assert.match(r.warns[0],/HTTP 403/);
+  r=await run({replies:['lost'],releaseAt:2});assert.equal(r.ok,true);assert.equal(r.sends,1);assert.match(r.logs[1],/UND_ERR_SOCKET/);
+  r=await run({replies:['lost',202],releaseAt:9});assert.equal(r.ok,true);assert.equal(r.sends,2);assert.match(r.logs[3],/重新发送停止请求并收到确认/);
+  r=await run({replies:['lost'],downAfterLoss:true});assert.equal(r.ok,false);assert.equal(r.sends,1);
+  r=await run({replies:['lost'],changedAfterLoss:true});assert.equal(r.ok,false);assert.equal(r.sends,1);assert.match(r.warns[0],/后台进程已变化/);
+  r=await run({replies:[202],pid:1212});assert.equal(r.ok,false);assert.equal(r.sends,0);
+});
+test('停止前核对运行目录，即使对应的锁记录了同一个 PID 也不能跨目录停止', async t => {
+  let stops = 0;
+  const a = await serverApp(t, { onStop: () => { stops++; } });
+  const b = await serverApp(t, { onStop: () => { stops++; } });
+  const port = a.app.server.address().port;
+  const lockPath = path.join(b.dir, 'server.lock');
+  const info = await inspectRunningBackend(port);
+  assert.equal(info.pid, process.pid);
+  assert.equal(fs.readFileSync(lockPath, 'utf8'), String(process.pid));
+  assert.notEqual(info.runtimeId, (await inspectRunningBackend(b.app.server.address().port)).runtimeId);
+  assert.match(describeRunningBackend(info, { pid: process.pid, port, lockPath }), /无法确认端口/);
+  const warnings = [];
+  assert.equal(await stopRunningBackend(info, { pid: process.pid, port, lockPath, warn: msg => warnings.push(msg) }), false);
+  assert.match(warnings[0], /无法确认运行锁/);
+  assert.equal(stops, 0);
 });
 test('运行锁释放判断：文件不在、换了进程或记录的进程已退出都算释放；本进程持有时不算',async t=>{
   const dir=fs.mkdtempSync(path.join(os.tmpdir(),'autodl-http-isolated-'));
@@ -432,7 +497,7 @@ test('规划接口需要本地令牌；只用规则时不调用模型、不创�
   assert.equal((await fetch(f.base+'/api/plan',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({projectText:PLAN_TEXT})})).status,403);
   assert.equal((await f.request('/api/plan',{})).status,400);
   const r=await f.request('/api/plan',{projectText:PLAN_TEXT});assert.equal(r.status,200);const plan=await r.json();
-  assert.equal(plan.model,null);assert.equal(calls,0);assert.equal(f.app.store.tasks().length,0);assert.equal(plan.automaticExecution,false);
+  assert.equal(plan.model,undefined);assert.equal(calls,0);assert.equal(f.app.store.tasks().length,0);assert.equal(plan.automaticExecution,false);
   assert.ok(plan.constraints.some(row=>row.key==='vramGB'&&row.ambiguous));
   // 资料中有 14GB 与 28GB 两个显存数字：按最大的 28GB 判断，24GB 的卡不满足；满足的卡中 L20 空闲最多
   assert.equal(plan.vramNeed.basis,'max');assert.equal(plan.vramNeed.gb,28);assert.match(plan.notices[0],/最大的 28GB/);
@@ -442,21 +507,24 @@ test('规划接口需要本地令牌；只用规则时不调用模型、不创�
   assert.equal(unknown.draft,null);assert.match(unknown.notices[0],/没有读出显存要求/);assert.ok(unknown.gpus.every(g=>g.status!=='ok'));
   const sized=await (await f.request('/api/plan',{request:'部署27b模型',projectText:''})).json();
   assert.equal(sized.vramNeed.gb,65);assert.equal(sized.gpus.find(g=>g.model==='A100 80GB').status,'ok');assert.equal(sized.gpus.find(g=>g.model==='L20').status,'excluded');
-  assert.equal((await f.request('/api/plan',{projectText:PLAN_TEXT,useModel:true})).status,400);
-  const off=await (await f.request('/api/plan',{projectText:PLAN_TEXT,useModel:true,consent:true})).json();
-  assert.equal(off.model.code,'AI_DISABLED');assert.ok(off.gpus.length>0);
+  // 旧版“让 AI 补充”的参数已移除：规则估算从不调用模型
+  const legacy=await (await f.request('/api/plan',{projectText:PLAN_TEXT,useModel:true,consent:true})).json();
+  assert.equal(legacy.model,undefined);assert.ok(legacy.gpus.length>0);assert.equal(calls,0);
 });
-test('规划接口：模型按需求选出显存后排除显存不足的型号；引用不符的条目被丢弃并返回原因',async t=>{
-  const reply={items:[{field:'vramGB',value:'28',evidence:'Vicuna-13B requires around 28GB of GPU memory.'},{field:'cuda',value:'==11.8',evidence:'需要 CUDA 11.8'}],summary:'按 13B 推理'};
-  const f=await localApp(t,{fetchImpl:async(url,options)=>{assert.equal(url,'https://api.deepseek.com/chat/completions');assert.equal(options.headers.Authorization,'Bearer '+AI_TEST_KEY);
-    return new Response(JSON.stringify({choices:[{message:{content:JSON.stringify(reply)},finish_reason:'stop'}]}));}});seedGpuCatalog(f.app.store);
+test('AI 选卡接口：模型追问时返回问题；回答后给出结论，程序按知识库把显存不够的型号改为不满足',async t=>{
+  const replies=[{status:'need_info',questions:[{question:'你要跑哪个大小的模型？',options:['7B','13B']}],summary:'资料里有两个模型'},
+    {status:'ok',summary:'13B 推理约需 28GB',understanding:{model:'Vicuna-13B',paramsB:13,task:'infer',precision:'FP16',vramGB:28,vramBasis:'stated',evidence:[{field:'vramGB',quote:'Vicuna-13B requires around 28GB of GPU memory.'}]},
+      gpus:[{model:'RTX 4090',verdict:'ok',reason:'模型误判'},{model:'L20',verdict:'ok',reason:'48GB'},{model:'A100 80GB',verdict:'ok',reason:'80GB'}],recommendation:{model:'RTX 4090',why:'便宜'}}];
+  const sent=[];const f=await localApp(t,{fetchImpl:async(url,options)=>{assert.equal(url,'https://api.deepseek.com/chat/completions');assert.equal(options.headers.Authorization,'Bearer '+AI_TEST_KEY);
+    sent.push(JSON.parse(options.body));return new Response(JSON.stringify({choices:[{message:{content:JSON.stringify(replies[sent.length-1])},finish_reason:'stop'}]}));}});seedGpuCatalog(f.app.store);
   await f.request('/api/ai/settings',{enabled:true,apiKey:AI_TEST_KEY});
-  const plan=await (await f.request('/api/plan',{request:'推理 Vicuna-13B',projectText:PLAN_TEXT,useModel:true,consent:true})).json();
-  assert.equal(plan.model.accepted,1);assert.equal(plan.model.rejected[0].reason,'引用不是输入资料中的原文');
-  const status=Object.fromEntries(plan.gpus.map(g=>[g.model,g.status]));
-  assert.equal(status['RTX 4090'],'excluded');assert.equal(status['L20'],'warn');assert.equal(status['A100'],'check');
-  assert.match(plan.gpus.find(g=>g.model==='L20').reasons.join(' '),/显存要求来自模型补充/);
-  assert.ok(plan.constraints.some(row=>row.key==='vramGB'&&row.source==='model'&&row.value==='≥ 28GB'));
+  const ask=await (await f.request('/api/plan/advise',{projectText:PLAN_TEXT,consent:true})).json();
+  assert.equal(ask.status,'need_info');assert.deepEqual(ask.questions[0].options,['7B','13B']);
+  const plan=await (await f.request('/api/plan/advise',{projectText:PLAN_TEXT,consent:true,round:1,answers:[{question:'你要跑哪个大小的模型？',answer:'13B'}]})).json();
+  assert.match(sent[1].messages[1].content,/问：你要跑哪个大小的模型？\n答：13B/);
+  const status=Object.fromEntries(plan.gpus.map(g=>[g.model,g.verdict]));
+  assert.equal(status['RTX 4090'],'excluded');assert.equal(status['L20'],'ok');assert.equal(status['A100'],'check');
+  assert.equal(plan.recommendation.model,'L20');assert.equal(plan.recommendation.by,'program');assert.equal(f.app.store.tasks().length,0);
 });
 test('规划镜像接口只读官方菜单并逐级选择，会话不可用时拒绝',async t=>{
   const f=await localApp(t);
@@ -474,6 +542,106 @@ test('控制台响应带 Cross-Origin-Opener-Policy；接管失效运行锁时�
   const lockPath=path.join(dir,'server.lock');fs.writeFileSync(lockPath,'999999');
   const original=fs.readFileSync;let reads=0;
   fs.readFileSync=function(p,...rest){if(String(p)===lockPath&&++reads===2)return '424242';return original.call(this,p,...rest);};
-  try{assert.throws(()=>createApplication({runtimeDir:dir,startEngine:false}),/另一个进程接管/);}finally{fs.readFileSync=original;}
+  try{assert.throws(()=>createApplication({runtimeDir:dir,startEngine:false}),/运行锁归属已变/);}finally{fs.readFileSync=original;}
   assert.equal(original(lockPath,'utf8'),'999999');
+});
+
+test('接管旧锁的进程中断后可再次接管，多名启动者中仍只有一名取得主锁', async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'autodl-http-isolated-'));
+  const isolatedRoot = path.resolve(os.tmpdir()) + path.sep;
+  t.after(() => {
+    const resolved = path.resolve(dir);
+    if (!resolved.startsWith(isolatedRoot) || !path.basename(resolved).startsWith('autodl-http-isolated-'))
+      throw Error('invalid test cleanup target');
+    fs.rmSync(resolved, { recursive: true, force: true });
+  });
+  const lockPath = path.join(dir, 'server.lock');
+  const exited = spawnSync(process.execPath, ['-e', '0']).pid;
+  fs.writeFileSync(lockPath, String(exited));
+  fs.writeFileSync(lockPath + '.takeover', String(exited));
+  fs.writeFileSync(lockPath + '.takeover.1', String(exited));
+  const rename = fs.renameSync;
+  let competingAttempts = 0;
+  const fake = t.mock.method(fs, 'renameSync', (from, to) => {
+    if (to === lockPath) {
+      competingAttempts++;
+      assert.throws(() => createApplication({ runtimeDir: dir, startEngine: false }), /正在接管运行锁/);
+    }
+    return rename(from, to);
+  });
+  const app = createApplication({ runtimeDir: dir, startEngine: false });
+  fake.mock.restore();
+  try {
+    assert.equal(competingAttempts, 1);
+    assert.equal(fs.readFileSync(lockPath, 'utf8'), String(process.pid));
+    assert.deepEqual(fs.readdirSync(dir), ['server.lock']);
+    assert.throws(() => createApplication({ runtimeDir: dir, startEngine: false }), /已有服务/);
+  } finally { await app.close(); }
+});
+
+test('后台初始化在读取状态后失败时，下次启动不被自己留下的锁阻塞', async t => {
+  const f = await localApp(t);
+  const task = f.app.store.create(normalizeConfig(configInput()));
+  f.app.store.patch(task, { state: 'submitting', operation: { stage: 'click_started', at: Date.now() } });
+  await f.app.close();
+  const lockPath = path.join(f.dir, 'server.lock');
+  assert.throws(() => createApplication({ runtimeDir: f.dir, startEngine: false, fingerprint() { throw Error('synthetic startup failure'); } }), /startup failure/);
+  assert.equal(fs.existsSync(lockPath), false);
+  const next = createApplication({ runtimeDir: f.dir, startEngine: false });
+  try { assert.equal(next.store.get(task.id).operation.stage, 'click_started'); }
+  finally { await next.close(); }
+});
+
+test('型号目录保存失败时，内存和磁盘都保留上次目录', async t => {
+  const f = await localApp(t);
+  const { store, adapters } = f.app;
+  seedGpuCatalog(store);
+  const previous = store.data.gpuCatalog, disk = fs.readFileSync(store.file, 'utf8');
+  adapters.autodl.gpuCatalog = async () => ({ ...previous, checkedAt: previous.checkedAt + 1 });
+  const save = t.mock.method(store, 'save', () => { throw Error('synthetic storage failure'); });
+  try {
+    const sync = await f.request('/api/autodl/gpus', {});
+    assert.equal(sync.status, 500);
+    assert.match((await sync.json()).message, /storage failure/);
+    assert.equal(store.data.gpuCatalog, previous);
+    assert.equal(fs.readFileSync(store.file, 'utf8'), disk);
+  } finally { save.mock.restore(); }
+});
+
+test('站内通知已读保存失败时，保留原来的已读与未读状态', async t => {
+  const f = await localApp(t);
+  const { store } = f.app;
+  const task = store.create(normalizeConfig(configInput()));
+  store.enqueueNotification(task, 'attention', '合成未读消息');
+  const save = t.mock.method(store, 'save', () => { throw Error('synthetic storage failure'); });
+  try {
+    assert.equal((await f.request('/api/notifications/read', {})).status, 500);
+    assert.equal(store.data.notifications[0].read, false);
+  } finally { save.mock.restore(); }
+});
+
+test('首选镜像分支缺少兼容 CUDA 时，遍历其他符合条件的官方分支', async t => {
+  const f = await localApp(t);
+  const menus = new Map([
+    ['', ['PyTorch']],
+    ['PyTorch', ['2.8.0', '2.7.0']],
+    ['PyTorch/2.8.0', ['3.12(ubuntu22.04)', '3.11(ubuntu22.04)']],
+    ['PyTorch/2.8.0/3.12(ubuntu22.04)', ['12.6']],
+    ['PyTorch/2.8.0/3.11(ubuntu22.04)', ['12.4']],
+    ['PyTorch/2.7.0', ['3.11(ubuntu22.04)']],
+    ['PyTorch/2.7.0/3.11(ubuntu22.04)', ['12.8']],
+  ]);
+  const reads = [];
+  f.app.adapters.autodl.imageOptions = async prefix => {
+    const key = prefix.join('/'); reads.push(key);
+    return { options: menus.get(key).map(label => ({ label, disabled: false })), checkedAt: 123 };
+  };
+  const response = await f.request('/api/plan/image', { hint: { framework: 'PyTorch', torch: '>=2.7', minCuda: '12.8' } });
+  assert.equal(response.status, 200);
+  const plan = await response.json();
+  assert.equal(plan.complete, true);
+  assert.deepEqual(plan.path, ['PyTorch', '2.7.0', '3.11(ubuntu22.04)', '12.8']);
+  assert.deepEqual(reads, [...menus.keys()]);
+  assert.deepEqual(plan.levels.map(level => level.label), plan.path);
+  assert.equal(f.app.store.tasks().length, 0);
 });

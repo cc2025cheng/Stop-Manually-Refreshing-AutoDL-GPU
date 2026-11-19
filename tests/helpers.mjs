@@ -6,11 +6,11 @@ import { Engine } from '../src/engine.mjs';
 import { SyntheticAdapter } from './fixtures/synthetic-adapter.mjs';
 import { testConfig } from './fixtures/config.mjs';
 // 所有实例、主机与消息均为隔离合成数据；不访问AutoDL或发送外部通知。
-export function fixture(t, input = {}, { adapter: suppliedAdapter } = {}) {
+export function fixture(t, input = {}, { adapter: suppliedAdapter, secretProtector } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'autodl-isolated-test-'));
   let now = Date.now();
   const clock = () => now;
-  const store = new Store(dir, {clock});
+  const store = new Store(dir, { clock, secretProtector });
   const {availableAfter,copyFailure,...taskInput}=input;
   const task = store.create(testConfig({action:'execute',paidConsent:true,...taskInput}));
   const adapter = suppliedAdapter || new SyntheticAdapter({clock,availableAfter,copyFailure});

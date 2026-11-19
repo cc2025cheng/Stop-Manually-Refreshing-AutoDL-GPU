@@ -16,7 +16,9 @@ const verifySince = t => t.verifySince || clickTime(t.operation);
 const VERIFY_TIMEOUT = 30 * 60000;
 // AutoDL 下单页：租用多卡实例时钱包余额需大于 10 元（单位：千分之一元）。
 const MULTI_CARD_MIN_MILLI = 10001;
+const CLAIM_CONFLICT = '目标实例也被其他任务绑定，请到 AutoDL 核对归属。提交记录已保留';
 export class Engine {
+  #controlRevisions = new WeakMap();
   constructor(store, adapters, notifier, { clock = () => Date.now(), random = Math.random, wallet = null } = {}) {
     this.wallet = wallet; this.store = store; this.adapters = adapters; this.notifier = notifier; this.clock = clock; this.random = random;
     this.busy = false; this.timer = null; this.stopping = false;
@@ -26,6 +28,14 @@ export class Engine {
   }
   claimedIds(t) {
     return new Set(this.store.tasks().filter(o => o.id !== t.id).map(o => o.operation?.receipt?.instanceId).filter(Boolean));
+  }
+  stopOnClaimConflict(t, id) {
+    if (!id || !this.claimedIds(t).has(id)) return false;
+    const state = t.operation.receipt?.instanceId ? 'attention' : 'reconciling';
+    this.store.patch(t, { state: stopped(t) ? t.state : state, lastError: CLAIM_CONFLICT });
+    this.store.log(t, 'warn', CLAIM_CONFLICT);
+    this.alert(t, 'instance-claimed', CLAIM_CONFLICT);
+    return true;
   }
   // 另一个任务（同型号、同卡数、地区有重叠）有尚未绑定实例的提交时，本任务不提交：两边同时等结果时分不清新实例属于谁。
   pendingOverlap(t) {
@@ -48,8 +58,9 @@ export class Engine {
       // 只落盘了操作意图、还没进入点击：不论任务此时是暂停、已停止还是进行中，都清除这条记录（适配器必须在 mark 之后才点击）。
       // 否则暂停后进程被强行结束，这条意图会永久挡住恢复、重新核对和同型号/同源的新任务。
       if (t.operation?.stage === 'intent') {
-        this.store.patch(t, { state: ACTIVE.has(t.state) ? 'paused' : t.state, operation: null });
-        this.store.log(t, 'warn', ACTIVE.has(t.state) ? '服务重启：此前尚未进入提交点击，任务已暂停，可恢复重新检查' : '服务重启：清除了尚未进入点击的操作意图（没有点击付费按钮）');
+        const wasActive = ACTIVE.has(t.state);
+        this.store.patch(t, { state: wasActive ? 'paused' : t.state, operation: null });
+        this.store.log(t, 'warn', wasActive ? '服务重启：此前尚未进入提交点击，任务已暂停，可恢复重新检查' : '服务重启：清除了尚未进入点击的操作意图（没有点击付费按钮）');
         continue;
       }
       if (!ACTIVE.has(t.state)) continue;
@@ -82,7 +93,7 @@ export class Engine {
   }
   // 余额预检（不付费）：按页面单卡价估算预计时长的费用下限，余额确定不够时提醒一次并跳过本次准备，继续监测；充值后自动恢复。
   // 没有发现候选时最多每5分钟查一次余额；发现候选时不额外等待，只在此前提示过不足时重新查询，以便充值后立即提交。
-  async lowBalance(t, hosts, host) {
+  async lowBalance(t, hosts, host, canContinue) {
     if (t.config.action !== 'execute' || !t.config.balanceGuard || typeof this.wallet?.recentBalance !== 'function') return false;
     // 没有连接余额 Token：监测时就提醒一次，不要等找到空闲 GPU 才在付费前停下；连接后自动恢复。
     if (this.wallet.publicState?.().configured === false) {
@@ -101,7 +112,7 @@ export class Engine {
     let snapshot;
     // 余额不足提醒后：找到空闲 GPU 时重新查询（充值后马上能提交）；没有候选时最多每5分钟查一次。
     try { snapshot = host && !t.balanceLow ? this.wallet.snapshot : await this.wallet.recentBalance(host ? 0 : 300000); } catch { return false; }
-    if (!snapshot) return false;
+    if (!canContinue() || !snapshot) return false;
     const available = availableMilli(snapshot, t.config);
     // AutoDL 下单页的规则：租多卡时钱包余额（不含代金券）需大于 10 元，否则弹出“余额不足”（2026-10-30 读取其公开前端代码）。
     const multiCardShort = t.config.gpuCount > 1 && Math.round((snapshot.balance || 0) * 1000) < MULTI_CARD_MIN_MILLI;
@@ -130,9 +141,12 @@ export class Engine {
   async step(t) {
     if(t.config.provider!=='autodl') return;
     const adapter = this.adapters[t.config.provider];
+    const revision = this.#controlRevisions.get(t);
+    // 暂停后立即恢复也会开启新一轮；等待中的旧页面结果不能用于这次恢复。
+    const canContinue = () => !this.stopping && !stopped(t) && this.#controlRevisions.get(t) === revision;
     let roundStart = this.clock(), clickedAt = null, phase = 'probe', candidateHost = null;
     try {
-      if (t.operation) { phase = 'check'; await this.checkResult(t, adapter); return; }
+      if (t.operation) { phase = 'check'; await this.checkResult(t, adapter, canContinue); return; }
       if (this.clock() >= t.deadlineAt) {
         this.store.patch(t, { state: 'expired' }); this.alert(t, 'expired', '监测时限已到，尚未提交租用'); return;
       }
@@ -142,7 +156,7 @@ export class Engine {
       // 最近被平台拒绝下单的主机本轮不选（例如“当前主机存储库存已满”，列表上仍显示有空闲 GPU）。
       const cooled = host => isCooled(t.hostCooldowns, host, this.clock());
       const observation = await adapter.probe(t, { scope, skip: cooled });
-      if (t.state === 'paused' || t.state === 'cancelled' || this.stopping) return;
+      if (!canContinue()) return;
       if (observation.source) {
         // 克隆的环境来自源实例：首次读到或有变化时写一条日志，说明按什么筛选目标主机。
         const before = t.source, now = observation.source;
@@ -158,8 +172,8 @@ export class Engine {
       this.store.patch(t, { lastScan: { at: this.clock(), count: observation.hosts.length, scope: observation.scope || 'full',
         complete: observation.complete === true, summary, candidate: host || null }, errors: 0, lastError: null,
         ...(observation.complete === true ? { lastFullScanAt: roundStart } : {}) });
-      const short = await this.lowBalance(t, usable, host);
-      if (t.state === 'paused' || t.state === 'cancelled' || this.stopping) return;
+      const short = await this.lowBalance(t, usable, host, canContinue);
+      if (!canContinue()) return;
       if (!host) { this.store.patch(t, { retryStreak: 0 }); this.store.log(t, 'info', summary || '暂无同时满足型号、CUDA、容量及预算的 GPU'); this.schedule(t, { from: roundStart }); return; }
       // 记录命中的候选，之后核验失败时日志能看出失败发生在配置报价阶段。
       this.store.log(t, 'info', `${summary || '找到合格候选'}。候选：${host.region} ${host.number ? host.number + ' ' : ''}${host.gpuModel}，空闲 ${host.available}${host.total ? '/' + host.total : ''}，单卡 ¥${host.price}/时；${short ? (t.balanceLow?.kind === 'token' ? '没有连接余额 Token，未核验和提交' : '余额不足，未核验和提交，请先充值') : '开始核验配置与完整报价'}`);
@@ -174,7 +188,7 @@ export class Engine {
       if (guarded) void this.wallet.refresh({ force: true }).catch(() => {});
       this.store.patch(t, { state: 'preparing' });
       const quote = await adapter.prepare(t, host, observation.source);
-      if (t.state === 'paused' || t.state === 'cancelled' || this.stopping) return;
+      if (!canContinue()) return;
       const reasons = verifyQuote(quote, t.config, observation.source);
       if (reasons.length) throw new AppError('QUOTE', `提交前校验未通过：${reasons.join('、')}`);
       this.store.patch(t, { quote, retryStreak: 0 });
@@ -187,48 +201,72 @@ export class Engine {
         if (t.config.provider !== 'autodl' || !t.config.balanceGuard) return;
         if (!this.wallet) fail('BALANCE_SERVICE', '余额保护服务不可用，未提交');
         const result = await this.wallet.check(t.config, freshQuote, maxAge ? { maxAge } : {});
-        this.store.patch(t, { balanceCheck: result });
+        if (canContinue()) this.store.patch(t, { balanceCheck: result });
       };
       await checkBalance(quote);
-      if (stopped(t) || this.stopping) return;
+      if (!canContinue()) return;
       const op = { id: randomUUID(), stage: 'intent', at: this.clock(), quote,
         baselineIds: quote.baselineIds, sourceId: t.config.sourceId };
       this.store.patch(t, { operation: op, state: 'submitting' });
       this.store.log(t, 'info', `${prepared}；操作意图已落盘，准备一次性提交`);
       phase = 'submit';
+      const markRejected = () => {
+        const operation = t.operation;
+        if (operation?.id !== op.id || operation.stage !== 'click_started')
+          fail('ADAPTER_MARK', '提交记录已经变化，无法保存平台拒绝标记');
+        this.store.patch(t, { operation: { ...operation, noAutoBind: true } });
+      };
       const receipt = await adapter.submit(t, quote, () => {
         if (this.stopping) throw new AppError('ENGINE_STOPPING', '后台正在停止，未点击付费按钮');
-        if (t.state === 'paused' || t.state === 'cancelled') throw new AppError('STOPPED', '任务已暂停，未点击付费按钮');
-        if (t.config.provider === 'autodl' && t.config.balanceGuard) this.wallet.confirm(t.balanceCheck);
-        clickedAt = this.clock();
-        this.store.patch(t, { operation: { ...t.operation, stage: 'click_started', clickedAt } });
-      }, freshQuote => checkBalance(freshQuote, BALANCE_CLICK_MAX_AGE));
+        if (!canContinue()) fail('STOPPED', '本轮已被任务操作中止，未点击付费按钮');
+        if (t.operation !== op || t.state !== 'submitting') fail('ADAPTER_MARK', '操作意图已变化，已停止提交');
+        const now = this.clock();
+        if (now >= t.deadlineAt) fail('TASK_EXPIRED', '监测时限已到，尚未提交租用');
+        if (t.config.balanceGuard) this.wallet.confirm(t.balanceCheck);
+        this.store.patch(t, { operation: { ...op, stage: 'click_started', clickedAt: now } });
+        clickedAt = now;
+      }, freshQuote => checkBalance(freshQuote, BALANCE_CLICK_MAX_AGE), { markRejected });
       if (t.operation?.stage !== 'click_started') throw new AppError('ADAPTER_MARK', '适配器未确认持久化提交边界，已停止');
+      if (receipt?.instanceId && this.claimedIds(t).has(receipt.instanceId)) {
+        this.store.patch(t, { operation: { ...t.operation, stage: 'accepted', receipt: {
+          acceptedAt: receipt.acceptedAt, instanceId: null, evidence: 'accepted-with-target-conflict',
+        } } });
+        this.stopOnClaimConflict(t, receipt.instanceId);
+        return;
+      }
       this.store.patch(t, { operation: { ...t.operation, stage: 'accepted', receipt }, state: stopped(t) ? t.state : 'verifying', unclearStreak: 0 });
       this.notePossibleDuplicates(t, receipt?.lateIds);
       this.alert(t, 'submitted', `创建请求已提交${receipt.instanceId ? `，目标实例 ${receipt.instanceId}` : ''}；正在验证 GPU 运行${t.config.mode === 'clone' && t.config.copyDataDisk !== false ? '及数据盘复制。请勿在复制完成前写入目标数据盘' : t.config.mode === 'clone' ? '；本次未复制数据盘' : ''}`);
       this.store.log(t, 'info', `提交已返回（本轮开始到点击 ${((clickedAt - roundStart) / 1000).toFixed(1)} 秒），正在核对目标实例与数据盘进度`);
       this.schedule(t);
     } catch (error) {
+      if (error.code === 'TASK_EXPIRED' && t.operation?.stage === 'intent') {
+        this.store.patch(t, { operation: null, state: 'expired' });
+        this.store.log(t, 'info', error.message); this.alert(t, 'expired', error.message);
+        return;
+      }
       if (t.operation?.stage === 'intent') this.store.patch(t, { operation: null });
       // 后台正常停止发生在点击之前：不改任务状态、不发通知，重启后照常继续监测。
       if (error.code === 'ENGINE_STOPPING') { this.store.log(t, 'warn', '后台正在停止，本轮未点击付费按钮；重启后继续监测'); return; }
+      // 点击后的回执或异常仍需保存；只丢弃过期的扫描、准备和只读核对结果。
+      if (clickedAt === null && !canContinue()) return;
       // 延迟创建保护停下任务时记住这些新实例：用户核对后恢复或重建任务，只放过这些，不清除其余拒绝证据。
       if (error.code === 'SUBMIT_LATE' && Array.isArray(error.lateIds)) this.store.patch(t, { lateInstanceIds: error.lateIds });
       const clickNote = clickedAt ? `（本轮开始到点击 ${((clickedAt - roundStart) / 1000).toFixed(1)} 秒）` : '';
       // 点击后平台明确拒绝，且两次读取实例列表都没有新实例：清除提交记录，保留拒绝证据，供后续检查延迟创建。
-      if (t.operation?.stage === 'click_started' && error.notCreated === true) {
+      if (phase === 'submit' && t.operation?.stage === 'click_started' && error.notCreated === true && error.unrecognized !== true) {
         const rejection = { at: this.clock(), message: redact(messageOf(error)).slice(0, 300), operationId: t.operation.id,
           baselineIds: t.operation.baselineIds || [], hostNumber: t.operation.quote?.host?.number || '' };
-        // 没有识别出原因的未创建连续出现时提醒一次（例如页面需要人工确认），但不停止，继续监测。
-        const streak = error.unrecognized ? (t.unclearStreak || 0) + 1 : 0;
         // 与主机有关的拒绝（不含账户问题、GPU 架构不符）：这台主机暂时不选，下一轮试其他主机。
         const cool = error.race === true ? coolHost(t.hostCooldowns, t.operation.quote?.host, messageOf(error), this.clock()) : null;
-        this.store.patch(t, { operation: null, unclearStreak: streak, submitRejections: [...(t.submitRejections || []), rejection].slice(-5),
+        this.store.patch(t, { operation: null, submitRejections: [...(t.submitRejections || []), rejection].slice(-5),
           ...(cool?.record ? { hostCooldowns: cool.list } : {}) });
-        this.store.log(t, 'warn', `${error.unrecognized ? '点击后没有识别出结果' : '点击后平台拒绝创建'}${clickNote}，两次核对实例列表均无新实例，已清除本次提交记录`
+        this.store.log(t, 'warn', `点击后平台明确拒绝创建${clickNote}，两次核对实例列表均无新实例，已保留拒绝证据`
           + (cool?.record ? `；${cool.record.hostNumber || '该主机'}约 ${Math.round((cool.record.until - cool.record.at) / 60000)} 分钟内不再选择，先试其他主机` : ''));
-        if (streak >= 2) this.alert(t, 'unclear-clicks', '连续 ' + streak + ' 次点击“创建并开机”后都没有识别出结果（均已确认未创建），程序仍在继续监测；请看一眼专用浏览器中点击后出现的提示');
+      }
+      // 即使任务已暂停或取消，也要让拒绝证据随提交记录保留到下次核对。
+      if (t.operation?.stage === 'click_started' && error.noAutoBind === true && !t.operation.noAutoBind) {
+        this.store.patch(t, { operation: { ...t.operation, noAutoBind: true } });
       }
       if (t.operation?.stage === 'accepted' && t.operation.receipt?.acceptedAt && error.retryable === true && !stopped(t)) {
         // 已提交任务只重试读取结果，不再次执行付费提交。
@@ -247,9 +285,14 @@ export class Engine {
         if (unclear && !stopped(t) && !session && failures < 3) {
           // 点击结果不明：保留提交记录，约2分钟后自动读取完整实例列表核对，不再次创建，也不需要手动点“重新核对”。
           const progress = phase === 'check' ? '自动核对实例列表未完成，30 秒后再试；不会再次创建' : '点击结果暂不明确，约 2 分钟后自动核对实例列表；不会再次创建';
-          this.store.patch(t, { state: 'verifying', lastError: null, lastProgress: progress, operation: { ...op, recheckFailures: failures, ...(error.noAutoBind ? { noAutoBind: true } : {}) },
+          this.store.patch(t, { state: 'verifying', lastError: null, lastProgress: progress, operation: { ...op, recheckFailures: failures },
             nextCheckAt: phase === 'check' ? this.clock() + 30000 : clickTime(op) + RECHECK_MIN_AGE });
           this.store.log(t, 'warn', `${phase === 'check' ? '自动核对实例列表未完成' : '点击后结果暂不明确' + clickNote}：${redact(messageOf(error))}。${progress}`);
+        } else if (op.receipt?.instanceId) {
+          const message = redact(messageOf(error));
+          this.store.patch(t, { state: stopped(t) ? t.state : 'attention', lastError: message });
+          this.store.log(t, 'error', `无法核对已绑定的目标实例：${message}`);
+          this.alert(t, 'verify-failed', '无法核对已绑定的目标实例；处理后可恢复检查，任务不会再次创建');
         } else {
           this.store.patch(t, { state: stopped(t) ? t.state : 'reconciling', lastError: redact(messageOf(error)) });
           this.store.log(t, 'error', `提交结果需要核对${clickNote}：${redact(messageOf(error))}`);
@@ -290,22 +333,21 @@ export class Engine {
       }
     }
   }
-  async checkResult(t, adapter) {
+  async checkResult(t, adapter, canContinue) {
+    const boundId = t.operation.receipt?.instanceId;
+    if (this.stopOnClaimConflict(t, boundId)) return;
     const status = await adapter.reconcile(t);
-    if (stopped(t)) return;
+    if (!canContinue()) return;
+    const targetId = status.receipt?.instanceId || boundId;
+    if (this.stopOnClaimConflict(t, targetId)) return;
     this.store.patch(t, { lastError: null, errors: 0 });
     this.notePossibleDuplicates(t, status.lateIds);
-    // 点击结果不明的提交经自动核对确认未创建：清除记录，立即继续监测；连续出现时提醒一次，不停止任务。
-    if (status.notCreated && t.operation.stage === 'click_started' && !t.operation.receipt?.instanceId) {
-      const op = t.operation, streak = (t.unclearStreak || 0) + 1;
-      const rejection = { at: this.clock(), message: '点击结果不明，自动核对确认未创建', operationId: op.id, baselineIds: op.baselineIds || [], hostNumber: op.quote?.host?.number || '' };
-      // 这台主机点击后没有结果：暂时不选，先试其他主机。
-      const cool = coolHost(t.hostCooldowns, op.quote?.host, '点击后没有识别出结果', this.clock());
-      this.store.patch(t, { operation: null, unclearStreak: streak, lastProgress: null, nextCheckAt: this.clock(),
-        submitRejections: [...(t.submitRejections || []), rejection].slice(-5), state: 'watching', ...(cool.record ? { hostCooldowns: cool.list } : {}) });
-      this.store.log(t, 'warn', status.reason + '；已清除提交记录，继续监测'
-        + (cool.record ? `；${cool.record.hostNumber || '该主机'}约 ${Math.round((cool.record.until - cool.record.at) / 60000)} 分钟内不再选择，先试其他主机` : ''));
-      if (streak >= 2) this.alert(t, 'unclear-clicks', '连续 ' + streak + ' 次点击“创建并开机”后都没有识别出结果（均已确认未创建），程序仍在继续监测；请看一眼专用浏览器中点击后出现的提示');
+    // 实例列表缺少记录无法证明未创建，不能解除付费保护。
+    if (status.ambiguous || status.notCreated) {
+      const message = status.notCreated ? '暂未看到新增实例，提交结果仍待核对；不会再次创建' : status.reason;
+      const bound = !!t.operation.receipt?.instanceId;
+      this.store.patch(t, { state: bound ? 'attention' : 'reconciling', lastProgress: message });
+      this.store.log(t, 'warn', message); this.alert(t, bound ? 'verify-failed' : 'ambiguous', message);
       return;
     }
     if (status.pending) {
@@ -318,13 +360,10 @@ export class Engine {
       } else { this.store.patch(t, { state: 'verifying' }); this.schedule(t); }
       return;
     }
-    if (status.ambiguous) {
-      this.store.patch(t, { state: 'reconciling' }); this.store.log(t, 'warn', status.reason);
-      this.alert(t, 'ambiguous', status.reason); return;
-    }
-    if (status.receipt) this.store.patch(t, { operation: { ...t.operation, receipt: status.receipt, stage: 'accepted' }, unclearStreak: 0 });
     const instance = status.instance;
-    if (!instance) throw new AppError('VERIFY', '没有得到可核对的目标实例');
+    if (!targetId || instance?.id !== targetId || (boundId && targetId !== boundId))
+      throw new AppError('VERIFY', '没有得到与提交记录一致的目标实例');
+    if (status.receipt) this.store.patch(t, { operation: { ...t.operation, receipt: status.receipt, stage: 'accepted' }, unclearStreak: 0 });
     if (t.manualDataVerifiedAt) instance.copyComplete = true;
     const assessed = assessInstance(instance, t.config.mode, t.config.copyDataDisk !== false);
     this.store.patch(t, { state: assessed.state, result: instance });
@@ -342,45 +381,60 @@ export class Engine {
     } else this.schedule(t);
   }
   control(t, action, value = {}) {
+    if (this.stopping) fail('BUSY', '后台正在停止，未开始新的任务操作', { status: 409 });
     if(t.config.provider!=='autodl') fail('PROVIDER_REMOVED','旧版演练任务已停用，无法继续执行',{status:410});
+    const applyControl = patch => {
+      this.store.patch(t, patch);
+      this.#controlRevisions.set(t, (this.#controlRevisions.get(t) || 0) + 1);
+    };
     if (action === 'pause') {
       if (!ACTIVE.has(t.state)) fail('STATE', '当前状态不能暂停');
-      this.store.patch(t, { state: 'paused' }); this.store.log(t, 'warn', '已暂停后续检查；已经提交的实例不会被自动关机或删除');
+      applyControl({ state: 'paused' }); this.store.log(t, 'warn', '已暂停后续检查；已经提交的实例不会被自动关机或删除');
     } else if (action === 'resume') {
       if (!['paused','attention','found','expired','reconciling'].includes(t.state)) fail('STATE', '当前状态不能恢复');
-      if (t.operation && !t.operation.receipt) fail('RECONCILE', '请先核对并绑定目标实例，提交记录仍被保留');
+      if (t.operation && !t.operation.receipt?.instanceId) fail('RECONCILE', '请先核对并绑定目标实例，提交记录仍被保留');
+      if (this.claimedIds(t).has(t.operation?.receipt?.instanceId)) fail('INSTANCE_CLAIMED', CLAIM_CONFLICT, { status: 409 });
       // 拒绝证据（30 分钟内的延迟创建保护）不随恢复清除；只把用户已核对过的那几台延迟实例记为已知。
       // 已提交的任务恢复后重新等待 30 分钟，不会刚恢复就再次超时。
-      this.store.patch(t, { state: t.operation ? 'verifying' : 'watching', nextCheckAt: this.clock(),
+      applyControl({ state: t.operation ? 'verifying' : 'watching', nextCheckAt: this.clock(),
         deadlineAt: this.clock() + t.config.timeoutMinutes * 60000, lastError: null, retryStreak: 0, unclearStreak: 0,
         submitRejections: carryRejections(t, this.clock()), lateInstanceIds: null, ...(t.operation ? { verifySince: this.clock() } : {}),
         notifyEpoch: (t.notifyEpoch || 0) + 1 });
       this.store.log(t, 'info', '已恢复任务');
     } else if (action === 'cancel') {
       if (['completed','cancelled'].includes(t.state)) fail('STATE', '任务已经结束');
-      this.store.patch(t, { state: 'cancelled' }); this.store.log(t, 'warn', '本地任务已停止；云端实例和磁盘会保留，已发生的费用需到 AutoDL 管理');
+      applyControl({ state: 'cancelled' }); this.store.log(t, 'warn', '本地任务已停止；云端实例和磁盘会保留，已发生的费用需到 AutoDL 管理');
     } else if (action === 'verify-data') {
-      if (!t.operation?.receipt || (t.config.mode !== 'clone' || t.config.copyDataDisk === false) || !['attention','verifying','paused'].includes(t.state) || value.confirmed !== true) fail('STATE', '仅可在绑定目标实例后，明确核验数据盘再确认');
-      this.store.patch(t, { manualDataVerifiedAt: this.clock(), state: 'verifying', nextCheckAt: this.clock() });
+      if (!t.operation?.receipt?.instanceId || (t.config.mode !== 'clone' || t.config.copyDataDisk === false) || !['attention','verifying','paused'].includes(t.state) || value.confirmed !== true) fail('STATE', '仅可在绑定目标实例后，明确核验数据盘再确认');
+      if (this.claimedIds(t).has(t.operation.receipt.instanceId)) fail('INSTANCE_CLAIMED', CLAIM_CONFLICT, { status: 409 });
+      applyControl({ manualDataVerifiedAt: this.clock(), state: 'verifying', nextCheckAt: this.clock() });
       this.store.log(t, 'warn', '用户已人工确认目标实例的数据盘文件完整；继续核对 GPU 运行状态');
     } else fail('ACTION', '不支持的任务操作');
   }
   async attach(t, id) {
+    if (this.stopping) fail('BUSY', '后台正在停止，未开始绑定', { status: 409 });
     if(t.config.provider!=='autodl') fail('PROVIDER_REMOVED','旧版演练任务已停用，无法绑定实例',{status:410});
     if (this.busy) fail('BUSY', '浏览器正在执行检查，请稍后再绑定', { status: 409 });
     // 已停止但保留提交记录的任务也可以绑定，否则其提交记录会一直阻挡同型号/同源的新任务。
-    if (!t.operation || !['reconciling','attention','paused','cancelled'].includes(t.state)) fail('STATE', '当前任务没有需要核对的提交记录');
+    const op = t.operation, targetId = String(id || '').trim();
+    if (!['click_started','accepted'].includes(op?.stage) || op.receipt?.instanceId || !['reconciling','attention','paused','cancelled'].includes(t.state))
+      fail('STATE', '当前任务没有待核对且未绑定实例的提交记录');
     const wasCancelled = t.state === 'cancelled';
     this.busy = true;
     try {
-      const receipt = await this.adapters[t.config.provider].attach(t, String(id || '').trim());
+      const receipt = await this.adapters[t.config.provider].attach(t, targetId);
+      if (t.operation !== op) fail('TASK_CHANGED', '核对期间提交记录已变化，请刷新后查看', { status: 409 });
+      if (!targetId || receipt?.instanceId !== targetId || this.claimedIds(t).has(targetId)) fail('INSTANCE_CLAIMED', '目标实例无法绑定，或已绑定到其他任务', { status: 409 });
       // 绑定过程中被停止的任务保持停止；绑定前已停止的任务由用户主动绑定，恢复核对此实例。
-      this.store.patch(t, { operation: { ...t.operation, stage: 'accepted', receipt }, state: t.state === 'cancelled' && !wasCancelled ? 'cancelled' : 'verifying', nextCheckAt: this.clock() });
+      const now = this.clock();
+      this.store.patch(t, { operation: { ...op, stage: 'accepted', receipt }, manualDataVerifiedAt: null, lastError: null,
+        state: t.state === 'cancelled' && !wasCancelled ? 'cancelled' : 'verifying', nextCheckAt: now, verifySince: now });
       this.store.log(t, 'info', '已绑定经过型号与地区校验的目标实例，后续只检查此实例');
     } finally { this.busy = false; }
   }
-  // 点击结果不明的提交：用户确认后重新读取完整实例列表。只有没有任何提交前基线之外的实例时才清除提交记录。
+  // 列表核对是只读操作，暂未看到新增实例时保留付费保护。
   async recheck(t) {
+    if (this.stopping) fail('BUSY', '后台正在停止，未开始核对', { status: 409 });
     if(t.config.provider!=='autodl') fail('PROVIDER_REMOVED','旧版演练任务已停用',{status:410});
     if (this.busy) fail('BUSY', '浏览器正在执行检查，请稍后再核对', { status: 409 });
     const op = t.operation;
@@ -396,11 +450,8 @@ export class Engine {
         this.store.log(t, 'warn', '重新核对：实例列表有 ' + result.extra.length + ' 个提交前没有的实例（' + result.extra.slice(0, 3).map(i => i.id).join('、') + '），请确认后绑定；提交记录保留');
         return { cleared: false, extra: result.extra };
       }
-      const resolved = { operationId: op.id, at: op.at, resolvedAt: this.clock(), outcome: 'not-created', hostNumber: op.quote?.host?.number || '', baselineCount: (op.baselineIds || []).length };
-      this.store.patch(t, { operation: null, state: t.state === 'cancelled' ? 'cancelled' : 'paused', lastError: null,
-        resolvedSubmissions: [...(t.resolvedSubmissions || []), resolved].slice(-10) });
-      this.store.log(t, 'warn', '用户要求重新核对：完整实例列表中都是提交前已有的实例，确认该次点击未创建实例，已清除提交记录');
-      return { cleared: true, extra: [] };
+      this.store.log(t, 'warn', '重新核对：暂未看到新增实例，提交记录已保留，任务不会再次创建');
+      return { cleared: false, extra: [] };
     } finally { this.busy = false; }
   }
 }

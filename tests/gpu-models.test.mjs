@@ -9,12 +9,14 @@ import { validateCloneSource } from '../src/instances.mjs';
 import { fixture } from './helpers.mjs';
 import { fakeCheckbox, fakeLabels } from './fixtures/fake-checkbox.mjs';
 
+import { instanceRow } from './fixtures/instance-row.mjs';
+
 // 仅合成型号、页面与临时状态，不登录平台、不读取真实运行目录、不租用 GPU。
 const modelHost = model => ({ id:'synthetic-model-host', number:'922机', region:'北京B区', gpuModel:model,
   available:4, driver:'synthetic-driver', maxCuda:'12.8', price:1.98, expandableGB:1000 });
 const rawHost = model => ({ id:'synthetic-model-host', cells:['','922机',model+'\n24GB','2 / 8',
   'CPU：8核\n内存：64GB','合成 CPU','数据盘：50GB\n可扩容：1000GB','驱动：550.1 CUDA：12.8','￥1.98 /时'] });
-const instanceText = model => 'synthetic001-abcdef01\n北京B区\n' + model + ' × 2卡\n922机\n已关机';
+const modelInstance = (model, extra = '') => instanceRow({ 实例: '北京B区 / 922机 synthetic001-abcdef01', 配置: model + ' × 2卡' + extra, 状态: '已关机' });
 const customModel = 'ExampleGPU [Mk2] (48GB)';
 // 常见型号名称，仅作校验样例，不代表平台当前可租型号。
 const SAMPLE_MODELS = ['RTX 4090', 'RTX 4090D', 'RTX 3090', 'RTX 5090', 'RTX A4000', 'RTX A5000', 'RTX A6000', 'A40', 'A100', 'V100', 'L20', 'H20', 'H20-NVLink', 'H100'];
@@ -62,24 +64,21 @@ test('主机及实例支持非 RTX 系列，保留完整显存、接口、版本
   for (const model of ['A100','A100 40GB','A100 80GB','A100-SXM4-80GB','V100','V100S PCIe 32GB',
     'L20','A40','H20-NVLink','H100','RTX A6000','RTX PRO 6000 Blackwell','NVIDIA Tesla V100-SXM2-32GB','RTX 4090(48GB)']) {
     assert.equal(parseHostRow(rawHost(model),'北京B区').gpuModel,model);
-    const instance=parseInstanceRow(instanceText(model));
+    const instance=parseInstanceRow(modelInstance(model));
     assert.equal(instance.gpuModel,model);assert.equal(instance.gpuCount,2);
-    const inline=parseInstanceRow('北京B区 synthetic001-abcdef01 '+model+' * 2卡 已关机');
-    assert.equal(inline.gpuModel,model);assert.equal(inline.gpuCount,2);
   }
 });
 
 test('自定义未知系列仅凭页面独立精确名称识别，不能拿用户输入伪造证据', () => {
   assert.equal(parseHostRow(rawHost(customModel),'北京B区').gpuModel,'');
   assert.equal(parseHostRow(rawHost(customModel),'北京B区',customModel).gpuModel,customModel);
-  assert.equal(parseInstanceRow(instanceText(customModel)).gpuModel,'');
-  assert.equal(parseInstanceRow(instanceText(customModel),customModel).gpuModel,customModel);
-  assert.equal(parseInstanceRow(instanceText(customModel).replace(/\n/g,'\t'),customModel).gpuModel,customModel);
+  assert.equal(parseInstanceRow(modelInstance(customModel)).gpuModel,'');
+  assert.equal(parseInstanceRow(modelInstance(customModel),customModel).gpuModel,customModel);
   for (const actual of ['Super'+customModel,customModel+' Plus','未知型号']) {
     assert.equal(parseHostRow(rawHost(actual),'北京B区',customModel).gpuModel,'');
-    assert.equal(parseInstanceRow(instanceText(actual),customModel).gpuModel,'');
+    assert.equal(parseInstanceRow(modelInstance(actual),customModel).gpuModel,'');
   }
-  assert.equal(parseInstanceRow(instanceText('A100 80GB'),'A100').gpuModel,'A100 80GB');
+  assert.equal(parseInstanceRow(modelInstance('A100 80GB'),'A100').gpuModel,'A100 80GB');
   assert.equal(parseHostRow(rawHost('RTX 4090D'),'北京B区','RTX 4090').gpuModel,'RTX 4090D');
   assert.equal(parseHostRow({cells:['CPU：'+customModel]},'北京B区',customModel).gpuModel,'');
 });
@@ -87,7 +86,7 @@ test('自定义未知系列仅凭页面独立精确名称识别，不能拿用�
 test('同一行有冲突的 GPU 证据时不猜测型号或数量', () => {
   const raw=rawHost('A100');raw.cells.push('H100');
   assert.equal(parseHostRow(raw,'北京B区','A100').gpuModel,'');
-  const instance=parseInstanceRow(instanceText('A100')+'\nH100 × 1卡','A100');
+  const instance=parseInstanceRow(modelInstance('A100','\nH100 × 1卡'),'A100');
   assert.equal(instance.gpuModel,'');assert.equal(instance.gpuCount,null);
 });
 
@@ -102,9 +101,9 @@ test('GPU 标签仅剥离完整库存后缀，不剥离型号中的括号或显�
 function modelAdapter(names, options = {}) {
   const adapter=new AutoDLBrowserAdapter('unused-synthetic-model-profile');
   const boxes=names.map(name=>fakeCheckbox(name,{checked:true,...(options[name]||{})}));
-  adapter.page={boxes,changes:[],locator:selector=>{assert.equal(selector,'label.el-checkbox');return fakeLabels(adapter.page.boxes);}};
+  adapter.page={boxes,changes:[],locator:selector=>{if(selector==='.el-loading-mask:visible')return {count:async()=>0};assert.equal(selector,'label.el-checkbox:visible');return fakeLabels(adapter.page.boxes);}};
   for(const box of boxes){const click=box.click;box.click=async()=>{adapter.page.changes.push(box.name);await click();};}
-  adapter.settle=async()=>{};adapter.checkboxTimeoutMs=300;
+  adapter.settle=async()=>{};adapter.checkboxTimeoutMs=300;adapter.modelMenuWaitMs=300;
   return adapter;
 }
 const checkedNames=adapter=>adapter.page.boxes.filter(box=>box.checked).map(box=>box.name);
@@ -125,7 +124,7 @@ test('自定义型号的括号方括号作为文字匹配，不作为正则表�
 });
 test('存在多个同型号标签时停止，不猜测选中哪个库存项', async () => {
   const adapter=modelAdapter(['A100(1/8)','a100(2/8)']);
-  await assert.rejects(()=>adapter.selectModel('A100'),error=>error.code==='MODEL_MISSING');
+  await assert.rejects(()=>adapter.selectModel('A100'),error=>error.code==='MODEL_AMBIGUOUS');
   assert.deepEqual(adapter.page.changes,[]);
 });
 test('先勾选目标再取消其他项：“全部”互斥、至少保留一项的页面规则都能收敛', async () => {
@@ -207,7 +206,8 @@ test('自定义型号提示沿主机读取、基线分页和实例身份校验�
   const adapter=new AutoDLBrowserAdapter('unused-synthetic-model-profile');
   adapter.settle=async()=>{};adapter.checkPage=async()=>{};adapter.goto=async()=>{};
   adapter.page={locator:selector=>{
-    if(selector==='table tbody tr')return {evaluateAll:async()=>[rawHost(customModel)],allInnerTexts:async()=>[instanceText(customModel)]};
+    if(selector==='table tbody tr')return {evaluateAll:async()=>[rawHost(customModel)]};
+    if(selector==='table tbody tr:visible')return {evaluateAll:async()=>[modelInstance(customModel)]};
     if(selector==='.el-pagination .btn-next:visible')return {count:async()=>0};
     throw Error('unexpected synthetic locator: '+selector);
   }};
@@ -225,4 +225,25 @@ test('克隆可以换成其他 GPU 型号：按目标型号筛选，环境随源
   const source={gpuModel:'A100',gpuCount:1,region:'北京B区',extraDiskGB:0,sourceCuda:'12.1'};
   assert.deepEqual(candidateReasons(modelHost('L20'),config,source),[]);
   assert.ok(candidateReasons(modelHost('A100'),config,source).includes('型号不符'));
+});
+
+for (const mode of ['create','clone']) test(mode + ' 识别裸型号并拒绝加载中的菜单', async () => {
+  const a = modelAdapter(['RTX 5090 (1/8)','RTX 4090','需要扩容'], { 'RTX 4090': { checked: false } });
+  await a.selectModel('RTX 4090', mode);
+  assert.deepEqual(checkedNames(a), ['RTX 4090','需要扩容']);
+  const empty = modelAdapter(['全部','需要扩容']);
+  await assert.rejects(() => empty.selectModel('RTX 4090', mode), { code: 'MODEL_LOADING' });
+  assert.deepEqual(empty.page.changes, []);
+});
+test('选地区后型号筛选稍后才显示：等到读到型号再继续；一直读不到时停止并写明页面上看到的复选框', async () => {
+  const a = modelAdapter(['全部', '需要扩容']);
+  a.modelMenuWaitMs = 2000;
+  setTimeout(() => { a.page.boxes.splice(1, 0, fakeCheckbox('RTX 4090 (2/8)', { checked: false }), fakeCheckbox('RTX 5090 (0/8)', { checked: false })); }, 300);
+  await a.selectModel('RTX 4090');
+  assert.deepEqual(checkedNames(a), ['RTX 4090 (2/8)', '需要扩容']);
+  const empty = modelAdapter(['全部', '需要扩容']);
+  empty.page.locator = selector => selector === '.el-loading-mask:visible' ? { count: async () => 0 }
+    : { ...fakeLabels(empty.page.boxes), allInnerTexts: async () => empty.page.boxes.map(box => box.name) };
+  await assert.rejects(() => empty.selectModel('RTX 4090'), error => error.code === 'MODEL_LOADING' && error.message.includes('全部、需要扩容') && error.maxRetries === 2);
+  assert.deepEqual(empty.page.changes, []);
 });

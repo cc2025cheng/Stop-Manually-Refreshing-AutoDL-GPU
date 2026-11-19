@@ -12,7 +12,7 @@ let listMode = 'ready';
 const rows = [[['synthetic01-abc123', '922机'], ['synthetic02-abc123', '923机']], [['synthetic03-abc123', '924机']]];
 const listPage = () => listMode === 'login'
   ? '<!doctype html><meta charset="utf-8"><body><h2>账号登录</h2><input type="password"><button>登录</button></body>'
-  : '<!doctype html><meta charset="utf-8"><body><h2>容器实例</h2><table><thead><tr><th>实例ID/名称</th><th>状态</th><th>配置</th><th>操作</th></tr></thead><tbody id="rows"></tbody></table>'
+  : '<!doctype html><meta charset="utf-8"><body><h2>容器实例</h2><table><thead><tr><th>实例 ID</th><th>地区</th><th>配置</th><th>主机</th><th>状态</th></tr></thead><tbody id="rows"></tbody></table>'
     + '<div class="el-pagination"><button class="btn-next">下一页</button></div><script>const pages=' + JSON.stringify(rows) + ';let p=0;'
     + 'function render(){document.getElementById("rows").innerHTML=pages[p].map(r=>"<tr><td>"+r[0]+"</td><td>北京B区</td><td>RTX 4090 × 1</td><td>"+r[1]+"</td><td>已关机</td></tr>").join("");'
     + 'document.querySelector(".btn-next").disabled=p===pages.length-1;}'
@@ -27,6 +27,10 @@ const createPage = '<!doctype html><meta charset="utf-8"><body><div id="old" cla
   + 'const add=(cls,html)=>setTimeout(()=>{const n=document.createElement("div");n.className=cls;n.innerHTML=html;document.body.append(n);},120);'
   + 'document.getElementById("submit").onclick=()=>{'
   + 'if(mode==="accept")setTimeout(()=>{location.href="/console/instance/list";},100);'
+  + 'if(mode==="detail")setTimeout(()=>{location.href="/console/instance/list/detail";},100);'
+  + 'if(["progress-overlap","progress-grace","network-overlap"].includes(mode))add("el-message el-message--error","GPU资源不足，请稍后再试");'
+  + 'if(mode==="progress-overlap")add("el-message el-message--warning","实例创建中，请稍候");'
+  + 'if(["network","network-overlap"].includes(mode))add("el-message el-message--error","创建失败：请求超时，结果待确认");'
   + 'if(mode==="toast")add("el-message el-message--error","<p class=\\"el-message__content\\">GPU资源不足，请稍后再试</p>");'
   + 'if(mode==="notify"||mode==="stale-repeat")add("el-notification right",notify);'
   + 'if(mode==="info")setTimeout(()=>{const n=document.createElement("div");n.className="el-notification right";n.innerHTML="<div class=\\"el-notification__group\\"><h2 class=\\"el-notification__title\\">提示</h2><div class=\\"el-notification__content\\"><p>实例创建中</p></div></div>";document.body.append(n);setTimeout(()=>{location.href="/console/instance/list";},150);},50);'
@@ -46,6 +50,7 @@ try {
   await context.route('**/*', route => {
     const url = new URL(route.request().url());
     if (url.origin === 'https://www.autodl.com' && url.pathname === '/console/instance/list') return route.fulfill({ contentType: 'text/html; charset=utf-8', body: listPage() });
+    if (url.origin === 'https://www.autodl.com' && url.pathname === '/console/instance/list/detail') return route.fulfill({ contentType: 'text/html; charset=utf-8', body: '<!doctype html><title>合成实例详情</title>' });
     if (url.origin === 'https://www.autodl.com' && url.pathname === '/create') return route.fulfill({ contentType: 'text/html; charset=utf-8', body: createPage });
     if (url.pathname === '/favicon.ico') return route.fulfill({ status: 204, body: '' });
     blocked.push(url.href); return route.abort();
@@ -74,12 +79,30 @@ try {
 
   // 点击结果：跳回实例列表、新出现报错、AutoDL“已租满”通知、新弹窗、点击前已存在的旧报错、同一句通知再次弹出、中性提示后跳转。
   const outcomes = {};
-  for (const mode of ['accept', 'toast', 'notify', 'dialog', 'stale', 'stale-repeat', 'info', 'custom', 'formerror', 'loading']) {
+  const readSignals = adapter.clickSignals.bind(adapter);
+  for (const mode of ['accept', 'toast', 'notify', 'dialog', 'stale', 'stale-repeat', 'info', 'custom', 'formerror', 'loading', 'progress-overlap', 'progress-grace', 'detail', 'network', 'network-overlap']) {
     await main.goto('https://www.autodl.com/create?mode=' + mode);
     const formUrl = main.url();
     await adapter.markClickSignals();
     await main.locator('#submit').click();
-    outcomes[mode] = await adapter.clickOutcome(formUrl);
+    let progressShown = false;
+    if (mode === 'progress-grace') adapter.clickSignals = async () => {
+      const snapshot = await readSignals();
+      // 在读到报错后加入非 Element 处理中提示，只保留一个观察周期。
+      if (!progressShown && snapshot.toasts.length) {
+        await main.evaluate(() => {
+          const popup = document.createElement('div');
+          popup.id = 'synthetic-progress';
+          popup.style.position = 'fixed';
+          popup.textContent = '实例正在处理，请稍候';
+          document.body.append(popup);
+        });
+        progressShown = true;
+      } else if (snapshot.processing) await main.locator('#synthetic-progress').evaluate(el => el.remove());
+      return snapshot;
+    };
+    try { outcomes[mode] = await adapter.clickOutcome(formUrl); }
+    finally { adapter.clickSignals = readSignals; }
   }
   assert.deepEqual(outcomes.accept, { kind: 'accepted' });
   assert.deepEqual(outcomes.toast, { kind: 'rejected', message: 'GPU资源不足，请稍后再试' });
@@ -91,6 +114,14 @@ try {
   assert.equal(outcomes.custom.kind, 'rejected'); assert.match(outcomes.custom.message, /该主机已租满/);
   assert.deepEqual(outcomes.formerror, { kind: 'rejected', message: '请选择主机' });
   assert.equal(outcomes.loading.kind, 'unknown'); assert.equal(outcomes.loading.busy, true);
+  for (const mode of ['progress-overlap', 'progress-grace']) {
+    assert.equal(outcomes[mode].kind, 'unknown', mode);
+    assert.equal(outcomes[mode].processing, true, mode);
+  }
+  assert.equal(outcomes.detail.kind, 'unknown');
+  assert.equal(outcomes.detail.path, '/console/instance/list/detail');
+  assert.equal(outcomes.network.kind, 'unknown');
+  assert.equal(outcomes['network-overlap'].kind, 'unknown');
 
   // 找不到“创建并开机”时列出页面上的按钮文字。
   await main.goto('https://www.autodl.com/create?mode=nobutton');
@@ -99,5 +130,5 @@ try {
   await main.goto('https://www.autodl.com/create?mode=accept');
   assert.equal(await (await adapter.submitButton()).count(), 1);
   assert.deepEqual(blocked, []); assert.deepEqual(errors, []);
-  console.log('提交页面回归通过：并行实例基线标签页翻页读取、登录失效写回会话、标签页关闭；点击后跳回列表/新报错/AutoDL“已租满”无图标通知/新弹窗/点击前旧报错/同一句通知再次弹出/中性提示后跳转/非 Element 浮层提示/表单校验错误/按钮仍在加载十种结果判断；创建按钮缺失时列出可见按钮。全部为本地夹具，域名解析已禁用，无真实请求。');
+  console.log('提交页面回归通过，覆盖并行实例基线、登录状态、十五种点击结果和创建按钮缺失。点击结果包括处理中与报错并存、短暂处理中、实例子页、请求超时及超时与库存报错并存。合成页面已禁用域名解析。');
 } finally { await browser.close(); }

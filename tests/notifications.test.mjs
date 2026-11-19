@@ -41,3 +41,64 @@ test('Webhook 回执只读取有限长度：超长回执不读进内存，按状
   const notifier = new Notifier(f.store, { clock: f.clock, fetchImpl: async () => new Response('x'.repeat(100000), { status: 200 }) });
   await notifier.flush(); assert.equal(f.store.data.notifications[0].deliveries.webhook.ok, true);
 });
+
+test('关闭正在投递的通知渠道后，队列中的下一条保持待发', async t => {
+  const f = fixture(t);
+  f.store.data.settings = { webhookEnabled: true, webhookUrl: 'https://isolated.example.test/notify' };
+  queue(f);
+  f.store.enqueueNotification(f.task, 'attention', '第二条合成通知');
+  const sent = [];
+  let finish;
+  const response = new Promise(resolve => { finish = resolve; });
+  const notifier = new Notifier(f.store, { clock: f.clock, fetchImpl: async (url, { headers }) => {
+    sent.push(headers['Idempotency-Key']);
+    return response;
+  } });
+  const flushing = notifier.flush();
+  assert.equal(sent.length, 1);
+  f.store.data.settings = { ...f.store.data.settings, webhookEnabled: false };
+  finish(success());
+  await flushing;
+  assert.equal(sent.length, 1);
+  assert.equal(f.store.data.notifications.find(n => n.key === sent[0]).deliveries.webhook.ok, true);
+  assert.equal(f.store.data.notifications.find(n => n.key !== sent[0]).deliveries.webhook, undefined);
+});
+
+test('发送前落盘失败不发送，也不占用通知的次数、退避或微信限额', async t => {
+  const f = fixture(t); f.store.data.settings = { wechatEnabled: true, wechatToken: 'synthetic-wechat-only', rememberCredentials: false }; queue(f);
+  const n = f.store.data.notifications[0], before = structuredClone(n);
+  const limit = f.store.data.deliveryState = { wechatAttempts: [f.clock()-60000], wechatNextAt: f.clock()-45000 };
+  const save = t.mock.method(f.store,'save',()=>{throw Error('synthetic pre-send storage failure');});
+  let sent = 0;
+  const notifier = new Notifier(f.store,{clock:f.clock,fetchImpl:async()=>{sent++;return success();}});
+  await assert.rejects(notifier.flush(),/pre-send storage failure/);
+  assert.deepEqual(n,before); assert.equal(f.store.data.deliveryState,limit); assert.equal(sent,0);
+  save.mock.restore();
+  await notifier.flush();
+  assert.equal(sent,1); assert.equal(n.deliveries.wechat.attempts,1);
+  assert.deepEqual(f.store.data.deliveryState.wechatAttempts,[f.clock()-60000,f.clock()]);
+});
+
+test('发送成功但保存回执失败时，当前后台只重存回执，重启读到未完成记录也不重发', async t => {
+  const f = fixture(t); f.store.data.settings = { wechatEnabled: true, wechatToken: 'synthetic-wechat-only', rememberCredentials: false }; queue(f);
+  const n = f.store.data.notifications[0], original = f.store.save.bind(f.store);
+  let sent = 0, fail = true;
+  const save = t.mock.method(f.store,'save',()=>{
+    if (fail && n.deliveries.wechat?.ok) throw Error('synthetic receipt storage failure');
+    original();
+  });
+  const fetchImpl=async()=>{sent++;return success();};
+  const notifier = new Notifier(f.store,{clock:f.clock,fetchImpl});
+  await assert.rejects(notifier.flush(),/receipt storage failure/);
+  assert.equal(sent,1); assert.equal(n.deliveries.wechat.ok,true);
+  const restarted = new Store(f.dir,{clock:f.clock});
+  assert.equal(restarted.data.notifications[0].deliveries.wechat.pending,true);
+  // 模拟重新连接通知凭据；即使退避已过，不确定的旧投递也不自动再发。
+  restarted.data.settings = f.store.data.settings;
+  f.advance(30001);
+  await new Notifier(restarted,{clock:f.clock,fetchImpl}).flush(); assert.equal(sent,1);
+  await assert.rejects(notifier.flush(),/receipt storage failure/); assert.equal(sent,1);
+  fail = false; await notifier.flush(); save.mock.restore();
+  assert.equal(new Store(f.dir,{clock:f.clock}).data.notifications[0].deliveries.wechat.ok,true);
+  assert.equal(sent,1);
+});

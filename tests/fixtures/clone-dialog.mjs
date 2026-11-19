@@ -3,15 +3,19 @@
 // 不勾选数据盘时 copy_data_disk 为空字符串。菜单中其余操作被点击时会请求 /fixture/danger 记录下来，测试要求一次都没有。
 const MENU = ['无卡模式开机', '保存镜像', '升降配置', '扩容数据盘', '缩容数据盘', '转包年包月', '克隆实例', '跨实例拷贝数据', '修改SSH密码', '重置系统', '释放实例', '重新创建'];
 export function cloneDialogHtml(source, { cloneDisabled = false, notice = true, othersSelected = false, continueDisabled = false,
-  useAddress = false, imageCuda = '12.1', expandBytes = 107374182400, menuText = '克隆实例' } = {}) {
+  useAddress = false, imageCuda = '12.1', expandBytes = 107374182400, menuText = '克隆实例', regionSlug = 'beijing-B' } = {}) {
   const items = MENU.map(label => label === '克隆实例'
     ? '<li class="menu-item clone' + (cloneDisabled ? ' is-disabled" aria-disabled="true' : '') + '">' + menuText + '</li>'
     : '<li class="menu-item danger" data-act="' + label + '">' + label + '</li>').join('');
-  const query = 'region=beijing-B&id=' + encodeURIComponent(source.id) + '&name=synthetic&copy_data_disk="+(copy?"1":"")+"&expand_size=' + expandBytes
+  const query = 'region=' + encodeURIComponent(regionSlug) + '&id=' + encodeURIComponent(source.id) + '&name=synthetic&copy_data_disk="+(copy?"1":"")+"&expand_size=' + expandBytes
     + '&use_address=' + (useAddress ? '1' : '') + '&base_image_uuid=synthetic-image&private_image_uuid=&reproduction_uuid=&chip_corp=nvidia&cpu_arch=x86&image_cuda=' + imageCuda;
   return '<!doctype html><meta charset="utf-8"><body>'
-    + '<table><tbody><tr><td>' + source.id + '</td><td>' + source.region + '</td><td>' + source.gpuModel + ' × ' + source.gpuCount + '卡</td><td>已关机</td>'
-    + '<td><button id="start">开机</button><button id="more">更多</button></td></tr></tbody></table>'
+    + '<div class="el-table"><div class="el-table__header-wrapper"><table><thead><tr>'
+    + ['实例 ID', '地区', '配置', '状态', '操作'].map((label, index) => '<th class="el-table_1_column_' + (index + 1) + '">' + label + '</th>').join('')
+    + '</tr></thead></table></div><div class="el-table__body-wrapper"><table><tbody><tr>'
+    + [source.id, source.region, source.gpuModel + ' × ' + source.gpuCount + '卡', '已关机', '<button id="start">开机</button><button id="more">更多</button>']
+      .map((value, index) => '<td class="el-table_1_column_' + (index + 1) + '">' + value + '</td>').join('')
+    + '</tr></tbody></table></div></div>'
     + '<ul id="menu" hidden>' + items + '</ul>'
     + '<div role="dialog" hidden><h2>克隆实例</h2>' + (notice ? '<div class="el-alert">克隆后源实例不受影响，不会释放也不会清理数据</div>' : '')
     + '<label class="el-radio-button' + (othersSelected ? '' : ' is-active') + '">克隆给自己</label><label class="el-radio-button' + (othersSelected ? ' is-active' : '') + '">克隆给他人</label>'

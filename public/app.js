@@ -7,7 +7,14 @@ const time = (n, full=false) => n ? new Date(n).toLocaleString('zh-CN', full ? {
 const STATES = {queued:'等待首次检查',watching:'监测库存',preparing:'核对配置',submitting:'提交中',verifying:'验证实例与数据',reconciling:'等待绑定核对',paused:'已暂停',found:'已找到资源',completed:'已完成',attention:'需要处理',expired:'监测已到期',cancelled:'已停止'};
 const scanLabel = c => c.scanScope==='first-page'?`首页优先，约每 ${c.fullScanSeconds}s 完整翻页`:'每轮完整翻页';
 const ACTIVE = ['queued','watching','preparing','submitting','verifying'];
-let appState = {tasks:[],notifications:[],settings:{}}, currentMode='create', detailId=null, initialSettings=false, seenNotifications=null, toastTimer=null, fetching=false, browserAction=null, modelCatalogSignature=null;
+function targetIsShared(task) {
+  const id = task.operation?.receipt?.instanceId;
+  return !!id && appState.tasks.some(other => other.id !== task.id && other.operation?.receipt?.instanceId === id);
+}
+const canResume = task => !targetIsShared(task) && ['paused','attention','found','expired','reconciling'].includes(task.state)
+  && (task.operation ? Boolean(task.operation.receipt?.instanceId) : task.state !== 'reconciling');
+const resumeLabel = task => task.operation?.receipt?.instanceId ? '继续核验' : '恢复检查';
+let appState = {tasks:[],notifications:[],settings:{}}, currentMode='create', detailId=null, initialSettings=false, seenNotifications=null, toastTimer=null, stateRequest=null, stateRevision=0, browserAction=null, modelCatalogSignature=null;
 const CUSTOM_GPU_MODEL = '__custom__';
 let pendingConflict = null, conflictBusy = false;
 async function api(url, data) {
@@ -15,9 +22,11 @@ async function api(url, data) {
   const result=await response.json();
   if(!response.ok){
     const missingInterface=response.status===404&&result.error==='NOT_FOUND'&&result.message==='接口不存在';
-    const message=missingInterface?'本地后台未加载此功能接口，可能仍在运行旧版代码。请先正常停止旧后台，在项目目录运行 npm.cmd start，再刷新页面；仅刷新网页不会更新后台。':result.message||'请求失败';
+    const message=missingInterface?'本地后台未加载此功能接口，可能仍在运行旧版代码。请在原启动窗口核对任务状态，按 Ctrl+C 正常停止，再运行对应系统的启动脚本并刷新页面。':result.message||'请求失败';
     const error=new Error(message);error.status=response.status;error.code=result.error;error.conflict=result.conflict;throw error;
   }
+  // 成功的操作请求会让它之前开始的状态轮询失效。
+  if (data !== undefined) stateRevision++;
   return result;
 }
 function toast(message,error=false){clearTimeout(toastTimer);const node=$('#toast');node.textContent=message;node.classList.toggle('error',error);node.classList.remove('hidden');toastTimer=setTimeout(()=>node.classList.add('hidden'),6500);}
@@ -47,6 +56,10 @@ function updateGpuSelection(){
   renderGpuCatalogStatus();
 }
 // 任务的环境 CUDA：新建取所选镜像；克隆取首次检查时从源实例读到的 CUDA。
+// 新建任务的镜像：官方基础镜像（旧任务没有来源字段时也按此显示）、我的镜像、社区镜像。
+const IMAGE_TITLES={official:'基础镜像',private:'我的镜像',community:'社区镜像'};
+const imageTitle=c=>IMAGE_TITLES[c.imageSource||'official']||'镜像';
+const imageText=c=>c.imageSource==='private'?(c.imageRef?.name||'')+'（UUID '+(c.imageRef?.id||'')+'）':c.imageSource==='community'?(c.imageRef?.name||'')+':'+(c.imageRef?.version||''):(c.imagePath||[]).join(' / ');
 const taskCuda=t=>t.config.mode==='clone'?(t.source?.sourceCuda?'CUDA '+t.source.sourceCuda+'（源实例）':'CUDA 跟随源实例'):'CUDA '+t.config.cuda;
 // 型号目录来自 AutoDL 创建页的“GPU 型号”筛选（按地区同步，括号内为同步时的空闲/总数）；只列所选地区有的型号。
 const checkedRegions=()=>$$('input[name=region]:checked').map(n=>n.value);
@@ -95,9 +108,45 @@ function renderModelCatalog(){
   renderGpuCatalogStatus();
 }
 let gpuSyncing=false,gpuSyncAuto=false,gpuSyncError='',gpuAutoFor=null;
+let cloneCheckBusy = false, cloneCheck = null;
+function cloneCheckInput() {
+  const source = window.pickedSource?.(), gpuModel = selectedGpuModel();
+  if (currentMode !== 'clone' || !window.accountReady?.() || appState.autodlInstances?.error || !source?.cloneable || !gpuModel) return null;
+  const copyDataDisk = $('#task-form').elements.copyDataDisk.checked;
+  return { sourceId: source.id, regions: [source.region], gpuModel, copyDataDisk };
+}
+function cloneCheckKey(input) {
+  return JSON.stringify([appState.browser?.session?.readySince, input]);
+}
+function renderCloneModelStatus() {
+  const data = cloneCheckInput(), button = $('#check-clone-model'), hint = $('#clone-model-status');
+  const current = data && cloneCheck?.key === cloneCheckKey(data) ? cloneCheck : null;
+  button.disabled = cloneCheckBusy || !data;
+  button.textContent = cloneCheckBusy ? '正在核对…' : '核对克隆型号';
+  hint.textContent = cloneCheckBusy ? '正在读取同地区的官方克隆菜单…' : current?.message || '请选择源实例和目标型号，再核对克隆菜单。';
+  hint.classList.toggle('error', !cloneCheckBusy && !!current?.error);
+}
+async function checkCloneModel() {
+  const input = cloneCheckInput();
+  if (!input || cloneCheckBusy) return;
+  const key = cloneCheckKey(input);
+  cloneCheckBusy = true; cloneCheck = null; renderCloneModelStatus();
+  try {
+    const result = await api('/api/autodl/clone-model', input);
+    const status = { selectable: '可选', disabled: '当前不可选', missing: '没有列出此型号', ambiguous: '有多个同名选项，无法确认' }[result.status];
+    if (!status) throw Error('后台未返回有效的核对结果');
+    cloneCheck = { key, error: result.status !== 'selectable',
+      message: result.region + ' · ' + result.model + ' · ' + status + '（源环境 CUDA ' + result.sourceCuda + '，核对于 ' + time(result.checkedAt) + '）。' };
+  } catch (error) {
+    cloneCheck = { key, error: true, message: '核对失败：' + error.message };
+  } finally {
+    cloneCheckBusy = false; renderCloneModelStatus();
+  }
+}
 // 同步时间距现在多久，提醒括号内的数字可能已经过时。
 const sinceText=at=>{const m=Math.floor((Date.now()-at)/60000);return m<1?'刚刚':m<60?m+' 分钟前':m<1440?Math.floor(m/60)+' 小时前':Math.floor(m/1440)+' 天前';};
 function renderGpuCatalogStatus(){
+  renderCloneModelStatus();
   const catalog=appState.gpuCatalog,ready=!!window.accountReady?.(),button=$('#sync-gpus');
   // 后台会等当前一轮监测结束再读取，监测任务运行时也可以同步。
   button.disabled=gpuSyncing||!ready;
@@ -114,12 +163,12 @@ function renderGpuCatalogStatus(){
   const value=$('#task-form').elements.gpuModel.value,key=gpuIdentity(value),clone=currentMode==='clone';
   // 与监测时选型号的规则一致：忽略大小写、空格、横线和下划线。
   const unlisted=!!value&&value!==CUSTOM_GPU_MODEL&&!catalogModels().some(entry=>gpuIdentity(entry.model)===key);
-  const text=gpuSyncing?(gpuSyncAuto?'登录已核验，正在自动刷新各地区的 GPU 型号和空闲数，约需十几秒；只读取页面，不会提交订单。':'正在从 AutoDL 创建页逐个地区读取 GPU 型号，约需十几秒；只读取页面，不会提交订单。')
+  const text=clone?'型号下拉供参考。实际可选目标取决于所选源实例的同地区克隆菜单，请点“核对克隆型号”。':gpuSyncing?(gpuSyncAuto?'登录已核验，正在自动刷新各地区的 GPU 型号和空闲数，约需十几秒；只读取页面，不会提交订单。':'正在从 AutoDL 创建页逐个地区读取 GPU 型号，约需十几秒；只读取页面，不会提交订单。')
     :gpuSyncError?'同步失败：'+gpuSyncError
     :!catalog?(ready?'型号从 AutoDL 创建页按地区读取。点“同步 AutoDL 型号”后，这里只列出所选地区有的型号。':'登录 AutoDL 并检查登录状态后，点“同步 AutoDL 型号”读取各地区的官方型号。')
     :'同步于 '+time(catalog.checkedAt,true)+'（'+sinceText(catalog.checkedAt)+'），括号内是当时的空闲/总数，不是实时库存；每次登录核验后自动刷新。'+(issues.length?issues.join('、')+'，可重新同步。':'')
-      +(unlisted?(clone?'源实例型号不在该地区的同步列表中，克隆任务可能无法在页面上选中此型号，可重新同步核对。':'所选型号不在所选地区的同步列表中，请核对。'):'')
-      +(clone?'':(picked.length>1?'多选地区时，没有该型号的地区会自动跳过。':'')+'显存或版本变体不在列表中时选“其他型号”。');
+      +(unlisted?'所选型号不在所选地区的同步列表中，请核对。':'')
+      +(picked.length>1?'多选地区时，没有该型号的地区会自动跳过。':'')+'显存或版本变体不在列表中时选“其他型号”。';
   const hint=$('#gpu-model-hint');
   if(hint.textContent!==text)hint.textContent=text;
   hint.classList.toggle('error',!!gpuSyncError);
@@ -146,7 +195,7 @@ function updateForm(){
   form.elements.sourceId.required=currentMode==='clone';
   form.elements.imagePath.required=currentMode==='create';
   $('#create-fields').classList.toggle('hidden',currentMode!=='create');$('#clone-fields').classList.toggle('hidden',currentMode!=='clone');
-  $('#submit-task').innerHTML=(execute?'启用真实抢卡':'开始真实库存监测')+' <span>→</span>';
+  $('#submit-task').innerHTML=(execute?'启用自动创建并开机':'开始真实库存监测')+' <span>→</span>';
   form.elements.fullScanSeconds.disabled=form.elements.scanScope.value!=='first-page';
   updateGpuSelection();
   window.updateAccountForm?.();
@@ -156,8 +205,8 @@ function renderServer(){
   // 磁盘代码已更新而后台仍在运行旧版本时提示；旧版后台的状态里没有 server 字段。
   const node=$('#stale-backend'),server=appState.server,stale=!server||server.codeChanged===true;
   node.hidden=!stale;
-  const text=!server?'本地后台仍是旧版本，新功能和1秒检查间隔都没有生效。关闭网页或再次双击“启动监测台.cmd”都不会替换已在运行的后台。请先暂停任务、确认没有“提交中/验证实例与数据/等待绑定核对”的任务，再在任务管理器“详细信息”中结束本项目的 node.exe（再次双击启动程序会显示它的 PID），关闭专用浏览器窗口，然后重新双击启动。'
-    :'磁盘上的程序已更新，但本地后台仍在运行启动时的代码。关闭网页不会停止后台。请在没有“提交中/验证实例与数据”的任务时运行 npm.cmd run stop，或再次双击“启动监测台.cmd”按提示输入 Y 重启。';
+  const text=!server?'本地后台仍在运行旧版代码。请先核对运行中的任务和提交记录，等正在提交的操作结束，再在原启动窗口按 Ctrl+C 正常停止，然后运行对应系统的启动脚本。'
+    :'磁盘上的程序已更新。请先核对运行中的任务和提交记录，等正在提交的操作结束，再在原启动窗口按 Ctrl+C 正常停止并重新启动。';
   if(stale&&node.textContent!==text)node.textContent=text;
 }
 function renderBrowser(){
@@ -176,7 +225,7 @@ function renderBrowser(){
   $('#logout-browser').textContent=browserAction==='logout'?'正在退出…':'退出 AutoDL';
   $('#check-browser').title=session.browserOpen?'只读检查，不会租用 GPU':'请先打开专用浏览器';
   $('#browser-busy').classList.toggle('hidden',!appState.browser?.busy||!!browserAction||checking);
-  $('#live-note').textContent=ready?'AutoDL 会话已核验。默认找到空闲 GPU 后自动创建并开机，需勾选费用授权；想先试运行可选“只通知”。不能保证抢到资源。':'请先在“连接 AutoDL”中打开专用浏览器、完成登录并检查状态；显示“会话可用”后才能创建真实任务。';
+  $('#live-note').textContent=ready?'AutoDL 会话已核验。默认找到空闲 GPU 后自动创建并开机，需勾选费用授权；想先试运行可选“只通知”。空闲状态以提交时为准。':'请先在“连接 AutoDL”中打开专用浏览器、完成登录并检查状态；显示“会话可用”后才能创建真实任务。';
 }
 function focusLogin(){
   $('#autodl-connection').scrollIntoView({behavior:window.matchMedia('(prefers-reduced-motion: reduce)').matches?'auto':'smooth',block:'center'});
@@ -202,7 +251,8 @@ function renderTasks(){
   $('#task-count').textContent=tasks.length;
   const html=tasks.length?tasks.map(t=>{
     const c=t.config,progress=t.state==='completed'?(c.mode==='clone'?(c.copyDataDisk!==false?'数据盘复制完成，目标 GPU 实例已运行':'系统盘克隆完成，目标 GPU 实例已运行（未复制数据盘）'):'目标 GPU 实例已运行'):(t.lastError || t.balanceLow?.message || t.lastProgress || t.lastScan?.summary || '等待资源检查');
-    return `<article class="task-card"><div class="task-top"><h3 title="${esc(c.name)}">${esc(c.name)}</h3>${badge(t.state)}</div><div class="task-meta"><span>${c.mode==='clone'?'迁移克隆':'新建实例'}</span><span>${esc(c.gpuModel)} × ${c.gpuCount}</span><span>${esc(c.regions.join(' / '))}</span><span>${esc(taskCuda(t))}</span></div><div class="task-progress${t.lastError||t.balanceLow?' error':''}">${esc(progress)}</div><div class="task-bottom"><small>检查 ${t.attempts} 次 · ${c.pollSeconds}s 间隔 · ${esc(scanLabel(c))}<br>${t.result?.id?`实例 ${esc(t.result.id)}`:`更新于 ${time(t.updatedAt)}`}</small><div class="task-buttons">${ACTIVE.includes(t.state)?`<button class="text-button" data-command="pause" data-id="${t.id}">暂停</button>`:''}${['paused','attention','found','expired'].includes(t.state)&&(!t.operation||t.operation.receipt)?`<button class="text-button" data-command="resume" data-id="${t.id}">恢复</button>`:''}<button class="text-button" data-detail="${t.id}">详情与日志 ↗</button></div></div></article>`;
+    const resume=canResume(t)?`<button class="text-button" data-command="resume" data-id="${t.id}">${resumeLabel(t)}</button>`:'';
+    return `<article class="task-card"><div class="task-top"><h3 title="${esc(c.name)}">${esc(c.name)}</h3>${badge(t.state)}</div><div class="task-meta"><span>${c.mode==='clone'?'迁移克隆':'新建实例'}</span><span>${esc(c.gpuModel)} × ${c.gpuCount}</span><span>${esc(c.regions.join(' / '))}</span><span>${esc(taskCuda(t))}</span>${c.mode==='create'&&c.imageSource&&c.imageSource!=='official'?`<span>${esc(imageTitle(c))}</span>`:''}</div><div class="task-progress${t.lastError||t.balanceLow?' error':''}">${esc(progress)}</div><div class="task-bottom"><small>检查 ${t.attempts} 次 · ${c.pollSeconds}s 间隔 · ${esc(scanLabel(c))}<br>${t.result?.id?`实例 ${esc(t.result.id)}`:`更新于 ${time(t.updatedAt)}`}</small><div class="task-buttons">${ACTIVE.includes(t.state)?`<button class="text-button" data-command="pause" data-id="${t.id}">暂停</button>`:''}${resume}<button class="text-button" data-detail="${t.id}">详情与日志 ↗</button></div></div></article>`;
   }).join(''):`<div class="empty"><div class="empty-icon">◫</div><h3>第一张 GPU，从这里等起</h3><p>配置一个新建或迁移任务。<br>先连接 AutoDL，再建立仅监测或自动执行任务。</p></div>`;
   replaceKeeping($('#tasks'),html);
   renderQueueToggle();
@@ -225,7 +275,7 @@ function renderQueueToggle(){
   $('#queue-summary').textContent=queueCollapsed?'已收起：进行中 '+active+' 个，需要处理 '+attention+' 个，其余 '+(tasks.length-active-attention)+' 个。':'无库存时静默等待，关键变化时通知。';
 }
 $('#toggle-queue').addEventListener('click',()=>{queueCollapsed=!queueCollapsed;try{localStorage.setItem('queueCollapsed',queueCollapsed?'1':'0');}catch{}renderQueueToggle();});
-function delivery(n){const values=Object.entries(n.deliveries||{});return values.length?values.map(([key,val])=>`${key==='wechat'?'微信':'Webhook'}：${val.ok?'已发送':`发送失败（${val.error||'等待重试'}）`}`).join(' · '):'已记录本地消息';}
+function delivery(n){const values=Object.entries(n.deliveries||{});return values.length?values.map(([key,val])=>`${key==='wechat'?'微信':'Webhook'}：${val.ok?'已发送':val.pending?'发送结果待确认':`发送失败（${val.error||'等待重试'}）`}`).join(' · '):'已记录本地消息';}
 function renderNotifications(){
   $('#unread').textContent=appState.notifications.filter(n=>!n.read).length;
   replaceKeeping($('#notification-list'),appState.notifications.length?appState.notifications.map(n=>`<article class="notification-item"><h3>${!n.read?'<i class="online-dot"></i>':''}${esc(n.name)}<time>${time(n.at,true)}</time></h3><p>${esc(n.message)}</p><small>${esc(delivery(n))}</small></article>`).join(''):`<div class="empty"><div class="empty-icon">♧</div><h3>暂时没有新消息</h3><p>有空卡、执行完成或需要你处理时，会在这里留下消息。</p></div>`);
@@ -236,7 +286,7 @@ function renderDetail(){
   const t=appState.tasks.find(t=>t.id===detailId);if(!t)return;const c=t.config;
   if($('#task-dialog').contains(document.activeElement)&&['INPUT','TEXTAREA','SELECT'].includes(document.activeElement.tagName))return;
   $('#detail-title').textContent=c.name;
-  const html=`<div id="detail-state">${badge(t.state)} 真实 AutoDL 任务 · ${c.action==='execute'?'发现后自动提交':'仅监测通知'}</div><div class="detail-grid"><div><small>资源条件</small>${esc(c.gpuModel)} × ${c.gpuCount} / ${esc(taskCuda(t))}<br>${esc(c.regions.join('、'))}<br>${c.pollSeconds}s 检查间隔 · ${esc(scanLabel(c))}</div><div><small>${c.pricePolicy==='official'?'平台报价':'单价边界'}</small>${c.pricePolicy==='official'?(t.quote?`按平台报价：单卡 ¥${esc(t.quote.host?.price)}/时<br>配置 ¥${esc(t.quote.hourly)}/时，磁盘 ¥${esc(t.quote.storageDaily)}/日`:'按提交时的平台报价，等待完整报价'):`单卡 ≤ ¥${esc(c.maxGpuHourly)}/时<br>配置总价 ≤ ¥${esc(c.maxTotalHourly)}/时，磁盘 ≤ ¥${esc(c.maxStorageDaily)}/日`}</div><div><small>${c.mode==='clone'?'源实例':'基础镜像'}</small>${esc(c.mode==='clone'?c.sourceId:c.imagePath.join(' / ')||'待核对')}${c.mode==='clone'?(t.source?'<br>源实例 '+esc(t.source.gpuModel||'型号未知')+' × '+esc(t.source.gpuCount??'?')+' · '+esc(t.source.sourceCuda?'CUDA '+t.source.sourceCuda:'CUDA 待读取')+'（只读）':'')+'<br>'+(c.copyDataDisk!==false?'含数据盘复制':'仅系统盘，未复制数据盘'):''}</div><div><small>提交状态</small>${t.operation?esc({intent:'操作意图已保存',click_started:'已进入点击，结果需核对',accepted:'已提交，继续核对实例'}[t.operation.stage]||t.operation.stage):'尚未提交'}<br>${t.operation?.receipt?.instanceId?esc(t.operation.receipt.instanceId):''}</div></div>${t.balanceCheck?.pendingQuote?'<p class="dialog-note">余额接口已连接，等待完整官方报价后判断是否充足；提交前会重新核对。</p>':t.balanceCheck?`<p class="dialog-note">最近余额预检：可用 ¥${esc(t.balanceCheck.available)} / 所需 ¥${esc(t.balanceCheck.required)}，按${t.balanceCheck.basis==='limits'?'价格上限':'实际报价'}及预计 ${esc(t.balanceCheck.hours)} 小时估算，${t.balanceCheck.includeVouchers?'含':'不含'}代金券。预检于 ${time(t.balanceCheck.checkedAt,true)}。</p>`:''}${t.lastError?`<div class="notice">${esc(t.lastError)}</div>`:''}${(t.hostCooldowns||[]).some(r=>r.until>appState.now)?`<p class="dialog-note">暂不选择的主机（最近被平台拒绝下单，到时自动恢复）：${(t.hostCooldowns||[]).filter(r=>r.until>appState.now).map(r=>esc(r.hostNumber||r.hostId)+' 约 '+Math.max(1,Math.ceil((r.until-appState.now)/60000))+' 分钟后，'+esc(r.reason)).join('；')}</p>`:''}${t.quote?`<p class="dialog-note">最后报价：配置 ¥${t.quote.hourly}/时，磁盘 ¥${t.quote.storageDaily}/日，额外扩容 ${t.quote.extraDiskGB} GB。报价不是总消费封顶；任务完成后云端实例会持续运行。</p>`:''}<div class="detail-actions">${ACTIVE.includes(t.state)?`<button class="button small" data-command="pause" data-id="${t.id}">暂停检查</button>`:''}${['paused','attention','found','expired'].includes(t.state)&&(!t.operation||t.operation.receipt)?`<button class="button small" data-command="resume" data-id="${t.id}">恢复检查</button>`:''}${!['completed','cancelled'].includes(t.state)?`<button class="button small danger" data-command="cancel" data-id="${t.id}">停止本地任务</button>`:''}</div>${t.operation&&['attention','reconciling','paused','cancelled'].includes(t.state)?`<form class="inline-form" id="attach-form"><label>核对 AutoDL 后，填写此次创建的目标实例 ID<input name="instanceId" placeholder="目标完整 ID，不是源实例" required></label><button class="button small" type="submit">校验并绑定</button></form>`:''}${t.operation&&!t.operation.receipt?.instanceId&&['click_started','accepted'].includes(t.operation.stage)&&['attention','reconciling','paused','cancelled'].includes(t.state)?`<div class="notice"><p>没有可绑定的新实例？程序可重新读取当前账号的完整实例列表：全部都是提交前已有的实例时，才确认这次点击没有创建实例并清除提交记录，之后可恢复任务或新建同型号任务。点击后至少等待2分钟再核对。</p><button type="button" class="button small" data-command="recheck" data-id="${t.id}">重新核对实例列表</button></div>`:''}${t.operation?.receipt&&c.mode==='clone'&&c.copyDataDisk!==false&&['attention','verifying','paused'].includes(t.state)?`<div class="notice"><p>若页面没有明确的复制完成状态，请登录目标实例确认数据盘文件完整，再点下方按钮。不要仅凭开机成功确认。</p><label class="check-label"><input type="checkbox" id="data-confirmed">我已检查目标数据盘，数据复制完整</label><button type="button" class="button small" data-command="verify-data" data-id="${t.id}">提交人工数据核验</button></div>`:''}<div class="logs"><h3>运行日志 <span class="count">${t.logs.length}</span></h3><div class="log-list">${[...t.logs].reverse().map(l=>`<div class="log ${esc(l.level)}" data-key="${esc(l.at+':'+l.message.slice(0,40))}"><time>${time(l.at)}</time><span>${esc(l.message)}</span></div>`).join('')}</div></div>`;
+  const html=`<div id="detail-state">${badge(t.state)} 真实 AutoDL 任务 · ${c.action==='execute'?'发现后自动提交':'仅监测通知'}</div><div class="detail-grid"><div><small>资源条件</small>${esc(c.gpuModel)} × ${c.gpuCount} / ${esc(taskCuda(t))}<br>${esc(c.regions.join('、'))}<br>${c.pollSeconds}s 检查间隔 · ${esc(scanLabel(c))}</div><div><small>${c.pricePolicy==='official'?'平台报价':'单价边界'}</small>${c.pricePolicy==='official'?(t.quote?`按平台报价：单卡 ¥${esc(t.quote.host?.price)}/时<br>配置 ¥${esc(t.quote.hourly)}/时，磁盘 ¥${esc(t.quote.storageDaily)}/日`:'按提交时的平台报价，等待完整报价'):`单卡 ≤ ¥${esc(c.maxGpuHourly)}/时<br>配置总价 ≤ ¥${esc(c.maxTotalHourly)}/时，磁盘 ≤ ¥${esc(c.maxStorageDaily)}/日`}</div><div><small>${c.mode==='clone'?'源实例':imageTitle(c)}</small>${esc(c.mode==='clone'?c.sourceId:imageText(c)||'待核对')}${c.mode==='clone'?(t.source?'<br>源实例 '+esc(t.source.gpuModel||'型号未知')+' × '+esc(t.source.gpuCount??'?')+' · '+esc(t.source.sourceCuda?'CUDA '+t.source.sourceCuda:'CUDA 待读取')+'（只读）':'')+'<br>'+(c.copyDataDisk!==false?'含数据盘复制':'仅系统盘，未复制数据盘'):''}</div><div><small>提交状态</small>${t.operation?esc({intent:'操作意图已保存',click_started:'已进入点击，结果需核对',accepted:'已提交，继续核对实例'}[t.operation.stage]||t.operation.stage):'尚未提交'}<br>${t.operation?.receipt?.instanceId?esc(t.operation.receipt.instanceId):''}</div></div>${t.balanceCheck?.pendingQuote?'<p class="dialog-note">余额接口已连接，等待完整官方报价后判断是否充足；提交前会重新核对。</p>':t.balanceCheck?`<p class="dialog-note">最近余额预检：可用 ¥${esc(t.balanceCheck.available)} / 所需 ¥${esc(t.balanceCheck.required)}，按${t.balanceCheck.basis==='limits'?'价格上限':'实际报价'}及预计 ${esc(t.balanceCheck.hours)} 小时估算，${t.balanceCheck.includeVouchers?'含':'不含'}代金券。预检于 ${time(t.balanceCheck.checkedAt,true)}。</p>`:''}${t.lastError?`<div class="notice">${esc(t.lastError)}</div>`:''}${(t.hostCooldowns||[]).some(r=>r.until>appState.now)?`<p class="dialog-note">暂不选择的主机（最近被平台拒绝下单，到时自动恢复）：${(t.hostCooldowns||[]).filter(r=>r.until>appState.now).map(r=>esc(r.hostNumber||r.hostId)+' 约 '+Math.max(1,Math.ceil((r.until-appState.now)/60000))+' 分钟后，'+esc(r.reason)).join('；')}</p>`:''}${t.quote?`<p class="dialog-note">最后报价：配置 ¥${t.quote.hourly}/时，磁盘 ¥${t.quote.storageDaily}/日，额外扩容 ${t.quote.extraDiskGB} GB。报价不是总消费封顶；任务完成后云端实例会持续运行。</p>`:''}<div class="detail-actions">${ACTIVE.includes(t.state)?`<button class="button small" data-command="pause" data-id="${t.id}">暂停检查</button>`:''}${canResume(t)?`<button class="button small" data-command="resume" data-id="${t.id}">${resumeLabel(t)}</button>`:''}${!['completed','cancelled'].includes(t.state)?`<button class="button small danger" data-command="cancel" data-id="${t.id}">停止本地任务</button>`:''}</div>${['click_started','accepted'].includes(t.operation?.stage)&&!t.operation.receipt?.instanceId&&['attention','reconciling','paused','cancelled'].includes(t.state)?`<form class="inline-form" id="attach-form"><label>核对 AutoDL 后，填写此次创建的目标实例 ID<input name="instanceId" placeholder="目标完整 ID，不是源实例" required></label><button class="button small" type="submit">校验并绑定</button></form>`:''}${t.operation&&!t.operation.receipt?.instanceId&&['click_started','accepted'].includes(t.operation.stage)&&['attention','reconciling','paused','cancelled'].includes(t.state)?`<div class="notice"><p>点击后至少等 2 分钟再读取实例列表。暂未看到新增实例时，保留提交记录并阻止重复创建。</p><button type="button" class="button small" data-command="recheck" data-id="${t.id}">重新核对实例列表</button></div>`:''}${t.operation?.receipt?.instanceId&&!targetIsShared(t)&&c.mode==='clone'&&c.copyDataDisk!==false&&['attention','verifying','paused'].includes(t.state)?`<div class="notice"><p>若页面没有明确的复制完成状态，请登录目标实例确认数据盘文件完整，再点下方按钮。不要仅凭开机成功确认。</p><label class="check-label"><input type="checkbox" id="data-confirmed">我已检查目标数据盘，数据复制完整</label><button type="button" class="button small" data-command="verify-data" data-id="${t.id}">提交人工数据核验</button></div>`:''}<div class="logs"><h3>运行日志 <span class="count">${t.logs.length}</span></h3><div class="log-list">${[...t.logs].reverse().map(l=>`<div class="log ${esc(l.level)}" data-key="${esc(l.at+':'+l.message.slice(0,40))}"><time>${time(l.at)}</time><span>${esc(l.message)}</span></div>`).join('')}</div></div>`;
   const content=$('#detail-content');if(content.dataset.html===html)return;
   // 记下日志区里看到的第一条，重写后把它放回同一位置；位于最上方时保持在最上方，便于看到新日志。
   const dialog=$('#task-dialog'),oldList=content.querySelector('.log-list'),dialogTop=dialog.scrollTop;
@@ -254,23 +304,34 @@ function renderDetail(){
 }
 // 打开另一个任务的详情时从头显示。
 function openDetail(id){detailId=id;$('#detail-content').dataset.html='';$('#detail-content').innerHTML='';renderDetail();$('#task-dialog').showModal();}
-async function refresh(){
-  if(fetching)return;fetching=true;
-  try{const previousCatalog=appState.gpuCatalog;appState=await api('/api/state');
-    // 同步刚完成时，同步前发出的轮询结果可能更旧；保留较新的型号目录。
-    if(previousCatalog&&!(appState.gpuCatalog?.checkedAt>=previousCatalog.checkedAt))appState.gpuCatalog=previousCatalog;
+function refresh(){
+  stateRequest ??= readLatestState().finally(() => { stateRequest = null; });
+  return stateRequest;
+}
+async function readLatestState(){
+  let snapshot, revision;
+  do {
+    revision = stateRevision;
+    snapshot = await api('/api/state').catch(() => null);
+  } while (revision !== stateRevision);
+  try {
+    if (!snapshot) throw new Error('本地服务未连接');
+    appState = snapshot;
     $('#connection').textContent='已连接';$('#last-updated').textContent='最后同步 '+time(appState.now);renderServer();renderModelCatalog();renderBrowser();
     renderTasks();renderNotifications();if(detailId&&$('#task-dialog').open)renderDetail();
     if(!initialSettings){initialSettings=true;const form=$('#settings-form');for(const key of Object.keys(appState.settings)){if(form.elements[key]){if(form.elements[key].type==='checkbox')form.elements[key].checked=appState.settings[key];else form.elements[key].value=appState.settings[key];}}}
     window.dispatchEvent(new Event('appstatechange'));
-  }catch(e){$('#connection').textContent='已断开';$('#last-updated').textContent='服务未连接，监测可能已经停止';}finally{fetching=false;}
+  }catch(e){$('#connection').textContent='已断开';$('#last-updated').textContent='服务未连接，监测可能已经停止';}
 }
 async function perform(command,id,data={}){
   if(command==='cancel'&&!confirm('停止后不再检查。云端已创建的实例和磁盘会保留，仍可能计费，需到 AutoDL 管理。继续停止本地任务？'))return;
   if(command==='verify-data'){if(!$('#data-confirmed')?.checked){toast('请先确认已核验目标数据盘的文件完整',true);return;}data.confirmed=true;}
-  if(command==='recheck'){if(!confirm('将只读重新读取 AutoDL 实例列表。没有新增实例时清除此次提交记录；有新增实例时保留记录，请核对后绑定。继续？'))return;data.confirmed=true;}
+  if(command==='recheck'){if(!confirm('重新读取 AutoDL 实例列表，保留此次提交记录。继续？'))return;data.confirmed=true;}
   try{const result=await api(`/api/tasks/${id}/${command}`,data);
-    toast(command==='attach'?'目标实例已绑定':command==='recheck'?(result.result?.cleared?'核对完成：没有新增实例，已清除此次提交记录':'实例列表有提交前没有的实例 '+(result.result?.extra||[]).map(i=>i.id).slice(0,3).join('、')+'，请核对后绑定'):'任务已更新',command==='recheck'&&!result.result?.cleared);
+    const extra = result.result?.extra || [];
+    toast(command==='attach'?'目标实例已绑定':command==='recheck'?(extra.length
+      ? '发现提交前没有的实例 '+extra.slice(0,3).map(i=>i.id).join('、')+'，请核对后绑定'
+      : '暂未看到新增实例，已保留提交记录'):'任务已更新');
     await refresh();}catch(e){toast(e.message,true);}
 }
 $$('.nav-item').forEach(button=>button.addEventListener('click',()=>{$$('.nav-item').forEach(b=>b.classList.toggle('active',b===button));$$('.view').forEach(v=>v.classList.toggle('hidden',v.id!==button.dataset.view));$('#view-title').textContent={dashboard:'资源监测',notifications:'消息中心',settings:'通知设置',ai:'AI 环境与选卡'}[button.dataset.view];}));
@@ -284,6 +345,8 @@ $('#task-form').elements.scanScope.addEventListener('change',updateForm);
 $('#task-form').elements.gpuModel.addEventListener('change',()=>{keepGpuModel($('#task-form').elements.gpuModel.value);updateGpuSelection();});
 $('#regions').addEventListener('change',renderModelCatalog);
 $('#sync-gpus').addEventListener('click',()=>void syncGpuCatalog());
+$('#check-clone-model').addEventListener('click',()=>void checkCloneModel());
+$('#task-form').elements.copyDataDisk.addEventListener('change',renderCloneModelStatus);
 $('#task-form').elements.gpuCount.addEventListener('change',updateGpuSelection);
 $('#task-form').elements.customGpuModel.addEventListener('input',updateGpuSelection);
 function taskPayload(form=$('#task-form')) {
@@ -292,6 +355,9 @@ function taskPayload(form=$('#task-form')) {
   data.provider='autodl';data.pricePolicy='official';
   data.mode=currentMode;data.regions=$$('input[name=region]:checked').map(n=>n.value);delete data.region;
   data.imagePath=form.elements.imagePath.value.split('/').map(s=>s.trim()).filter(Boolean);
+  // 镜像来源只用于新建；我的镜像、社区镜像传结构化身份（名称与 UUID 或版本），CUDA 来自所选镜像。
+  if(currentMode==='create'){data.imageSource=window.imageSourceMode?.()||'official';if(data.imageSource!=='official'){data.imageRef=window.customImageRef?.()||null;data.imagePath=[];}}
+  else delete data.imageSource;
   for(const key of ['paidConsent','copyDataDisk','balanceGuard','includeVouchers']) data[key]=form.elements[key].checked;
   return data;
 }
@@ -308,9 +374,9 @@ function showTaskConflict(error, data) {
   $('#conflict-old').textContent=conflict.name+' · '+(STATES[conflict.state]||conflict.state)+' · '+conflict.gpuModel+' · '+(conflict.cuda?'CUDA '+conflict.cuda:'CUDA 跟随源实例')+' · '+(conflict.regions||[]).join(' / ');
   $('#conflict-error').textContent=conflict.lastError?'旧任务原因：'+conflict.lastError:conflict.hasOperation?'旧任务已有提交记录。':'旧任务尚未提交。';
   $('#conflict-current').textContent=(data.mode==='clone'?'迁移克隆':'新建实例')+' · '+data.gpuModel+' × '+data.gpuCount+' · '+(data.mode==='clone'?'CUDA 跟随源实例':'CUDA '+data.cuda)+' · '+data.regions.join(' / ')+(data.action==='execute'?'；符合条件后按当前授权自动提交并开机。':'；仅监测库存并通知。');
-  $('#conflict-help').textContent=!error.conflict?'当前后台仍使用旧版任务接口。请正常停止旧后台，在项目目录运行 npm.cmd start，再刷新页面；当前表单会在关闭此弹窗后保留。'
+  $('#conflict-help').textContent=!error.conflict?'当前后台仍使用旧版任务接口。请在原启动窗口核对任务状态，按 Ctrl+C 正常停止，再运行对应系统的启动脚本。关闭此弹窗后可继续使用当前表单。'
     :conflict.replaceable?'可以保留当前配置并重建。新配置、源实例及余额校验通过后，旧任务才会停止；原配置和日志继续保留。'
-    :conflict.hasOperation?'原任务有一次结果不明的提交。请先到 AutoDL 核对：已创建就在原任务中绑定目标实例；确认没有创建，在原任务中点“重新核对实例列表”清除记录后再新建。停止本地任务不会撤销云端租用，也不会清除提交记录。'
+    :conflict.hasOperation?'原任务有一次结果不明的提交。请先到 AutoDL 核对：已创建就在原任务中绑定目标实例；没有看到新实例，可在原任务中重新读取列表。提交结果不明时保留记录，避免重复创建。'
     :'旧任务仍在运行或等待处理。请先查看并暂停原任务，再按当前配置重建。';
   $('#replace-task').hidden=!conflict.replaceable||!error.conflict;
   $('#replace-task').disabled=conflictBusy;
@@ -327,7 +393,7 @@ $('#task-form').addEventListener('submit',async e=>{
   if(appState.browser?.session?.state!=='ready'||!appState.browser.session.browserOpen){
     toast('请先登录 AutoDL 并点击“检查登录状态”，确认会话可用后再开始真实监测。',true);focusLogin();return;
   }
-  if(currentMode==='create'&&!window.imageSelectionReady?.()){toast('请同步官方镜像，并完成框架、版本、Python 和 CUDA 的四级选择',true);return;}
+  if(currentMode==='create'&&!window.imageSelectionReady?.()){toast(window.imageSelectionHint?.()||'请同步官方镜像，并完成框架、版本、Python 和 CUDA 的四级选择',true);return;}
   button.disabled=true;try{await api('/api/tasks',data);await taskCreated();}catch(error){if(error.code==='DUPLICATE')showTaskConflict(error,data);else toast(error.message,true);}finally{button.disabled=false;}
 });
 document.addEventListener('click',e=>{const detail=e.target.closest('[data-detail]');if(detail){openDetail(detail.dataset.detail);return;}const command=e.target.closest('[data-command]');if(command)void perform(command.dataset.command,command.dataset.id);});

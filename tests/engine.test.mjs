@@ -37,7 +37,7 @@ test('1秒间隔按到期时间检查；正常抖动和错误退避仍生效',as
 test('提交前重启清除intent并暂停，可恢复；不会误认为已点击',async t=>{
   const f=fixture(t);f.store.patch(f.task,{state:'submitting',operation:{stage:'intent',at:f.clock()}});
   const disk=new Store(f.dir,{clock:f.clock});const engine=new Engine(disk,{autodl:f.adapter},f.notifier,{clock:f.clock,random:()=>0});
-  const task=disk.get(f.task.id);assert.equal(task.state,'paused');assert.equal(task.operation,null);engine.control(task,'resume');await engine.tick();assert.equal(f.submissions,1);
+  const task=disk.get(f.task.id);assert.equal(task.state,'paused');assert.equal(task.operation,null);assert.match(task.logs.at(-1).message,/任务已暂停/);engine.control(task,'resume');await engine.tick();assert.equal(f.submissions,1);
 });
 test('点击后断线进入对账，重启和重复tick都不会再次创建',async t=>{
   const f=fixture(t);let clicks=0;f.adapter.submit=async(_t,_q,mark)=>{mark();clicks++;throw new AppError('NETWORK','隔离合成断线',{retryable:true});};
@@ -61,6 +61,65 @@ test('准备期间暂停阻止后续提交',async t=>{
   f.adapter.prepare=async(...args)=>{entered.resolve();await release.promise;return original(...args);};
   const run=f.engine.tick();await entered.promise;f.engine.control(f.task,'pause');release.resolve();await run;
   assert.equal(f.task.state,'paused');assert.equal(f.submissions,0);
+});
+test('扫描期间先暂停再恢复，旧轮次的候选不能提交', async t => {
+  const f = fixture(t), entered = gate(), release = gate();
+  const probe = f.adapter.probe.bind(f.adapter);
+  f.adapter.probe = async (...args) => {
+    const observation = await probe(...args);
+    entered.resolve();
+    await release.promise;
+    return observation;
+  };
+  const oldRound = f.engine.tick();
+  await entered.promise;
+  f.engine.control(f.task, 'pause');
+  f.engine.control(f.task, 'resume');
+  release.resolve();
+  await oldRound;
+  assert.equal(f.task.operation, null);
+  assert.equal(f.submissions, 0);
+  await f.engine.tick();
+  assert.equal(f.submissions, 1);
+});
+test('准备期间先暂停再恢复，旧页面错误不能覆盖恢复后的状态', async t => {
+  const f = fixture(t), entered = gate(), release = gate();
+  f.adapter.prepare = async () => {
+    entered.resolve();
+    await release.promise;
+    throw new AppError('MODEL_MISSING', '合成旧页面错误');
+  };
+  const oldRound = f.engine.tick();
+  await entered.promise;
+  f.engine.control(f.task, 'pause');
+  f.engine.control(f.task, 'resume');
+  release.resolve();
+  await oldRound;
+  assert.equal(f.task.state, 'watching');
+  assert.equal(f.task.lastError, null);
+  assert.equal(f.task.nextCheckAt, f.clock());
+});
+test('核对已绑定实例期间先暂停再恢复，丢弃旧一轮结果并保留回执', async t => {
+  const f = fixture(t), entered = gate(), release = gate();
+  await f.engine.tick();
+  const receipt = f.task.operation.receipt;
+  const reconcile = f.adapter.reconcile.bind(f.adapter);
+  f.adapter.reconcile = async (...args) => {
+    entered.resolve();
+    await release.promise;
+    return reconcile(...args);
+  };
+  const oldRound = f.due(50000);
+  await entered.promise;
+  f.engine.control(f.task, 'pause');
+  f.engine.control(f.task, 'resume');
+  release.resolve();
+  await oldRound;
+  assert.equal(f.task.state, 'verifying');
+  assert.equal(f.task.operation.receipt.instanceId, receipt.instanceId);
+  await f.engine.tick();
+  assert.equal(f.task.state, 'completed');
+  assert.equal(f.submissions, 1);
 });
 test('mark之前暂停时持久化边界拒绝点击',async t=>{
   const f=fixture(t),entered=gate(),release=gate();let clicked=false;
@@ -236,20 +295,23 @@ test('10分钟内连续被平台拒绝5次时提醒一次，仍继续监测',asy
  await f.engine.tick();assert.equal(f.task.state,'watching');assert.equal(f.store.data.notifications.filter(n=>n.event==='repeated-rejections').length,1);
  await f.due(20000);assert.equal(f.store.data.notifications.filter(n=>n.event==='repeated-rejections').length,1);
 });
-// 点击结果不明的提交：只有用户要求、且完整实例列表没有提交前基线之外的实例时，才清除提交记录。
-test('已停止的不明提交：重新核对确认没有新增实例后清除记录，不再阻挡同型号新任务',async t=>{
+// 核对只读列表，保留提交记录。
+test('已停止的不明提交：列表暂空仍阻挡同型号的新任务',async t=>{
  const f=fixture(t);f.store.patch(f.task,{state:'cancelled',operation:{id:'synthetic-op',stage:'click_started',at:f.clock(),baselineIds:['synthetic-existing'],quote:{host:{number:'922机'}}}});
  assert.equal(blocksTask(f.task,f.task.config),true);
  await assert.rejects(()=>f.engine.recheck(f.task),e=>e.code==='TOO_EARLY');assert.ok(f.task.operation);
  f.advance(2*60000);f.adapter.extraInstances=[{id:'synthetic-unexpected',region:'北京B区',gpuModel:'RTX 4090',gpuCount:1}];
  const kept=await f.engine.recheck(f.task);assert.equal(kept.cleared,false);assert.equal(kept.extra[0].id,'synthetic-unexpected');assert.equal(f.task.operation.stage,'click_started');assert.equal(blocksTask(f.task,f.task.config),true);
  f.adapter.extraInstances=[];
- const cleared=await f.engine.recheck(f.task);assert.equal(cleared.cleared,true);assert.equal(f.task.operation,null);assert.equal(f.task.state,'cancelled');
- assert.equal(f.task.resolvedSubmissions[0].outcome,'not-created');assert.equal(blocksTask(f.task,f.task.config),false);assert.equal(f.submissions,0);
+ const empty=await f.engine.recheck(f.task);assert.equal(empty.cleared,false);assert.deepEqual(empty.extra,[]);
+ assert.equal(f.task.operation.stage,'click_started');assert.equal(f.task.state,'cancelled');assert.equal(blocksTask(f.task,f.task.config),true);assert.equal(f.submissions,0);
 });
-test('重新核对只用于未绑定实例的提交；等待核对中的任务清除后暂停，可手动恢复',async t=>{
+test('重新核对只用于未绑定实例的提交；受理回执与未绑定记录都保留',async t=>{
  const f=fixture(t);f.store.patch(f.task,{state:'reconciling',operation:{id:'synthetic-op',stage:'click_started',at:f.clock()-3*60000,baselineIds:[]}});
- await f.engine.recheck(f.task);assert.equal(f.task.state,'paused');assert.equal(f.task.operation,null);f.engine.control(f.task,'resume');assert.equal(f.task.state,'watching');
+ const op=f.task.operation;await f.engine.recheck(f.task);assert.equal(f.task.state,'reconciling');assert.equal(f.task.operation,op);assert.throws(()=>f.engine.control(f.task,'resume'),{code:'RECONCILE'});
+ f.store.patch(f.task,{operation:{...op,stage:'accepted',receipt:{acceptedAt:op.at,instanceId:null}}});
+ assert.equal((await f.engine.recheck(f.task)).cleared,false);assert.equal(f.task.operation.stage,'accepted');assert.equal(blocksTask(f.task,f.task.config),true);
+ assert.throws(()=>f.engine.control(f.task,'resume'),{code:'RECONCILE'});
  const bound=fixture(t);bound.store.patch(bound.task,{state:'reconciling',operation:{stage:'accepted',at:bound.clock()-3*60000,receipt:{instanceId:'synthetic-target'}}});
  await assert.rejects(()=>bound.engine.recheck(bound.task),e=>e.code==='STATE');
  const idle=fixture(t);await assert.rejects(()=>idle.engine.recheck(idle.task),e=>e.code==='STATE');
@@ -260,28 +322,115 @@ test('已停止且有提交记录的任务可以绑定已创建的实例，恢�
  const f=fixture(t);f.store.patch(f.task,{state:'cancelled',operation:{stage:'click_started',at:f.clock()}});
  await f.engine.attach(f.task,'synthetic-isolated-target');assert.equal(f.task.state,'verifying');assert.equal(f.task.operation.receipt.instanceId,'synthetic-isolated-target');
 });
-// 点击结果不明后的自动核对：不需要用户手动点“重新核对实例列表”。适配器的核对结果由测试替身给出。
-const unclearOnce=f=>{const submit=f.adapter.submit;let attempts=0;
-  f.adapter.submit=async(task,q,mark,...rest)=>{if(++attempts===1){mark();throw new AppError('SUBMIT_UNCLEAR','合成页面无结果');}return submit(task,q,mark,...rest);};return ()=>attempts;};
-test('点击结果不明：约2分钟后自动核对，确认未创建就清除记录并立即继续，下一轮改选其他主机再次提交',async t=>{
- const f=fixture(t),attempts=unclearOnce(f),reconcile=f.adapter.reconcile.bind(f.adapter);f.adapter.alternate=true;
- f.adapter.reconcile=async task=>task.operation.stage==='click_started'&&!task.operation.receipt?{notCreated:true,reason:'合成：完整实例列表两次都没有新实例'}:reconcile(task);
- await f.engine.tick();assert.equal(f.task.state,'verifying');assert.equal(f.task.nextCheckAt,f.task.operation.at+120000);
- await f.due(120000);assert.equal(f.task.state,'watching');assert.equal(f.task.operation,null);assert.equal(f.task.unclearStreak,1);assert.equal(f.task.nextCheckAt,f.clock());
- assert.ok(f.task.logs.some(l=>/两次都没有新实例；已清除提交记录，继续监测；合成922机约 2 分钟内不再选择/.test(l.message)));assert.equal(f.store.data.notifications.some(n=>n.event==='ambiguous'),false);
- await f.engine.tick();assert.equal(attempts(),2);assert.equal(f.task.state,'verifying');assert.equal(f.task.operation.stage,'accepted');assert.equal(f.task.unclearStreak,0);
- assert.equal(f.task.operation.quote.host.id,'synthetic-other-host');
+test('已绑定的实例暂时无法核对时，可以恢复检查而不会再次提交', async t => {
+ const f = fixture(t);
+ await f.engine.tick();
+ const reconcile = f.adapter.reconcile.bind(f.adapter);
+ f.adapter.reconcile = async () => ({ ambiguous: true, reason: '合成列表暂时缺少已绑定实例' });
+ await f.due(40000);
+ assert.equal(f.task.state, 'attention');
+ f.engine.control(f.task, 'resume');
+ f.adapter.reconcile = reconcile;
+ await f.engine.tick();
+ assert.equal(f.task.state, 'completed');
+ assert.equal(f.submissions, 1);
 });
-test('连续两次点击结果都不明（都确认未创建）：清除记录、提醒一次，但不停止；那台主机暂时不选，到时再试',async t=>{
- const f=fixture(t);f.adapter.submit=async(task,q,mark)=>{mark();throw new AppError('SUBMIT_UNCLEAR','合成页面无结果');};
- f.adapter.reconcile=async()=>({notCreated:true,reason:'合成：没有新实例'});
- await f.engine.tick();await f.due(120000);assert.equal(f.task.state,'watching');
- // 只有一台主机且刚被暂停选择：本轮不点击，继续监测。
- await f.engine.tick();assert.equal(f.task.state,'watching');assert.equal(f.task.operation,null);assert.match(f.task.lastScan.summary,/暂不选择最近被平台拒绝的主机/);
- f.advance(2*60000);await f.engine.tick();assert.equal(f.task.state,'verifying');await f.due(120000);
- assert.equal(f.task.state,'watching');assert.equal(f.task.operation,null);assert.equal(f.task.unclearStreak,2);
- assert.equal(f.task.hostCooldowns[0].count,2);assert.equal(f.task.hostCooldowns[0].until-f.task.hostCooldowns[0].at,4*60000);
- assert.equal(f.store.data.notifications.filter(n=>n.event==='unclear-clicks').length,1);assert.equal(f.store.data.notifications.some(n=>n.event==='attention'),false);
+test('后台开始停止后不启动人工绑定、核对和任务状态修改', async t => {
+ const f = fixture(t);
+ const op = { stage: 'accepted', at: f.clock() - 120000, receipt: { instanceId: null } };
+ f.store.patch(f.task, { state: 'reconciling', operation: op });
+ f.adapter.attach = f.adapter.recheckSubmission = async () => assert.fail('停止期间不读浏览器');
+ await f.engine.stop();
+ await assert.rejects(f.engine.attach(f.task, 'synthetic-target'), { code: 'BUSY' });
+ await assert.rejects(f.engine.recheck(f.task), { code: 'BUSY' });
+ assert.throws(() => f.engine.control(f.task, 'cancel'), { code: 'BUSY' });
+ assert.equal(f.task.state, 'reconciling');
+ assert.equal(f.task.operation, op);
+});
+test('点击结果不明：空列表、人工核对和重启均不会引发第二次点击', async t => {
+ const f = fixture(t); let clicks = 0;
+ f.adapter.submit = async (task, quote, mark) => { mark(); clicks++; throw new AppError('SUBMIT_UNCLEAR','合成页面无结果'); };
+ f.adapter.reconcile = async () => ({ notCreated: true, reason: '合成：两次读取均为空' });
+ await f.engine.tick(); assert.equal(f.task.state,'verifying');
+ await f.due(120000); assert.equal(f.task.state,'reconciling'); assert.equal(f.task.operation.stage,'click_started');
+ assert.equal((await f.engine.recheck(f.task)).cleared,false);
+ const store = new Store(f.dir,{clock:f.clock});
+ const engine = new Engine(store,{autodl:f.adapter},f.notifier,{clock:f.clock,random:()=>0});
+ t.after(() => engine.stop()); f.advance(10*60000); await engine.tick();
+ const [restored] = store.tasks();
+ assert.equal(restored.operation.stage,'click_started'); assert.equal(blocksTask(restored,restored.config),true); assert.equal(clicks,1);
+});
+test('平台拒绝信号在等待实例列表时已落盘，可以从磁盘恢复', async t => {
+  const f = fixture(t);
+  const checking = gate(), finish = gate();
+  f.adapter.submit = async (_task, _quote, mark, _beforeClick, options) => {
+    mark();
+    options?.markRejected();
+    checking.resolve();
+    await finish.promise;
+    throw new AppError('SUBMIT_UNCLEAR', '合成：平台拒绝后未能读取列表', { noAutoBind: true });
+  };
+  const tick = f.engine.tick();
+  await checking.promise;
+  try {
+    const [saved] = new Store(f.dir, { clock: f.clock }).tasks();
+    assert.equal(saved.operation.stage, 'click_started');
+    assert.equal(saved.operation.noAutoBind, true);
+  } finally { finish.resolve(); await tick; }
+});
+test('拒绝后的核对遇到异常时，即使用户已暂停也保留禁止自动绑定的记录', async t => {
+ const f = fixture(t), marked = gate(), finish = gate();
+ f.adapter.submit = async (_task, _quote, mark) => {
+  mark(); marked.resolve(); await finish.promise;
+  throw new AppError('SUBMIT_UNCLEAR', '合成：明确拒绝后读取实例列表失败', { noAutoBind: true });
+ };
+ const tick = f.engine.tick();
+ await marked.promise;
+ try { f.engine.control(f.task, 'pause'); }
+ finally { finish.resolve(); await tick; }
+ const [reloaded] = new Store(f.dir, { clock: f.clock }).tasks();
+ assert.equal(reloaded.state, 'paused');
+ assert.equal(reloaded.operation.stage, 'click_started');
+ assert.equal(reloaded.operation.noAutoBind, true);
+});
+test('准备跨过截止时间时点击标记拒绝提交', async t => {
+ const f = fixture(t); const prepare = f.adapter.prepare.bind(f.adapter); let clicks = 0;
+ f.adapter.prepare = async (...args) => { const quote = await prepare(...args); f.advance(60000); return quote; };
+ f.adapter.submit = async (task, quote, mark) => { mark(); clicks++; };
+ f.store.patch(f.task,{deadlineAt:f.clock()+1000});
+ await f.engine.tick(); assert.equal(f.task.state,'expired'); assert.equal(f.task.operation,null); assert.equal(clicks,0);
+});
+test('已被其他任务绑定的实例不能重复绑定，未绑定前不能确认数据盘', async t => {
+ const f = fixture(t,{mode:'clone'});
+ const owner = f.store.create(f.task.config);
+ f.store.patch(owner,{state:'completed',operation:{stage:'accepted',receipt:{instanceId:'synthetic-target'}}});
+ f.store.patch(f.task,{state:'attention',operation:{stage:'accepted',at:f.clock(),receipt:{instanceId:null}}});
+ assert.throws(() => f.engine.control(f.task,'verify-data',{confirmed:true}),{code:'STATE'});
+ await assert.rejects(() => f.engine.attach(f.task,'synthetic-target'),{code:'INSTANCE_CLAIMED'});
+ assert.equal(f.task.operation.receipt.instanceId,null);
+});
+test('旧记录重复绑定同一实例时不报成功、不允许继续核验或确认数据盘，并保留两份提交记录', async t => {
+ const f = fixture(t,{mode:'clone'}), operation = {stage:'accepted',at:f.clock(),receipt:{instanceId:'synthetic-shared',acceptedAt:f.clock()}};
+ const other = f.store.create(f.task.config);
+ for(const task of [f.task,other]) f.store.patch(task,{state:'verifying',operation});
+ let reads = 0;
+ f.adapter.reconcile = async () => { reads++; return {instance:{id:'synthetic-shared',running:true,gpuVerified:true,copyComplete:true}}; };
+ await f.engine.tick(); await f.engine.tick();
+ for(const task of [f.task,other]) {
+   assert.equal(task.state,'attention'); assert.equal(task.operation,operation); assert.equal(task.result,null);
+   assert.throws(()=>f.engine.control(task,'resume'),{code:'INSTANCE_CLAIMED'});
+   assert.throws(()=>f.engine.control(task,'verify-data',{confirmed:true}),{code:'INSTANCE_CLAIMED'});
+ }
+ assert.equal(reads,0); assert.equal(f.submissions,0); assert.equal(f.store.data.notifications.some(n=>n.event==='completed'),false);
+});
+test('自动核对不得把别的任务已经绑定的实例写入本次提交记录', async t => {
+ const f = fixture(t), other = f.store.create(f.task.config);
+ f.store.patch(other,{state:'completed',operation:{stage:'accepted',receipt:{instanceId:'synthetic-shared'}}});
+ const operation = {stage:'click_started',at:f.clock()-120000};
+ f.store.patch(f.task,{state:'verifying',operation});
+ f.adapter.reconcile = async () => ({receipt:{instanceId:'synthetic-shared'},instance:{id:'synthetic-shared',running:true,gpuVerified:true}});
+ await f.engine.tick();
+ assert.equal(f.task.state,'reconciling'); assert.equal(f.task.operation,operation); assert.equal(f.task.result,null); assert.equal(f.submissions,0);
 });
 test('点击结果不明：自动核对发现目标主机上唯一的新实例时直接绑定并完成，不需要手动绑定',async t=>{
  const f=fixture(t);f.adapter.submit=async(task,q,mark)=>{mark();throw new AppError('SUBMIT_UNCLEAR','合成页面无结果');};

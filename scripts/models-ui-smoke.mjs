@@ -93,8 +93,28 @@ try {
   assert.equal(posts.length, 0); assert.equal(app.store.tasks().length, 0);
 
   // 同步后只列出所选地区（默认北京B区）的型号，括号内为同步时的空闲/总数；加选地区后列出合集并分地区标注。
-  await page.locator('#sync-gpus').click();
-  await waitOptionText('RTX 4090', 'RTX 4090（2/8）');
+  let releaseState, stateCaptured;
+  const heldState = new Promise(resolve => { releaseState = resolve; });
+  const capturedState = new Promise(resolve => { stateCaptured = resolve; });
+  await page.route('**/api/state', async route => {
+    const response = await route.fetch();
+    const snapshot = await response.json();
+    assert.equal(Boolean(snapshot.gpuCatalog), false);
+    stateCaptured();
+    await heldState;
+    await route.fulfill({ response, json: snapshot });
+  }, { times: 1 });
+  await capturedState;
+  await page.evaluate(() => {
+    window.catalogUpdates = [];
+    window.addEventListener('appstatechange', () => window.catalogUpdates.push(Boolean(appState.gpuCatalog)));
+  });
+  try {
+    await page.locator('#sync-gpus').click();
+    await waitOptionText('RTX 4090', 'RTX 4090（2/8）');
+  } finally { releaseState(); }
+  await page.waitForFunction(() => window.catalogUpdates.length > 0);
+  assert.ok((await page.evaluate(() => window.catalogUpdates)).every(Boolean), '同步前的旧轮询不能暂时清空新目录');
   assert.match(await page.locator('#gpu-model-hint').textContent(), /^同步于/);
   const beijing = SYNTHETIC_GPU_CATALOG.regions[0].models.map(row => row.model);
   assert.deepEqual(await optionValues(), beijing);
@@ -177,8 +197,9 @@ try {
   // 源实例型号不在同步列表中时原样锁定在型号选项里，不改用“其他型号”或别的卡。
   assert.equal(await model.inputValue(), customModel); assert.equal(await optionText(customModel), customModel + '（源实例型号）');
   assert.equal(await model.isDisabled(), false); assert.equal(await custom.isDisabled(), true);
-  // 克隆的提示只说明源型号不在该地区列表中，不建议改选“其他型号”。
-  assert.match(await page.locator('#gpu-model-hint').textContent(), /源实例型号不在该地区的同步列表中/);
+  // 创建页同步的型号仅作参考，克隆页按当前源实例核对。
+  assert.match(await page.locator('#gpu-model-hint').textContent(), /同地区克隆菜单.*核对克隆型号/);
+  assert.equal(await page.locator('#check-clone-model').isEnabled(), true);
   assert.doesNotMatch(await page.locator('#gpu-model-hint').textContent(), /其他型号/);
   await page.locator('#submit-task').click();
   await page.waitForFunction(() => document.querySelector('#task-count').textContent === '4');
@@ -219,6 +240,7 @@ try {
   await page.screenshot({ path: path.join(root, 'docs', 'gpu-models-mobile.png'), fullPage: true });
 
   // 登录核验后自动刷新型号目录：会话的 readySince 晚于目录同步时间时同步一次，之后不再重复。
+  await page.locator('[data-mode=create]').click();
   const syncCatalog = autodl.gpuCatalog; autodl.gpuCatalog = async regions => { catalogSyncs++; return syncCatalog(regions); };
   await page.waitForTimeout(2300); assert.equal(catalogSyncs, 0);
   readySince = Date.now();
@@ -253,7 +275,9 @@ try {
   assert.equal(hosts.every(host => host.available === 2 && host.price === 2.5), true);
   // 型号目录：本地合成创建页（地区单选、按地区变化的型号复选框），在单独标签页按地区读取，读完关闭，不改动任务页面。
   fixtures.set('/synthetic-catalog', '<!doctype html><meta charset="utf-8"><body><div id="billing"><label role="radio"><input type="radio" name="b" checked>按量计费</label></div>' +
-    '<div id="regions">' + ['北京B区', '西北B区', '重庆A区'].map(name => '<label role="radio"><input type="radio" name="r"' + (name === '重庆A区' ? ' disabled' : '') + (name === '北京B区' ? ' checked' : '') + ' value="' + name + '">' + name + '</label>').join('') + '</div>' +
+    '<div id="regions">' + ['北京B区', '西北B区', '重庆A区'].map(name => '<label role="radio"><input type="radio" name="r"' + (name === '重庆A区' ? ' disabled' : '') + (name === '北京B区' ? ' checked' : '') + ' value="' + name + '">' + name + (name === '西北B区' ? ' <div class="region-tag">新</div>' : '') + '</label>').join('')
+    // 没有角标标记、只是文字相近的按钮不能被当成“西北B区”。
+    + '<label role="radio"><input type="radio" name="r" value="decoy" disabled>西北B区 特惠</label></div>' +
     '<div id="models"></div><script>const data={"北京B区":["RTX 4090(2/8)","A100 80GB(1/4)"],"西北B区":["RTX 3090(5/8)","RTX 4090(0/16)"]};' +
     'function render(){const region=document.querySelector("#regions input:checked").value;document.querySelector("#models").innerHTML=["全部",...data[region],"需要扩容"].map((t,i)=>\'<label class="el-checkbox"><input type="checkbox"\'+(i===0?" checked":"")+">"+t+"</label>").join("");}' +
     'document.querySelectorAll("#regions input").forEach(i=>i.addEventListener("change",render));render();</script>');
@@ -279,7 +303,8 @@ try {
   catalogAdapter.modelFilter = async () => { throw new AppError('LOGIN_REQUIRED', '合成：登录失效'); };
   await assert.rejects(catalogAdapter.gpuCatalog(['北京B区']), error => error.code === 'LOGIN_REQUIRED');
   assert.equal(context.pages().length, pagesBefore); assert.equal(catalogAdapter.catalogTab, null);
-  fixtures.set('/synthetic-instance-dom', '<!doctype html><meta charset="utf-8"><table><tbody>' +
+  fixtures.set('/synthetic-instance-dom', '<!doctype html><meta charset="utf-8"><table>' +
+    '<thead><tr><th>实例 ID</th><th>地区</th><th>配置</th><th>主机</th><th>状态</th></tr></thead><tbody>' +
     '<tr><td>sourceabc123-source123</td><td>北京B区</td><td>' + customModel + ' × 2</td><td>H01机</td><td>已关机</td></tr>' +
     '<tr><td>targetabc123-target123</td><td>北京B区</td><td>' + customModel + ' × 2</td><td>H02机</td><td>运行中</td></tr></tbody></table>');
   await domPage.goto(base + '/synthetic-instance-dom');

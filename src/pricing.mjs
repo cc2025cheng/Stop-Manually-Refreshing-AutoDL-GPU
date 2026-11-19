@@ -1,7 +1,13 @@
 import { candidateReasons, selectCandidate, verifyQuote } from './matching.mjs';
 import { fail } from './errors.mjs';
+import { createImageSource, imageRefKey } from './images.mjs';
 export const QUOTE_MAX_AGE=60000;
-export function pricingKey(c) { return JSON.stringify([c.provider,c.mode,c.gpuModel,c.gpuCount,c.regions,c.cuda,c.sourceId,c.imagePath,c.copyDataDisk,c.extraDiskGB,c.pricePolicy,c.maxGpuHourly,c.maxTotalHourly,c.maxStorageDaily]); }
+export function pricingKey(c) {
+  const source = c.mode === 'create' ? createImageSource(c) : null;
+  const image = source && source !== 'official' ? imageRefKey(source, c.imageRef, c.cuda) : c.imagePath;
+  return JSON.stringify([c.provider,c.mode,c.gpuModel,c.gpuCount,c.regions,c.cuda,c.sourceId,source,image,
+    c.copyDataDisk,c.extraDiskGB,c.pricePolicy,c.maxGpuHourly,c.maxTotalHourly,c.maxStorageDaily]);
+}
 // 预览只操作配置表单并读取可见报价，绝不调用提交动作。
 export async function previewPricing(adapter,config,{clock=()=>Date.now()}={}) {
   const task={id:'price-preview',config,attempts:1};

@@ -3,7 +3,9 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 // 静态检查：浏览器适配器里按文字定位、会被点击或勾选的元素只有下面这些，均不会改动已有实例（含克隆源实例）。
 // 新增按文字定位的点击目标时这里会失败，需要先确认它不是开关机、释放、重置、更换镜像等操作，再加入清单。
-const source = fs.readFileSync(new URL('../src/adapters/autodl.mjs', import.meta.url), 'utf8');
+// 我的镜像/社区镜像的页面操作在 autodl-images.mjs，同样纳入检查。
+const imageSource = fs.readFileSync(new URL('../src/adapters/autodl-images.mjs', import.meta.url), 'utf8');
+const source = fs.readFileSync(new URL('../src/adapters/autodl.mjs', import.meta.url), 'utf8') + '\n' + imageSource;
 const ALLOWED = new Map([
   ['更多', '实例列表中源实例所在行的菜单按钮，只用于打开“克隆实例”'],
   ['克隆实例', '“更多”菜单中的克隆入口，打开 AutoDL 的克隆对话框'],
@@ -44,4 +46,24 @@ test('适配器不使用绕过点击清单检查的写法：鼠标坐标、派�
     ['双引号文字定位', /(?:getByText|getByRole|hasText)[^;]{0,40}"[^"]*"/], ['xpath', /xpath=|\/\/(?:button|span|div|a)\[/], ['text= 选择器', /['"]text=/], [':has-text', /:has-text\(/],
     ['除 Escape 外的按键', /\.press\(\s*'(?!Escape')/]])
     assert.doesNotMatch(source, pattern, name);
+});
+test('我的镜像/社区镜像只点击已审核的几处：来源与搜索方式单选、我的镜像下拉、名称完全相同的选项、分页、新建表单里的“搜索镜像/重新选择”', () => {
+  const clicks = imageSource.split('\n').filter(line => line.includes('.click(')).map(line => line.trim());
+  assert.deepEqual(clicks, [
+    'await this.imageRadios(root, option).click();',
+    'await matched[0].click({ timeout: 5000 });',
+    'await next.click();',
+    'if (!(await popper.count())) await input.click();',
+    'await button.click();',
+  ]);
+  // 只打开新建表单和“我的镜像”列表，不进入实例列表或实例详情（那里的“更换镜像”会重置系统盘）。
+  assert.deepEqual([...imageSource.matchAll(/this\.goto\(([^)]*)\)/g)].map(m => m[1]), ['PRIVATE_IMAGE_URL', "BASE + '/create'"]);
+  assert.match(imageSource, /export const PRIVATE_IMAGE_URL = BASE \+ '\/console\/image';/);
+  // “重新选择”只在核对按钮文字、确认当前是新建表单之后点击。
+  const open = imageSource.slice(imageSource.indexOf('async openCommunityDialog()'), imageSource.indexOf('async searchCommunityImage('));
+  const order = ['COMMUNITY_OPEN_TEXT.includes(text)', 'this.assertCreateForm();', 'await button.click();'].map(part => open.indexOf(part));
+  assert.ok(order.every(index => index > 0) && order[0] < order[1] && order[1] < order[2], JSON.stringify(order));
+  assert.match(imageSource, /export const COMMUNITY_OPEN_TEXT = Object\.freeze\(\['搜索镜像', '重新选择'\]\);/);
+  for (const danger of ['更换镜像', '保存镜像', '释放实例', '删除', '移除', '取消共享', '共享', '编辑', '确定', '确认'])
+    assert.equal(new RegExp("['\"]" + danger + "['\"]").test(imageSource), false, danger);
 });

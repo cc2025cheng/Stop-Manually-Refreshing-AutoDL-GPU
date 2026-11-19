@@ -22,7 +22,7 @@ function prepareAdapter({ mode = 'create', baseline = [], sourceRow = null } = {
     selectModel: record('selectModel'), locateHost: record('locateHost'), checkbox: record('checkbox'), settle: record('settle'),
     selectImage: async () => { calls.push('selectImage'); return config.imagePath.join(' / '); },
     scanHosts: async (region, { untilId }) => { calls.push('scanHosts'); return { hosts: untilId === host.id ? [host] : [], pages: 1, exhausted: true, stalled: false, found: true }; },
-    startBaseline: async () => { calls.push('baseline:start'); return { collect: async () => { calls.push('baseline:collect'); return [...baseline, ...(sourceRow ? [sourceRow] : [])]; }, close: async () => { calls.push('baseline:close'); } }; } });
+    startBaseline: async () => { calls.push('baseline:start'); return { navigatedAt: Date.now(), collect: async () => { calls.push('baseline:collect'); return [...baseline, ...(sourceRow ? [sourceRow] : [])]; }, close: async () => { calls.push('baseline:close'); } }; } });
   const source = mode === 'clone' ? { id: 'synthetic-source', region: '北京B区', gpuModel: 'RTX 4090', gpuCount: 1, extraDiskGB: 0, stopped: true, sourceCuda: '12.8' } : null;
   return { adapter, task, calls, page, source };
 }
@@ -59,6 +59,9 @@ test('克隆复用表单：用同一份实例基线复核源实例；源已开�
   assert.equal(ok.calls.includes('openClone'), false); assert.equal(quote.copyDataDisk, true); assert.ok(ok.adapter.prepared.sourceCheckedAt > 0);
   const running = prepareAdapter({ mode: 'clone', sourceRow: { ...sourceRow, stopped: false, running: true } }); probed(running.adapter, running.task);
   await assert.rejects(() => running.adapter.prepare(running.task, host, running.source), error => error.code === 'SOURCE_UNAVAILABLE');
+  const changed = prepareAdapter({ mode: 'clone', sourceRow: { ...sourceRow, gpuCount: 2 } }); probed(changed.adapter, changed.task);
+  await assert.rejects(() => changed.adapter.prepare(changed.task, host, changed.source), { code: 'SOURCE_CHANGED' });
+  assert.equal(changed.adapter.prepared, null);
   const missing = prepareAdapter({ mode: 'clone' }); probed(missing.adapter, missing.task);
   await assert.rejects(() => missing.adapter.prepare(missing.task, host, missing.source), error => error.code === 'SOURCE_UNAVAILABLE');
   assert.equal(missing.calls.at(-1), 'baseline:close');
@@ -98,4 +101,15 @@ test('选中主机后 GPU 数量被平台改掉（如“2卡起租”）：不�
   // 选项消失（倍数起租时只列出 2、4、6……）同样换主机。
   adapter.radioLabel = () => ({ count: async () => 0, locator: () => ({ isChecked: async () => false, isEnabled: async () => false }) });
   await assert.rejects(() => adapter.checkGpuCountKept(1), error => error.code === 'GPU_COUNT' && error.hostProblem === true);
+});
+
+test('克隆源核验时效从实例列表开始导航计，与读取旧列表的时点无关', async () => {
+  const sourceRow = { id: 'synthetic-source', region: '北京B区', gpuModel: 'RTX 4090', gpuCount: 1, stopped: true };
+  const { adapter, task, source } = prepareAdapter({ mode: 'clone', sourceRow });
+  const startedListAt = Date.now() - 32000;
+  const startBaseline = adapter.startBaseline;
+  adapter.startBaseline = async () => ({ ...await startBaseline(), navigatedAt: startedListAt });
+  probed(adapter, task);
+  await adapter.prepare(task, host, source);
+  assert.equal(adapter.prepared.sourceCheckedAt, startedListAt);
 });

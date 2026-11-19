@@ -84,7 +84,7 @@ try {
   await checkState('human_required', '待人工验证');
   assert.equal(await page.locator('#open-browser').textContent(), '处理人工验证');
   await checkState('network_blocked', '网络访问受限');
-  assert.match(await page.locator('#browser-status').textContent(), /退出旧服务/);
+  assert.match(await page.locator('#browser-status').textContent(), /核对任务和提交记录.*Ctrl\+C 正常停止/);
   assert.equal(await page.locator('#open-browser').textContent(), '重试打开登录');
   assert.match(await page.locator('#browser-session-badge').getAttribute('class'), /warning/);
   await checkState('unknown', '无法确认');
@@ -106,7 +106,26 @@ try {
   await page.locator('#submit-task').click();
   await page.waitForFunction(() => document.querySelector('#task-count').textContent === '1');
   assert.equal(app.store.tasks()[0].state, 'queued'); assert.equal(app.store.tasks()[0].attempts, 0);
-  await checkState('expired', '登录已失效');
+  let releaseState, stateCaptured;
+  const heldState = new Promise(resolve => { releaseState = resolve; });
+  const capturedState = new Promise(resolve => { stateCaptured = resolve; });
+  await page.route('**/api/state', async route => {
+    const response = await route.fetch();
+    const snapshot = await response.json();
+    assert.equal(snapshot.browser.session.state, 'ready');
+    stateCaptured();
+    await heldState;
+    await route.fulfill({ response, json: snapshot });
+  }, { times: 1 });
+  await capturedState;
+  await page.evaluate(() => {
+    window.sessionUpdates = [];
+    window.addEventListener('appstatechange', () => window.sessionUpdates.push(appState.browser.session.state));
+  });
+  try { await checkState('expired', '登录已失效'); }
+  finally { releaseState(); }
+  await page.waitForFunction(() => window.sessionUpdates.length > 0);
+  assert.ok((await page.evaluate(() => window.sessionUpdates)).every(state => state === 'expired'), '旧轮询不能让过期会话重新显示可用');
   await page.locator('#submit-task').click();
   await page.waitForFunction(() => document.querySelector('#toast').textContent.includes('请先登录 AutoDL'));
   assert.equal(app.store.tasks().length, 1);
