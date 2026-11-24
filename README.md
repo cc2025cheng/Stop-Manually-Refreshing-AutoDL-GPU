@@ -36,19 +36,31 @@
 
 ## 🆕 v0.4.0 更新
 
-完整记录见 [更新日志](CHANGELOG.md) · [下载 v0.4.0](https://github.com/cc2025cheng/Stop-Manually-Refreshing-AutoDL-GPU/releases/tag/v0.4.0)
+<p>
+  <a href="https://github.com/cc2025cheng/Stop-Manually-Refreshing-AutoDL-GPU/releases/tag/v0.4.0"><img src="https://img.shields.io/badge/%E7%89%88%E6%9C%AC-v0.4.0-805574" alt="查看 v0.4.0"></a>
+  <a href="TEST_REPORT.md"><img src="https://img.shields.io/badge/%E8%87%AA%E5%8A%A8%E5%8C%96%E6%B5%8B%E8%AF%95-446%20%E9%A1%B9%E9%80%9A%E8%BF%87-396E60" alt="446 项自动化测试通过"></a>
+  <a href="TEST_REPORT.md"><img src="https://img.shields.io/badge/%E9%A1%B5%E9%9D%A2%E5%9B%9E%E5%BD%92-8%20%E7%BB%84%E9%80%9A%E8%BF%87-455C84" alt="8 组本地页面回归通过"></a>
+</p>
 
-| 更新 | 你会看到的变化 |
-| --- | --- |
-| 六款全页主题 | 从右上角切换。同一浏览器、同一访问地址会记住上次选择。 |
-| 独立任务队列 | 在队列中看进度、日志和待处理任务。消息中心集中展示进展与结果。 |
-| GPU 单价缓存 | 首次同步后，切换型号或地区即可查看已读单价，费用随卡数和预计时长重算。调价后可手动刷新。 |
-| 余额检查 | 连接余额 Token 后可查看最新余额。启用检查的任务在点击前按当时的完整报价核对。 |
-| 库存变化恢复 | 新建与克隆遇到主机售罄或候选消失时，可按原配置继续监测。点击后只有明确遭拒、表单恢复可用且两次完整核对均无新增实例时才恢复；结果不明时保留提交记录并继续对账。 |
-| 登录验证提示 | 官网提示图片验证失败时，回到原专用浏览器标签页继续手动验证。 |
+### 🎨 界面与任务
+
+- 右上角的「主题背景」可切换**六款全页主题**。下次用同一浏览器打开同一地址时，会恢复上次选择。
+- **任务队列**集中展示进度、日志和待处理任务，**消息中心**汇总任务进展与结果。
+
+### 💳 价格与余额
+
+- **首次同步 GPU 单价**后，选好型号和地区就能查看已读单价。预估费用随卡数和预计时长更新，调价后可手动刷新单价。
+- 连接余额 Token 后可查看余额。开启**余额检查**的任务会在点击前按当时的完整报价核对。
+
+### 🔄 监测与登录
+
+- 点击前确认候选主机售罄或消失时，新建和克隆可**按原配置继续监测**。点击后须确认本次提交被明确拒绝、原表单恢复可用，且两次完整对账均未发现新实例，才会恢复监测。结果不明时保留提交记录并继续对账。
+- 官网提示**图片验证失败**时，回到原专用浏览器标签页继续手动验证。
+
+完整变更见 [更新日志](CHANGELOG.md)。
 
 > [!NOTE]
-> v0.4.0 已通过 446 项自动化测试和 8 组本地页面回归。登录后的我的镜像与社区镜像、当前版本的真实新建与克隆、数据盘复制完成提示、DeepSeek 实际效果和 macOS 真机仍待验收。验证范围见 [测试记录](TEST_REPORT.md)。
+> 登录后的我的镜像与社区镜像、真实新建与克隆、数据盘复制完成提示、DeepSeek 实际效果和 macOS 真机仍待验收。验证范围见 [测试记录](TEST_REPORT.md)。
 
 ## 🚀 快速开始
 
@@ -100,27 +112,31 @@ npm.cmd start
 ## 📸 界面预览
 
 <p align="center">
-  <img src="docs/figures/dashboard.png" alt="资源监测首页，显示任务配置与运行状态" width="100%">
-  <br><sub>资源监测 · 粉樱晚霞主题</sub>
+  <img src="docs/figures/dashboard.png" alt="资源监测首页，展示监测状态、新建实例和迁移克隆入口" width="100%">
+  <br><sub><b>资源监测</b> · 粉樱晚霞主题</sub>
 </p>
 
-<table>
-  <tr>
-    <td width="50%" align="center" valign="top"><img src="docs/task-queue.png" alt="任务队列，集中查看运行进度和待处理状态"><br><sub>任务队列</sub></td>
-    <td width="50%" align="center" valign="top"><img src="docs/figures/plan-results.png" alt="AI 选卡结果，显示推荐 GPU 和程序核验依据"><br><sub>AI 选卡结果</sub></td>
-  </tr>
-</table>
+<p align="center">
+  <img src="docs/figures/themes.png" alt="主题选择面板，含雾山、林间晨光、蓝紫樱山、粉樱晚霞、红枫山海和晴空云端" width="640">
+  <br><sub><b>主题背景</b> · 六款全页主题</sub>
+</p>
+
+<p align="center">
+  <img src="docs/figures/plan-form.png" alt="AI 环境与选卡表单，包含运行目标、项目文件夹、资料预览和计划卡数" width="100%">
+  <br><sub><b>AI 选卡</b> · 填写运行需求与项目资料</sub>
+</p>
 
 <details>
-<summary>查看主题、手机布局和镜像选项</summary>
+<summary>更多界面 · 任务队列、AI 推荐结果和镜像选项</summary>
 
-<p align="center"><img src="docs/figures/themes.png" alt="主题选择面板，共六款主题" width="86%"></p>
-<p align="center"><img src="docs/task-queue-mobile.png" alt="窄屏下的任务队列" width="320"></p>
+<p align="center"><img src="docs/task-queue.png" alt="任务队列，集中查看运行进度和待处理状态" width="100%"><br><sub>任务队列</sub></p>
+<p align="center"><img src="docs/task-queue-mobile.png" alt="窄屏下的任务队列" width="320"><br><sub>窄屏任务队列</sub></p>
+<p align="center"><img src="docs/figures/plan-results.png" alt="AI 选卡结果，显示推荐 GPU 和程序核验依据" width="100%"><br><sub>AI 推荐结果</sub></p>
 <p align="center"><img src="docs/figures/custom-images.png" alt="我的镜像与社区镜像的版本选项" width="100%"><br><sub>我的镜像（左）和社区镜像（右）</sub></p>
 
-</details>
+<sub>折叠区中的实例状态和 AI 推荐结果为合成示例。</sub>
 
-<sub>截图使用合成的账号状态、库存、价格和 AI 结果。</sub>
+</details>
 
 ## 🧠 AI 选卡
 
