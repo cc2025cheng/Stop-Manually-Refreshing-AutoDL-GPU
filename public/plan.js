@@ -113,7 +113,7 @@ function renderAdvice(plan, sent) {
     (excluded.length ? '<details><summary>不满足条件的型号（' + esc(excluded.length) + '）</summary><table class="plan-table"><tbody>' + adviceRows(excluded, false) + '</tbody></table></details>' : '') + '</div>' +
     '<div class="ai-result-section"><h3>拿到实例后的检查</h3><p class="hint">在实例终端里运行，核对型号、显存、驱动与 PyTorch 能否使用这张卡。克隆到其他型号前，也可在源实例运行第二条，把输出贴回上方再分析一次。本工具不会替你执行。</p><pre class="plan-commands">' +
     plan.setupCommands.map(esc).join('\n') + '</pre></div>' +
-    '<p class="notice">AI 选卡只读取你提交的文本和本机保存的型号目录，没有创建或修改任务。填入后仍需你确认费用授权并提交；提交前程序照常核对库存、驱动、价格与镜像。</p>';
+    '<p class="notice">AI 选卡只读取你提交的文本和本机保存的型号目录。填入后，请核对配置并启动任务。点击自动创建或自动克隆的启动按钮即授权该任务按 AutoDL 实际报价执行。提交前程序会核对库存、驱动、价格与镜像。</p>';
   panel.scrollIntoView({ behavior: window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth', block: 'start' });
 }
 // ---- 没有 Key 时的规则估算（旧版确定性规则，只作参考） ----

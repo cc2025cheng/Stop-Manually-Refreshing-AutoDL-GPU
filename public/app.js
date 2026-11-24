@@ -29,7 +29,13 @@ async function api(url, data) {
   if (data !== undefined) stateRevision++;
   return result;
 }
-function toast(message,error=false){clearTimeout(toastTimer);const node=$('#toast');node.textContent=message;node.classList.toggle('error',error);node.classList.remove('hidden');toastTimer=setTimeout(()=>node.classList.add('hidden'),6500);}
+function placeToast() {
+  const node = $('#toast');
+  const host = $('#logout-dialog[open]') || $('#account-dialog[open]') || document.body;
+  if (node.parentElement !== host) host.append(node);
+  return node;
+}
+function toast(message,error=false){clearTimeout(toastTimer);const node=placeToast();node.textContent=message;node.classList.toggle('error',error);node.classList.remove('hidden');toastTimer=setTimeout(()=>node.classList.add('hidden'),6500);}
 function badge(state){const style=['attention','reconciling'].includes(state)?'warning':state==='cancelled'?'neutral':'';return `<span class="badge ${style}">${esc(STATES[state] || state)}</span>`;}
 function regions(names=['北京B区']) {
   const all=appState.regions || ['北京B区','西北B区','重庆A区','内蒙B区','北京A区','佛山区'];
@@ -50,9 +56,12 @@ function updateGpuSelection(){
   const source=currentMode==='clone'?window.pickedSource?.():null;
   const same=!!source&&gpuIdentity(model)===gpuIdentity(source.gpuModel)&&form.elements.gpuCount.value===String(source.gpuCount);
   $('#gpu-model-title').textContent=currentMode!=='clone'?'GPU 精确型号':source?'目标 GPU 型号（可更换）':'目标 GPU 型号';
-  $('#metric-gpu-model').textContent=model || '尚未选择';
-  $('#metric-gpu-model').classList.toggle('long-model',model.length>22);
-  $('#metric-gpu-detail').textContent=model ? form.elements.gpuCount.value+' 张 · '+(currentMode!=='clone'?'新建实例':!source||same?'同源型号克隆':'克隆到其他型号') : '由你指定，不自动代选';
+  const metricModel = $('#metric-gpu-model'), metricDetail = $('#metric-gpu-detail');
+  metricModel.textContent = model || '未选择';
+  metricModel.classList.toggle('is-unselected', !model);
+  metricModel.classList.toggle('long-model', model.length > 22);
+  metricDetail.hidden = !model;
+  metricDetail.textContent = model ? form.elements.gpuCount.value+' 张 · '+(currentMode!=='clone'?'新建实例':!source||same?'同源型号克隆':'克隆到其他型号') : '';
   renderGpuCatalogStatus();
 }
 // 任务的环境 CUDA：新建取所选镜像；克隆取首次检查时从源实例读到的 CUDA。
@@ -190,12 +199,15 @@ window.addEventListener('appstatechange',()=>{
 });
 function updateForm(){
   const form=$('#task-form'),execute=form.elements.action.value==='execute';
-  $('#consent-label').classList.toggle('hidden',!execute);
-  form.elements.paidConsent.required=execute;
   form.elements.sourceId.required=currentMode==='clone';
   form.elements.imagePath.required=currentMode==='create';
   $('#create-fields').classList.toggle('hidden',currentMode!=='create');$('#clone-fields').classList.toggle('hidden',currentMode!=='clone');
-  $('#submit-task').innerHTML=(execute?'启用自动创建并开机':'开始真实库存监测')+' <span>→</span>';
+  const executeLabel = currentMode === 'clone' ? '自动克隆并开机' : '自动创建并开机';
+  form.elements.action.querySelector('option[value=execute]').textContent = executeLabel;
+  const button = $('#submit-task');
+  // 付费任务由启动按钮授权，防止在字段里按回车时误启动。
+  button.type = execute ? 'button' : 'submit';
+  button.innerHTML = (execute ? `启动${executeLabel}` : '开始真实库存监测') + ' <span aria-hidden="true">→</span>';
   form.elements.fullScanSeconds.disabled=form.elements.scanScope.value!=='first-page';
   updateGpuSelection();
   window.updateAccountForm?.();
@@ -214,6 +226,7 @@ function renderBrowser(){
   const ready=session.state==='ready'&&session.browserOpen, checking=session.state==='checking';
   const busy=!!browserAction||checking, card=$('#autodl-connection'), badge=$('#browser-session-badge');
   card.dataset.session=session.state;
+  $('#open-account').title=session.label;
   badge.textContent=session.label;badge.className='badge'+(ready?'': ['expired','human_required','network_blocked','error','unknown','login_required'].includes(session.state)?' warning':' neutral');
   if($('#browser-status').textContent!==session.message)$('#browser-status').textContent=session.message;
   $('#browser-checked-at').textContent=session.checkedAt?'最近核验：'+time(session.checkedAt,true)+' · 仅代表当时状态，任务执行时仍会检查。':'尚未核验；打开浏览器不代表已登录。';
@@ -225,11 +238,23 @@ function renderBrowser(){
   $('#logout-browser').textContent=browserAction==='logout'?'正在退出…':'退出 AutoDL';
   $('#check-browser').title=session.browserOpen?'只读检查，不会租用 GPU':'请先打开专用浏览器';
   $('#browser-busy').classList.toggle('hidden',!appState.browser?.busy||!!browserAction||checking);
-  $('#live-note').textContent=ready?'AutoDL 会话已核验。默认找到空闲 GPU 后自动创建并开机，需勾选费用授权；想先试运行可选“只通知”。空闲状态以提交时为准。':'请先在“连接 AutoDL”中打开专用浏览器、完成登录并检查状态；显示“会话可用”后才能创建真实任务。';
+  $('#live-note').hidden = ready;
 }
-function focusLogin(){
-  $('#autodl-connection').scrollIntoView({behavior:window.matchMedia('(prefers-reduced-motion: reduce)').matches?'auto':'smooth',block:'center'});
-  (appState.browser?.session?.browserOpen?$('#check-browser'):$('#open-browser')).focus({preventScroll:true});
+const accountDialog = $('#account-dialog');
+function openAccountDialog() {
+  if (!accountDialog.open) accountDialog.showModal();
+  placeToast();
+}
+$('#open-account').addEventListener('click', openAccountDialog);
+$('#close-account').addEventListener('click', () => accountDialog.close());
+accountDialog.addEventListener('close', placeToast);
+$('#logout-dialog').addEventListener('close', placeToast);
+function focusLogin() {
+  openAccountDialog();
+  const loginButton = appState.browser?.session?.browserOpen ? $('#check-browser') : $('#open-browser');
+  const target = loginButton.disabled ? $('#close-account') : loginButton;
+  $('.account-dialog-body').scrollTop = 0;
+  target.focus({ preventScroll: true });
 }
 async function browserCommand(action,data={}){
   if(browserAction)return;
@@ -237,7 +262,6 @@ async function browserCommand(action,data={}){
   try{
     const result=await api('/api/browser/'+action,data);
     if(result.session)appState.browser={...appState.browser,session:result.session};
-    window.clearPricing?.();
     if(action==='logout'){initialSettings=false;window.resetAccountState?.();$('#logout-dialog').close();}
     toast(result.message,action==='check'&&result.session?.state!=='ready');
   }catch(error){toast(error.message,true);}
@@ -247,7 +271,9 @@ function renderTasks(){
   const tasks=appState.tasks;
   $('#metric-active').textContent=tasks.filter(t=>ACTIVE.includes(t.state)).length;
   $('#metric-done').textContent=tasks.filter(t=>t.state==='completed').length;
-  $('#metric-attention').textContent=tasks.filter(t=>['attention','reconciling'].includes(t.state)).length;
+  const attentionCount = tasks.filter(t => ['attention', 'reconciling'].includes(t.state)).length;
+  $('#metric-attention').textContent = attentionCount;
+  $('#metric-attention-hint').hidden = attentionCount === 0;
   $('#task-count').textContent=tasks.length;
   const html=tasks.length?tasks.map(t=>{
     const c=t.config,progress=t.state==='completed'?(c.mode==='clone'?(c.copyDataDisk!==false?'数据盘复制完成，目标 GPU 实例已运行':'系统盘克隆完成，目标 GPU 实例已运行（未复制数据盘）'):'目标 GPU 实例已运行'):(t.lastError || t.balanceLow?.message || t.lastProgress || t.lastScan?.summary || '等待资源检查');
@@ -269,7 +295,7 @@ function replaceKeeping(node,html){
 let queueCollapsed=(()=>{try{return localStorage.getItem('queueCollapsed')==='1';}catch{return false;}})();
 function renderQueueToggle(){
   const panel=$('#queue-panel'),button=$('#toggle-queue'),tasks=appState.tasks||[];
-  panel.classList.toggle('collapsed',queueCollapsed);
+  panel.hidden=queueCollapsed;
   button.textContent=queueCollapsed?'展开':'收起';button.setAttribute('aria-expanded',String(!queueCollapsed));
   const active=tasks.filter(t=>ACTIVE.includes(t.state)).length,attention=tasks.filter(t=>['attention','reconciling'].includes(t.state)).length;
   $('#queue-summary').textContent=queueCollapsed?'已收起：进行中 '+active+' 个，需要处理 '+attention+' 个，其余 '+(tasks.length-active-attention)+' 个。':'无库存时静默等待，关键变化时通知。';
@@ -334,7 +360,56 @@ async function perform(command,id,data={}){
       : '暂未看到新增实例，已保留提交记录'):'任务已更新');
     await refresh();}catch(e){toast(e.message,true);}
 }
-$$('.nav-item').forEach(button=>button.addEventListener('click',()=>{$$('.nav-item').forEach(b=>b.classList.toggle('active',b===button));$$('.view').forEach(v=>v.classList.toggle('hidden',v.id!==button.dataset.view));$('#view-title').textContent={dashboard:'资源监测',notifications:'消息中心',settings:'通知设置',ai:'AI 环境与选卡'}[button.dataset.view];}));
+const viewButtons = $$('.nav-item[data-view]');
+const views = $$('.workspace-views > .view');
+const skipViewFade = matchMedia('(prefers-reduced-motion: reduce), (forced-colors: active)');
+let finishViewFade = null;
+
+function showView(view) {
+  const next = document.getElementById(view);
+  const previous = views.find(section => !section.classList.contains('hidden'));
+  if (!views.includes(next) || next === previous) return;
+  finishViewFade?.();
+  for (const button of viewButtons) {
+    const active = button.dataset.view === view;
+    button.classList.toggle('active', active);
+    if (active) button.setAttribute('aria-current', 'page');
+    else button.removeAttribute('aria-current');
+  }
+  for (const section of views) section.classList.toggle('hidden', section !== next);
+  if (view === 'dashboard') window.renderBudget?.({ refreshIfStale: true });
+  window.scrollTo(0, 0);
+  if (!previous || skipViewFade.matches || typeof next.animate !== 'function' || !('inert' in previous)) return;
+
+  // Keep the outgoing view paintable while the new view is already interactive.
+  previous.inert = true;
+  previous.classList.add('view-leaving');
+  // Stagger the fades so the two pages' text only overlaps briefly.
+  const timing = { duration: 300, fill: 'both' };
+  const outgoing = previous.animate([
+    { opacity: 1, easing: 'ease-out' }, { opacity: 0, offset: .45 }, { opacity: 0 },
+  ], timing);
+  const incoming = next.animate([
+    { opacity: 0 }, { opacity: 0, offset: .15, easing: 'ease-out' }, { opacity: 1 },
+  ], timing);
+  finishViewFade = () => {
+    previous.classList.remove('view-leaving');
+    previous.inert = false;
+    incoming.onfinish = null;
+    outgoing.cancel();
+    incoming.cancel();
+    finishViewFade = null;
+  };
+  incoming.onfinish = finishViewFade;
+}
+skipViewFade.addEventListener?.('change', event => {
+  if (event.matches) finishViewFade?.();
+});
+for (const button of viewButtons) button.addEventListener('click', () => showView(button.dataset.view));
+$('#open-task-queue').addEventListener('click', () => {
+  showView('task-queue');
+  $('#queue-title').focus({ preventScroll: true });
+});
 $$('[data-mode]').forEach(button=>button.addEventListener('click',()=>{
   if(currentMode==='create'&&button.dataset.mode==='clone')window.rememberAccountResource?.();
   currentMode=button.dataset.mode;$$('[data-mode]').forEach(b=>{b.classList.toggle('active',b===button);b.setAttribute('aria-selected',b===button);});
@@ -358,7 +433,7 @@ function taskPayload(form=$('#task-form')) {
   // 镜像来源只用于新建；我的镜像、社区镜像传结构化身份（名称与 UUID 或版本），CUDA 来自所选镜像。
   if(currentMode==='create'){data.imageSource=window.imageSourceMode?.()||'official';if(data.imageSource!=='official'){data.imageRef=window.customImageRef?.()||null;data.imagePath=[];}}
   else delete data.imageSource;
-  for(const key of ['paidConsent','copyDataDisk','balanceGuard','includeVouchers']) data[key]=form.elements[key].checked;
+  for(const key of ['copyDataDisk','balanceGuard','includeVouchers']) data[key]=form.elements[key].checked;
   return data;
 }
 function showTaskConflict(error, data) {
@@ -369,8 +444,9 @@ function showTaskConflict(error, data) {
   const conflict=error.conflict||(previous?{id:previous.id,name:previous.config.name,state:previous.state,
     gpuModel:previous.config.gpuModel,cuda:previous.config.cuda,regions:previous.config.regions,
     lastError:previous.lastError,hasOperation:!!previous.operation,replaceable:false}:null);
-  if(!conflict){toast(error.message+'。请查看下方任务列表。',true);return;}
-  pendingConflict={data:structuredClone(data),signature:JSON.stringify(data),conflict};
+  if(!conflict){toast(error.message+'。请到「任务队列」查看。',true);return;}
+  const { paidConsent, ...settings } = data;
+  pendingConflict={data:structuredClone(data),signature:JSON.stringify(settings),conflict};
   $('#conflict-old').textContent=conflict.name+' · '+(STATES[conflict.state]||conflict.state)+' · '+conflict.gpuModel+' · '+(conflict.cuda?'CUDA '+conflict.cuda:'CUDA 跟随源实例')+' · '+(conflict.regions||[]).join(' / ');
   $('#conflict-error').textContent=conflict.lastError?'旧任务原因：'+conflict.lastError:conflict.hasOperation?'旧任务已有提交记录。':'旧任务尚未提交。';
   $('#conflict-current').textContent=(data.mode==='clone'?'迁移克隆':'新建实例')+' · '+data.gpuModel+' × '+data.gpuCount+' · '+(data.mode==='clone'?'CUDA 跟随源实例':'CUDA '+data.cuda)+' · '+data.regions.join(' / ')+(data.action==='execute'?'；符合条件后按当前授权自动提交并开机。':'；仅监测库存并通知。');
@@ -386,16 +462,39 @@ async function taskCreated(replaced=false) {
   toast(replaced?'旧任务已停止，新任务已按当前配置建立':'任务已建立，请保持服务与电脑运行');
   await refresh();
 }
-$('#task-form').addEventListener('submit',async e=>{
-  e.preventDefault();const form=e.target,button=$('#submit-task'),data=taskPayload(form);
+const taskForm = $('#task-form');
+const taskSubmitButton = $('#submit-task');
+taskSubmitButton.addEventListener('click', () => {
+  if (taskSubmitButton.type === 'button' && taskForm.reportValidity()) void submitTask(true);
+});
+taskForm.addEventListener('submit', event => {
+  event.preventDefault();
+  void submitTask();
+});
+async function submitTask(authorizePaid = false) {
+  if (taskSubmitButton.disabled) return;
+  const data = taskPayload(taskForm);
+  if (data.action === 'execute' && !authorizePaid) return;
   if(!data.gpuModel){toast('请选择 GPU 精确型号，或填写其他型号',true);return;}
   if(!data.regions.length){toast('请至少选择一个地区',true);return;}
   if(appState.browser?.session?.state!=='ready'||!appState.browser.session.browserOpen){
-    toast('请先登录 AutoDL 并点击“检查登录状态”，确认会话可用后再开始真实监测。',true);focusLogin();return;
+    focusLogin();
+    toast('请先登录 AutoDL 并点击“检查登录状态”，确认会话可用后再开始真实监测。',true);
+    return;
   }
   if(currentMode==='create'&&!window.imageSelectionReady?.()){toast(window.imageSelectionHint?.()||'请同步官方镜像，并完成框架、版本、Python 和 CUDA 的四级选择',true);return;}
-  button.disabled=true;try{await api('/api/tasks',data);await taskCreated();}catch(error){if(error.code==='DUPLICATE')showTaskConflict(error,data);else toast(error.message,true);}finally{button.disabled=false;}
-});
+  data.paidConsent = data.action === 'execute';
+  taskSubmitButton.disabled = true;
+  try {
+    await api('/api/tasks', data);
+    await taskCreated();
+  } catch (error) {
+    if (error.code === 'DUPLICATE') showTaskConflict(error, data);
+    else toast(error.message, true);
+  } finally {
+    taskSubmitButton.disabled = false;
+  }
+}
 document.addEventListener('click',e=>{const detail=e.target.closest('[data-detail]');if(detail){openDetail(detail.dataset.detail);return;}const command=e.target.closest('[data-command]');if(command)void perform(command.dataset.command,command.dataset.id);});
 $('#close-dialog').addEventListener('click',()=>{$('#task-dialog').close();detailId=null;});
 $('#conflict-close').addEventListener('click',()=>{if(!conflictBusy)$('#task-conflict-dialog').close();});

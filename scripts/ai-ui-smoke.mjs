@@ -75,8 +75,10 @@ try {
   await page.waitForFunction(() => document.querySelector('#plan-status').textContent.includes('鉴权失败'));
   assert.equal(await page.locator('body').innerText().then(value => value.includes(secret)), false);
   await page.locator('[data-view=dashboard]').click();
+  await page.locator('#open-account').click();
   await page.locator('#sync-instances').click();
   await page.waitForFunction(() => document.querySelectorAll('#account-instances .instance-row').length === 1);
+  await page.locator('#close-account').click();
   await page.locator('[data-mode=clone]').click();
   await page.locator('#task-form [name=sourceId]').selectOption('syntheticai-source');
   await page.locator('#task-form input[name=name]').fill('AI失败后仍可建立的克隆任务'); await page.locator('#submit-task').click();

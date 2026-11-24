@@ -134,7 +134,7 @@ function customPrepare(source, { check, picked } = {}) {
   adapter.page = page;
   const record = name => async () => { calls.push(name); };
   Object.assign(adapter, { goto: record('goto'), radio: record('radio'), checkGpuCountKept: record('checkGpuCountKept'), selectModel: record('selectModel'),
-    locateHost: record('locateHost'), checkbox: record('checkbox'), settle: record('settle'),
+    readHosts: async () => [host], locateHost: record('locateHost'), checkbox: record('checkbox'), settle: record('settle'),
     selectImage: async () => { calls.push('selectOfficial'); return config.imagePath.join(' / '); },
     selectPrivateImage: async name => { calls.push('selectPrivate'); return name; },
     selectCommunityImage: async (ref, cuda) => { calls.push('selectCommunity'); return picked || { name: ref.name, version: ref.version, cuda, image: ref.name + ':' + ref.version }; },
@@ -183,7 +183,7 @@ function customSubmission(source) {
   const adapter = new AutoDLBrowserAdapter('unused-synthetic-custom-submit-profile');
   Object.assign(adapter, { clickOutcomeMs: 300, clickLoadingMs: 600, clickPollMs: 10, rejectGraceMs: 30, rejectRecheckMs: 10 });
   adapter.checkPage = async () => {};
-  adapter.radioLabel = () => ({ count: async () => 1, locator: () => ({ isChecked: async () => true, isEnabled: async () => true }) });
+  adapter.radioLabel = () => ({ count: async () => 1, locator: () => ({ isChecked: async () => true, isEnabled: async () => true, evaluateAll: async () => true }) });
   adapter.readHosts = async () => [quote.host];
   adapter.scanInstances = async () => [{ id: 'synthetic-newtarget', region: '北京B区', gpuModel: 'RTX 4090', gpuCount: 1, hostNumber: '922机' }];
   adapter.verifyCustomImage = async (c, q) => { view.checks++; if (view.imageProblem) throw view.imageProblem; assert.equal(q, quote); assert.equal(c, config); };

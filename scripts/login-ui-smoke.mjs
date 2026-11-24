@@ -48,23 +48,40 @@ try {
   if (!executablePath) throw Error('未找到浏览器，请安装Playwright Chromium或用AI_TEST_BROWSER指定测试浏览器路径');
   browser = await chromium.launch({ executablePath, headless: true });
   const context = await browser.newContext({ viewport: { width: 1440, height: 1080 }, serviceWorkers: 'block' });
-  await context.route('**/*', route => {
-    if (new URL(route.request().url()).origin === base) return route.continue();
-    blocked.push(route.request().url()); return route.abort();
-  });
+  let interceptNextState = null;
+  const localOnly = route => {
+    const url = new URL(route.request().url());
+    if (url.origin !== base) { blocked.push(url.href); return route.abort(); }
+    if (url.pathname === '/api/state' && interceptNextState) {
+      const intercept = interceptNextState;
+      interceptNextState = null;
+      return intercept(route);
+    }
+    return route.continue();
+  };
+  await context.route('**/*', localOnly);
   const page = await context.newPage(); page.on('pageerror', error => errors.push(error.message));
   await page.goto(base); await page.waitForFunction(() => document.querySelector('#connection').textContent === '已连接');
   await page.locator('#task-form [name=gpuModel]').selectOption('RTX 4090');
+  const account = page.getByRole('button', { name: 'AutoDL 账户', exact: true });
+  const drawer = page.getByRole('dialog', { name: 'AutoDL 账户', exact: true });
+  assert.equal(await drawer.isHidden(), true);
+  await account.focus();
+  await account.press('Enter');
+  await drawer.waitFor();
+  assert.equal(await page.evaluate(() => document.activeElement.id), 'close-account');
   assert.equal(await page.locator('#browser-session-badge').textContent(), '未打开登录');
   assert.equal(await page.locator('#check-browser').isDisabled(), true);
+  await page.keyboard.press('Escape');
+  await drawer.waitFor({ state: 'hidden' });
+  assert.equal(await page.evaluate(() => document.activeElement.id), 'open-account');
   assert.equal(checks, 0); assert.equal(opens, 0);
-  // 默认“自动创建并开机”：未勾选费用授权时表单校验先拦截，不发请求。之后按本测试原意使用“只通知”。
-  assert.equal(await page.locator('#task-form [name=action]').inputValue(), 'execute');
-  assert.equal(await page.locator('#task-form').evaluate(form => form.checkValidity()), false);
-  await page.locator('#task-form [name=action]').selectOption('observe');
-
-  await page.locator('#submit-task').click();
+  // 点付费启动按钮后仍要通过登录核验。
+  const action = page.locator('#task-form [name=action]');
+  assert.equal(await action.inputValue(), 'execute');
+  await page.getByRole('button', { name: '启动自动创建并开机', exact: true }).click();
   await page.waitForFunction(() => document.querySelector('#toast').textContent.includes('请先登录 AutoDL'));
+  assert.equal(await drawer.locator('#toast').isVisible(), true);
   assert.equal(app.store.tasks().length, 0);
   assert.equal(await page.evaluate(() => document.activeElement.id), 'open-browser');
   await page.locator('#open-browser').click();
@@ -101,22 +118,25 @@ try {
   await page.waitForFunction(() => document.querySelector('#browser-session-badge').textContent === '会话可用');
   assert.match(await page.locator('#browser-checked-at').textContent(), /最近核验/);
   assert.equal(await page.locator('#open-browser').textContent(), '打开专用浏览器');
+  await page.locator('#close-account').click();
+  await action.selectOption('observe');
   await selectSyntheticImage(page);
   await page.locator('#task-form [name=name]').fill('合成测试：登录核验后建立的仅监测任务');
   await page.locator('#submit-task').click();
   await page.waitForFunction(() => document.querySelector('#task-count').textContent === '1');
   assert.equal(app.store.tasks()[0].state, 'queued'); assert.equal(app.store.tasks()[0].attempts, 0);
+  await account.click();
   let releaseState, stateCaptured;
   const heldState = new Promise(resolve => { releaseState = resolve; });
   const capturedState = new Promise(resolve => { stateCaptured = resolve; });
-  await page.route('**/api/state', async route => {
+  interceptNextState = async route => {
     const response = await route.fetch();
     const snapshot = await response.json();
     assert.equal(snapshot.browser.session.state, 'ready');
     stateCaptured();
     await heldState;
     await route.fulfill({ response, json: snapshot });
-  }, { times: 1 });
+  };
   await capturedState;
   await page.evaluate(() => {
     window.sessionUpdates = [];
@@ -126,10 +146,14 @@ try {
   finally { releaseState(); }
   await page.waitForFunction(() => window.sessionUpdates.length > 0);
   assert.ok((await page.evaluate(() => window.sessionUpdates)).every(state => state === 'expired'), '旧轮询不能让过期会话重新显示可用');
+  await page.locator('#close-account').click();
   await page.locator('#submit-task').click();
   await page.waitForFunction(() => document.querySelector('#toast').textContent.includes('请先登录 AutoDL'));
   assert.equal(app.store.tasks().length, 1);
+  assert.equal(await page.evaluate(() => document.activeElement.id), 'check-browser');
   await checkState('ready', '会话可用');
+  assert.equal(await page.locator('#browser-status').textContent(), '本地合成测试：已确认专用浏览器能访问 AutoDL 实例列表。');
+  await page.locator('#close-account').click();
 
   // 真实 Chromium DOM 检测也只读取本地合成 HTML，不访问官方页面或登录账号。
   const documentPage = await context.newPage();
@@ -144,15 +168,20 @@ try {
   const sms = await snapshot('<h1>验证码登录</h1><input type="tel" placeholder="手机号"><input placeholder="验证码"><button>登录</button>');
   assert.equal(sms.humanRequired, false); assert.equal(classifySessionSnapshot(sms), 'login_required');
   assert.equal(classifySessionSnapshot(await snapshot(table + '<div role="dialog"><h2>安全验证</h2><p>请完成安全验证</p></div>')), 'human_required');
+  const imageFailure = '<div class="el-notification"><p>图片验证失败</p></div>';
+  const failedImage = await snapshot(table + imageFailure);
+  assert.equal(classifySessionSnapshot(failedImage), 'human_required');
+  assert.equal(failedImage.imageVerificationFailed, true);
+  assert.equal(classifySessionSnapshot(await snapshot(table + '<p>历史记录：图片验证失败</p>')), 'ready');
   assert.equal(classifySessionSnapshot(await snapshot(table + '<div class="el-loading-mask" style="position:fixed;inset:0">加载中</div>')), 'unknown');
   assert.equal(classifySessionSnapshot(await snapshot('<h1>容器实例</h1>')), 'unknown');
   // 真实DOM中的人工验证和已填合成输入必须跨多次检查保留。
-  await snapshot('<h1>登录</h1><input type="password"><input placeholder="验证码"><button>登录</button><div role="dialog" id="synthetic-challenge"><p>请完成安全验证</p></div>');
+  await snapshot('<h1>登录</h1><input type="password"><input placeholder="验证码"><button>登录</button><p id="synthetic-challenge">图片验证失败</p>');
   await documentPage.locator('input[type=password]').fill('synthetic-local-password');
   await documentPage.locator('input[placeholder=验证码]').fill('123456');
   const manualAdapter = new AutoDLBrowserAdapter(path.join(dir, 'unused-manual-profile'));
   manualAdapter.page = {
-    isClosed: () => documentPage.isClosed(), url: () => 'https://www.autodl.com/login',
+    isClosed: () => documentPage.isClosed(), url: () => 'https://www.autodl.com/',
     evaluate: fn => documentPage.evaluate(fn), bringToFront: () => documentPage.bringToFront(),
     goto: async () => { throw Error('manual page must not reload'); },
   };
@@ -160,6 +189,7 @@ try {
   for (let i = 0; i < 3; i++) {
     const result = await manualAdapter.checkLogin();
     assert.equal(result.session.state, 'human_required');
+    assert.match(result.message, /图片验证失败.*重新验证/);
     assert.equal(JSON.stringify(result).includes('synthetic-local-password'), false);
     assert.equal(await documentPage.locator('#synthetic-challenge').count(), 1);
     assert.equal(await documentPage.locator('input[type=password]').inputValue(), 'synthetic-local-password');
@@ -172,7 +202,7 @@ try {
 
   for (const width of [1440, 1280, 1024, 768, 760, 600, 520, 390, 320]) {
     await page.setViewportSize({ width, height: 1000 });
-    for (const view of ['dashboard','notifications','ai','settings']) {
+    for (const view of ['dashboard','task-queue','notifications','ai','settings']) {
       await page.locator(`[data-view=${view}]`).click();
       const overflow = await page.evaluate(() => document.documentElement.scrollWidth > innerWidth + 1);
       assert.equal(overflow, false, `horizontal overflow: ${width}px ${view}`);
@@ -182,13 +212,33 @@ try {
   // 截图等待提示自然消失，不改变正常交互时的提示时长。
   await page.locator('#toast').waitFor({ state: 'hidden', timeout: 10000 });
   await page.setViewportSize({ width: 1440, height: 1080 });
-  await page.locator('#autodl-connection').screenshot({ path: path.join(root, 'docs', 'autodl-login.png') });
   await page.screenshot({ path: path.join(root, 'docs', 'dashboard-light.png'), fullPage: true });
-  await page.setViewportSize({ width: 390, height: 844 });
-  await page.locator('#autodl-connection').screenshot({ path: path.join(root, 'docs', 'autodl-login-mobile.png') });
-  await page.screenshot({ path: path.join(root, 'docs', 'dashboard-mobile.png'), fullPage: true });
+  await account.click();
+  await page.locator('#autodl-connection').screenshot({ path: path.join(root, 'docs', 'autodl-login.png') });
+  await page.locator('#close-account').click();
+
+  const mobile = await browser.newContext({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true, serviceWorkers: 'block' });
+  await mobile.route('**/*', localOnly);
+  const phone = await mobile.newPage();
+  phone.on('pageerror', error => errors.push(error.message));
+  await phone.goto(base);
+  await phone.waitForFunction(() => document.querySelector('#connection').textContent === '已连接');
+  await phone.screenshot({ path: path.join(root, 'docs', 'dashboard-mobile.png'), fullPage: true });
+  await phone.locator('#open-account').tap();
+  const mobileDrawer = phone.getByRole('dialog', { name: 'AutoDL 账户', exact: true });
+  await mobileDrawer.waitFor();
+  assert.ok((await phone.locator('#close-account').boundingBox()).height >= 44);
+  await phone.locator('#autodl-connection').screenshot({ path: path.join(root, 'docs', 'autodl-login-mobile.png') });
+  await phone.locator('#close-account').tap();
+  await mobileDrawer.waitFor({ state: 'hidden' });
+  const queueTab = phone.locator('[data-view=task-queue]');
+  await queueTab.tap();
+  assert.equal(await queueTab.getAttribute('aria-current'), 'page');
+  await phone.locator('#task-queue').waitFor();
+  await phone.locator('#dashboard').waitFor({ state: 'hidden' });
+  await mobile.close();
   assert.deepEqual(errors, []); assert.deepEqual(blocked, []);
-  console.log('登录页面回归通过：未打开/待检查/未登录/人工验证/无法确认/网络错误/可用/失效、重复点击防护、真实任务前置检查、空实例列表与隐藏登录DOM、人工验证与合成输入保留、36组响应式布局。所有会话及任务为合成数据，无AutoDL、模型或外部通知请求。');
+  console.log('登录页面回归通过：未打开/待检查/未登录/人工验证/无法确认/网络错误/可用/失效、重复点击防护、真实任务前置检查、空实例列表与隐藏登录DOM、人工验证与合成输入保留、账户面板键盘和触屏操作、45组响应式布局。所有会话及任务为合成数据，无AutoDL、模型或外部通知请求。');
 } finally {
   releaseCheck?.resolve?.();
   await browser?.close(); await app?.close();

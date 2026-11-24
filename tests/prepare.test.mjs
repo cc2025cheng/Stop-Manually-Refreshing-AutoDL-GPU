@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { AutoDLBrowserAdapter } from '../src/adapters/autodl.mjs';
+import { previewPricing } from '../src/pricing.mjs';
 import { testConfig } from './fixtures/config.mjs';
 // 提交前准备的编排：所有页面动作均为内存替身，只记录调用顺序，不启动浏览器、不访问 AutoDL。
 const host = { id: 'synthetic-host', number: '922机', region: '北京B区', gpuModel: 'RTX 4090', available: 2, total: 8,
@@ -19,7 +20,7 @@ function prepareAdapter({ mode = 'create', baseline = [], sourceRow = null } = {
   const record = name => async (...args) => { calls.push(name); return args; };
   Object.assign(adapter, { goto: record('goto'), openClone: async () => { calls.push('openClone'); return source; }, radio: record('radio'),
     checkGpuCountKept: record('checkGpuCountKept'),
-    selectModel: record('selectModel'), locateHost: record('locateHost'), checkbox: record('checkbox'), settle: record('settle'),
+    selectModel: record('selectModel'), readHosts: async () => [host], locateHost: record('locateHost'), checkbox: record('checkbox'), settle: record('settle'),
     selectImage: async () => { calls.push('selectImage'); return config.imagePath.join(' / '); },
     scanHosts: async (region, { untilId }) => { calls.push('scanHosts'); return { hosts: untilId === host.id ? [host] : [], pages: 1, exhausted: true, stalled: false, found: true }; },
     startBaseline: async () => { calls.push('baseline:start'); return { navigatedAt: Date.now(), collect: async () => { calls.push('baseline:collect'); return [...baseline, ...(sourceRow ? [sourceRow] : [])]; }, close: async () => { calls.push('baseline:close'); } }; } });
@@ -28,6 +29,29 @@ function prepareAdapter({ mode = 'create', baseline = [], sourceRow = null } = {
 }
 const probed = (adapter, task, extra = {}) => { adapter.probed = { taskId: task.id, region: '北京B区', page: adapter.page, url: adapter.page.url(), at: Date.now(), ...extra }; };
 
+test('官网创建按钮禁用时可预览完整费用，实际准备仍被拦截', async () => {
+  const { adapter, task, page } = prepareAdapter();
+  let clicks = 0;
+  page.getByRole = () => ({
+    count: async () => 1,
+    isEnabled: async () => false,
+    click: async () => { clicks++; },
+  });
+  adapter.probe = async priceTask => {
+    probed(adapter, priceTask);
+    return { hosts: [host], source: null };
+  };
+
+  const config = { ...task.config, action: 'observe', paidConsent: false };
+  const preview = await previewPricing(adapter, config);
+  assert.equal(preview.quote.hourly, 2.18);
+  assert.equal(preview.quote.storageDaily, 0);
+  assert.equal(adapter.prepared, null);
+
+  await assert.rejects(() => adapter.prepare(task, host, null), { code: 'SUBMIT_DISABLED' });
+  assert.equal(adapter.prepared, null);
+  assert.equal(clicks, 0);
+});
 test('探测命中后同一轮复用当前表单：不重新打开页面，实例基线并行读取后才生成报价', async () => {
   const { adapter, task, calls } = prepareAdapter({ baseline: [{ id: 'synthetic-existing01' }] });
   probed(adapter, task);

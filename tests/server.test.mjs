@@ -9,7 +9,7 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { createApplication, ROOT, resolveRuntimeDir, inspectRunningBackend, describeRunningBackend, stopRunningBackend, lockReleased } from '../src/server.mjs';
-import { normalizeConfig } from '../src/config.mjs';
+import { normalizeConfig, REGIONS } from '../src/config.mjs';
 import { SyntheticAdapter } from './fixtures/synthetic-adapter.mjs';
 import { seedGpuCatalog } from './fixtures/gpu-catalog.mjs';
 import { gate } from './helpers.mjs';
@@ -644,4 +644,108 @@ test('首选镜像分支缺少兼容 CUDA 时，遍历其他符合条件的官�
   assert.deepEqual(reads, [...menus.keys()]);
   assert.deepEqual(plan.levels.map(level => level.label), plan.path);
   assert.equal(f.app.store.tasks().length, 0);
+});
+
+test('GPU 单价按首选地区先同步，分区落盘，部分失败保留旧价和时间，重启仍可读取', async t => {
+  const f = await localApp(t);
+  const endpoint = '/api/pricing/unit-prices';
+  const preferred = { preferredRegions: ['西北B区'] };
+  const firstAt = 1767000000000;
+  const makesPrice = (region, checkedAt, unit) => ({ region, checkedAt, models: [{ model: 'RTX 4090', min: unit, max: unit }] });
+  const { autodl } = f.app.adapters;
+  autodl.gpuUnitPrices = async (regions, { runStep, onRegion }) => {
+    assert.deepEqual(regions, ['西北B区', ...REGIONS.filter(region => region !== '西北B区')]);
+    for (const region of regions) {
+      const row = await runStep(() => {
+        assert.equal(f.app.engine.busy, true);
+        return makesPrice(region, firstAt, 2);
+      });
+      assert.equal(f.app.engine.busy, false);
+      onRegion(row);
+    }
+  };
+  assert.equal((await f.request(endpoint, preferred)).status, 200);
+  const firstDone = gate(), finish = gate();
+  autodl.gpuUnitPrices = async (regions, { runStep, onRegion }) => {
+    onRegion(await runStep(() => makesPrice(regions[0], firstAt + 1000, 2.5)));
+    firstDone.resolve();
+    await finish.promise;
+    for (const region of regions.slice(1)) onRegion(await runStep(() => ({ region, error: '合成地区暂不可读' })));
+  };
+  const refreshing = f.request(endpoint, preferred);
+  let refreshed;
+  try {
+    await Promise.race([firstDone.promise, refreshing.then(() => assert.fail('同步在报告进度前已经结束'))]);
+    const during = await (await f.request('/api/state')).json();
+    assert.deepEqual(during.gpuPriceSync, { done: 1, total: REGIONS.length, region: '北京B区' });
+    assert.equal(during.gpuUnitPrices.regions.find(row => row.region === '西北B区').models[0].min, 2.5);
+    const duplicate = await f.request(endpoint, preferred);
+    assert.equal(duplicate.status, 409);
+    assert.equal((await duplicate.json()).error, 'BUSY');
+  } finally {
+    finish.resolve();
+    refreshed = await refreshing;
+  }
+  const data = await refreshed.json();
+  assert.equal(refreshed.status, 200, JSON.stringify(data));
+  assert.deepEqual(data.updated, ['西北B区']);
+  assert.equal(data.failed.length, REGIONS.length - 1);
+  assert.ok(data.elapsedMs >= 0);
+  assert.equal(data.cache.regions.find(row => row.region === '北京B区').checkedAt, firstAt);
+  assert.equal(data.cache.regions.find(row => row.region === '北京B区').models[0].min, 2);
+  assert.equal((await (await f.request('/api/state')).json()).gpuPriceSync, null);
+  await f.app.close();
+  const reopened = createApplication({ runtimeDir: f.dir, adapters: { autodl }, startEngine: false, secretProtector: testSecretProtector() });
+  try {
+    await new Promise((resolve, reject) => { reopened.server.once('error', reject); reopened.server.listen(0, '127.0.0.1', resolve); });
+    const base = `http://127.0.0.1:${reopened.server.address().port}`;
+    const snapshot = await (await fetch(base + '/api/state', { headers: { 'X-Local-Token': reopened.token } })).json();
+    assert.deepEqual(snapshot.gpuUnitPrices, data.cache);
+    assert.equal(snapshot.gpuPriceSync, null);
+  } finally {
+    await reopened.close();
+  }
+});
+
+test('只有列表单价的缓存不能通过余额预检，缓存同步遵守本地令牌和登录检查', async t => {
+  const f = await localApp(t);
+  const endpoint = '/api/pricing/unit-prices';
+  const { autodl } = f.app.adapters;
+  const ready = autodl.sessionStatus;
+  let called = 0;
+  autodl.gpuUnitPrices = async (regions, { runStep, onRegion }) => {
+    called++;
+    onRegion(await runStep(() => ({ region: regions[0], checkedAt: Date.now(), models: [{ model: 'RTX 4090', min: 1, max: 2 }] })));
+  };
+  assert.equal((await fetch(f.base + endpoint, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' })).status, 403);
+  assert.equal((await f.request(endpoint, { preferredRegions: ['合成未知地区'] })).status, 400);
+  autodl.sessionStatus = () => ({ state: 'expired', browserOpen: true });
+  const unavailable = await f.request(endpoint, {});
+  assert.equal((await unavailable.json()).error, 'LOGIN_CHECK_REQUIRED');
+  assert.equal(called, 0);
+  autodl.sessionStatus = ready;
+  assert.equal((await f.request(endpoint, {})).status, 200);
+  const preflight = await f.request('/api/wallet/preflight', configInput({ pricePolicy: 'official' }));
+  assert.equal(preflight.status, 409);
+  assert.equal((await preflight.json()).error, 'PRICE_REQUIRED');
+});
+
+test('GPU 单价同步发现会话切换后结束，先前完成的地区仍然可用', async t => {
+  const f = await localApp(t);
+  const { autodl } = f.app.adapters;
+  let readySince = 1;
+  autodl.sessionStatus = () => ({ state: 'ready', browserOpen: true, readySince });
+  autodl.gpuUnitPrices = async (regions, { runStep, onRegion }) => {
+    onRegion(await runStep(() => ({ region: regions[0], checkedAt: Date.now(), models: [{ model: 'RTX 4090', min: 1, max: 2 }] })));
+    readySince++;
+    await runStep(() => assert.fail('会话切换后不应读取下一地区'));
+  };
+  const response = await f.request('/api/pricing/unit-prices', { preferredRegions: ['重庆A区'] });
+  const data = await response.json();
+  assert.equal(response.status, 200, JSON.stringify(data));
+  assert.deepEqual(data.updated, ['重庆A区']);
+  assert.deepEqual(data.failed, []);
+  assert.match(data.interrupted, /会话已切换/);
+  assert.deepEqual(data.cache.regions.map(row => row.region), ['重庆A区']);
+  assert.equal(f.app.engine.busy, false);
 });

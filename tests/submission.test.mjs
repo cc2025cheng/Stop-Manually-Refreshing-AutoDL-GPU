@@ -23,7 +23,7 @@ function submission({mode = 'create', extraDiskGB = 0, gpuModel = 'RTX 4090', co
   adapter.clickOutcomeMs = 300; adapter.clickLoadingMs = 600; adapter.clickPollMs = 10; adapter.rejectGraceMs = 30; adapter.rejectRecheckMs = 10;
   adapter.checkPage = async () => {};
   adapter.revalidateSource = async () => ({id:config.sourceId,region:config.regions[0],gpuModel,gpuCount:1,stopped:true});
-  adapter.radioLabel = name => ({count:async () => 1,locator:() => ({isChecked:async () => view.checked.get(name) ?? true,isEnabled:async () => true})});
+  adapter.radioLabel = name => ({count:async () => 1,locator:() => ({isChecked:async () => view.checked.get(name) ?? true, isEnabled:async () => true, evaluateAll:async () => view.checked.get(name) ?? true})});
   adapter.readHosts = async () => [host];
   adapter.scanInstances = async () => [{id:'synthetic-newtarget',region:'北京B区',gpuModel,gpuCount:1,hostNumber:'922机'}];
   // 平台拒绝后的二次核对只读合成实例列表。

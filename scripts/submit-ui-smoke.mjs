@@ -4,9 +4,14 @@ import os from 'node:os';
 import path from 'node:path';
 import { chromium } from 'playwright';
 import { AutoDLBrowserAdapter } from '../src/adapters/autodl.mjs';
+import { createApplication } from '../src/server.mjs';
+import { seedGpuCatalog } from '../tests/fixtures/gpu-catalog.mjs';
+import { selectSyntheticImage, syntheticImageOptions } from '../tests/fixtures/images.mjs';
+import { cloneDialogHtml } from '../tests/fixtures/clone-dialog.mjs';
+import { stockChangedMessage, submitFormHtml, submitImage, submitListHtml, submitSource, submitTarget, submitHostId } from '../tests/fixtures/submit-flow.mjs';
 
 // 真实浏览器中的合成页面：所有请求由本脚本拦截并返回本地夹具，域名解析全部禁用，不会访问 AutoDL 或任何网站。
-// 只验证并行实例基线标签页与点击结果判断，不登录、不租卡、不点击任何真实按钮。
+// 验证并行实例基线、点击结果，以及新建和克隆的任务状态。所有点击仅在合成表单上进行。
 const blocked = [], errors = [];
 let listMode = 'ready';
 const rows = [[['synthetic01-abc123', '922机'], ['synthetic02-abc123', '923机']], [['synthetic03-abc123', '924机']]];
@@ -33,6 +38,8 @@ const createPage = '<!doctype html><meta charset="utf-8"><body><div id="old" cla
   + 'if(["network","network-overlap"].includes(mode))add("el-message el-message--error","创建失败：请求超时，结果待确认");'
   + 'if(mode==="toast")add("el-message el-message--error","<p class=\\"el-message__content\\">GPU资源不足，请稍后再试</p>");'
   + 'if(mode==="notify"||mode==="stale-repeat")add("el-notification right",notify);'
+  + 'if(["stock-changed","stock-timeout"].includes(mode))add("el-notification right","<h2>错误</h2><div class=\\"el-notification__content\\"><p>GPU库存发生变更，请刷新后重新选择</p></div>");'
+  + 'if(mode==="stock-timeout")add("el-message el-message--error","请求超时，结果待确认");'
   + 'if(mode==="info")setTimeout(()=>{const n=document.createElement("div");n.className="el-notification right";n.innerHTML="<div class=\\"el-notification__group\\"><h2 class=\\"el-notification__title\\">提示</h2><div class=\\"el-notification__content\\"><p>实例创建中</p></div></div>";document.body.append(n);setTimeout(()=>{location.href="/console/instance/list";},150);},50);'
   + 'if(mode==="dialog")add("el-message-box__wrapper","<div class=\\"el-message-box\\"><span>提示</span><p>是否继续？</p><button>确定</button></div>");'
   // 不是 Element 组件的浮层提示（自定义类名、fixed 定位），只靠新加入的元素和明确失败文字识别。
@@ -42,9 +49,270 @@ const createPage = '<!doctype html><meta charset="utf-8"><body><div id="old" cla
   + 'if(mode==="loading")document.getElementById("submit").classList.add("is-loading");};</script></body>';
 const candidates = [process.env.AI_TEST_BROWSER, chromium.executablePath(), 'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
   'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe'].filter(Boolean);
+async function startSyntheticTask(context, base, label, mode, copyDataDisk) {
+  const page = await context.newPage();
+  await page.goto(base);
+  await page.waitForFunction(() => document.querySelector('#connection').textContent === '已连接');
+  const field = name => page.locator(`#task-form [name="${name}"]`);
+  const region = name => field('region').filter({ visible: true }).and(page.locator(`input[value="${name}"]`));
+  if (mode === 'clone') {
+    await page.locator('[data-mode="clone"]').click();
+    await page.locator('#refresh-sources').click();
+    await field('sourceId').locator(`option[value="${submitSource.id}"]`).waitFor({ state: 'attached' });
+    await field('sourceId').selectOption(submitSource.id);
+    assert.equal(await field('gpuModel').inputValue(), submitSource.gpuModel, label);
+    assert.equal(await field('gpuCount').inputValue(), String(submitSource.gpuCount), label);
+    assert.equal(await region(submitSource.region).isChecked(), true, label);
+    assert.equal(await region(submitSource.region).isDisabled(), true, label);
+    await field('copyDataDisk').setChecked(copyDataDisk);
+  } else {
+    await region(submitTarget.region).check();
+    await region('北京B区').uncheck();
+    await selectSyntheticImage(page, submitImage);
+  }
+  await field('gpuModel').selectOption(submitTarget.gpuModel);
+  await field('gpuCount').selectOption(String(submitTarget.gpuCount));
+  await field('balanceGuard').uncheck();
+  await field('action').selectOption('execute');
+  const taskResponse = page.waitForResponse(response => new URL(response.url()).pathname === '/api/tasks' && response.request().method() === 'POST');
+  await page.locator('#submit-task').click();
+  const response = await taskResponse;
+  const { task, message } = await response.json();
+  assert.equal(response.status(), 201, `${label}: ${message ?? ''}`);
+  const payload = response.request().postDataJSON();
+  for (const value of [payload, task.config]) {
+    assert.equal(value.mode, mode, label);
+    assert.equal(value.action, 'execute', label);
+    assert.equal(value.paidConsent, true, label);
+    assert.deepEqual(value.regions, [submitTarget.region], label);
+    assert.equal(value.gpuModel, submitTarget.gpuModel, label);
+    assert.equal(Number(value.gpuCount), submitTarget.gpuCount, label);
+    if (mode === 'create') assert.deepEqual(value.imagePath, submitImage, label);
+    else {
+      assert.equal(value.sourceId, submitSource.id, label);
+      assert.equal(value.copyDataDisk, copyDataDisk, label);
+    }
+  }
+  await page.waitForFunction(() => document.querySelector('#toast').textContent.includes('任务已建立'));
+  await page.locator('[data-view="task-queue"]').click();
+  return { page, id: task.id };
+}
+
+async function verifySubmitFlow(browser, runtime, mode, scenario, { copyDataDisk = mode === 'clone' } = {}) {
+  const label = `${mode}/${scenario}/${copyDataDisk ? 'with-data' : 'system-only'}`;
+  const runtimeDir = fs.mkdtempSync(path.join(runtime, 'flow-'));
+  const context = await browser.newContext({ serviceWorkers: 'block' });
+  const ui = await browser.newContext({ serviceWorkers: 'block' });
+  let app, clicked = 0, formLoads = 0, postClickListReads = 0, forbiddenCalls = 0;
+  let copying = copyDataDisk, stockRestored = false;
+  const getSavedTask = () => JSON.parse(fs.readFileSync(app.store.file, 'utf8')).tasks[0];
+  const clickChecks = [];
+  const forbidden = async () => { forbiddenCalls++; throw Error('提交回归禁止真实网络请求'); };
+  try {
+    await context.exposeFunction('recordSyntheticSubmit', form => {
+      clicked++;
+      // 捕获 DOM 点击当刻的磁盘记录，浏览器事件处理完后再统一断言。
+      clickChecks.push({ form, saved: getSavedTask() });
+    });
+    await context.route('**/*', route => {
+      const url = new URL(route.request().url());
+      const html = body => route.fulfill({ contentType: 'text/html; charset=utf-8', body });
+      if (url.origin === 'https://www.autodl.com') {
+        if (url.pathname === (mode === 'create' ? '/create' : '/cloneInstance')) {
+          formLoads++;
+          const formScenario = formLoads === 1 ? scenario : stockRestored ? 'accept' : 'no-stock';
+          return html(submitFormHtml(mode, formScenario));
+        }
+        if (url.pathname === '/console/instance/list') {
+          if (mode === 'clone' && !clicked) {
+            return html(cloneDialogHtml(submitSource, { regionSlug: 'synthetic-region' }).replace('<body>', '<body><h2>容器实例</h2>'));
+          }
+          if (clicked) postClickListReads++;
+          const accepted = scenario === 'accept' || stockRestored;
+          const lateTarget = ['accept-late', 'reject-extra', 'uncertain-late'].includes(scenario) && postClickListReads >= 2;
+          const target = clicked > 0 && (accepted || lateTarget);
+          return html(submitListHtml({ target, copying, copyComplete: copyDataDisk && !copying }));
+        }
+        if (url.pathname === '/favicon.ico') return route.fulfill({ status: 204, body: '' });
+      }
+      blocked.push(`${label}: ${url.href}`);
+      return route.abort();
+    });
+    for (const isolated of [context, ui]) {
+      isolated.on('page', page => page.on('pageerror', error => errors.push(`${label}: ${error.message}`)));
+    }
+    const page = await context.newPage();
+    page.setDefaultTimeout(2000);
+    const adapter = new AutoDLBrowserAdapter(runtimeDir);
+    Object.assign(adapter, { context, page, clickOutcomeMs: 900, clickPollMs: 50, rejectGraceMs: 300, rejectRecheckMs: 120,
+      imageOptions: syntheticImageOptions });
+    adapter.setSession('ready', { checked: true });
+    if (scenario === 'before-count-disabled') {
+      const prepare = adapter.prepare.bind(adapter);
+      adapter.prepare = async (...args) => {
+        if (!stockRestored) {
+          await page.locator('#host-row').evaluate((row, gpuCount) => {
+            row.querySelector('#stock').textContent = '0 / 8';
+            document.querySelector('input[name=count][value="' + gpuCount + '"]').disabled = true;
+          }, submitTarget.gpuCount);
+        }
+        return prepare(...args);
+      };
+    }
+    const disableSubmitForStock = () => page.locator('#submit').evaluate(button => {
+      button.disabled = true;
+      document.getElementById('stock').textContent = '0 / 8';
+    });
+    if (scenario === 'before-prepare-button-disabled') {
+      const readHost = adapter.requireAvailableHost.bind(adapter);
+      adapter.requireAvailableHost = async (...args) => {
+        const host = await readHost(...args);
+        if (!stockRestored) await disableSubmitForStock();
+        return host;
+      };
+    }
+    if (scenario === 'before-submit-missing') {
+      const submit = adapter.submit.bind(adapter);
+      adapter.submit = async (...args) => {
+        assert.equal(getSavedTask().operation?.stage, 'intent', label);
+        await page.locator('#host-row').evaluate(row => row.remove());
+        return submit(...args);
+      };
+    }
+    if (scenario === 'before-submit-button-disabled') {
+      const markSignals = adapter.markClickSignals.bind(adapter);
+      adapter.markClickSignals = async () => {
+        const result = await markSignals();
+        assert.equal(getSavedTask().operation?.stage, 'intent', label);
+        if (!stockRestored) await disableSubmitForStock();
+        return result;
+      };
+    }
+    app = createApplication({ runtimeDir, startEngine: false, adapters: { autodl: adapter },
+      aiOptions: { fetchImpl: forbidden }, walletOptions: { fetchImpl: forbidden }, notifierOptions: { fetchImpl: forbidden } });
+    seedGpuCatalog(app.store, { checkedAt: Date.now(), regions: [{ region: submitTarget.region, models: [
+      { model: submitSource.gpuModel, available: 0, total: 8, disabled: false },
+      { model: submitTarget.gpuModel, available: submitTarget.gpuCount, total: 8, disabled: false },
+    ] }] });
+    await new Promise(resolve => app.server.listen(0, '127.0.0.1', resolve));
+    const base = `http://127.0.0.1:${app.server.address().port}`;
+    await ui.route('**/*', route => {
+      if (new URL(route.request().url()).origin === base) return route.continue();
+      blocked.push(`${label}: ${route.request().url()}`);
+      return route.abort();
+    });
+    const { page: dashboard, id } = await startSyntheticTask(ui, base, label, mode, copyDataDisk);
+    const task = app.store.get(id), { engine, store } = app;
+    assert.deepEqual(getSavedTask().config, task.config, label);
+    const observed = () => `${label}: ${task.logs.map(log => log.message).join(' | ')}`;
+    let clockOffset = 0;
+    const clock = () => Date.now() + clockOffset;
+    engine.clock = store.clock = clock;
+    engine.random = () => 0;
+    const tickDue = async () => { clockOffset += Math.max(0, task.nextCheckAt - clock() + 1); await engine.tick(); };
+    const listState = state => dashboard.locator('#tasks .task-card').filter({ has: dashboard.locator(`[data-detail="${id}"]`) })
+      .getByText(state, { exact: true }).waitFor({ state: 'visible' });
+    const verifyCompleted = async ({ delayedInstance = false } = {}) => {
+      assert.equal(task.operation?.stage, 'accepted', observed());
+      assert.equal(task.operation?.receipt?.instanceId, delayedInstance ? null : submitTarget.id, label);
+      if (copyDataDisk || delayedInstance) {
+        assert.equal(task.state, 'verifying', observed());
+        await listState('验证实例与数据');
+      }
+      if (copyDataDisk) {
+        await tickDue();
+        assert.equal(task.state, 'verifying', observed());
+        assert.match(task.lastProgress, /复制中/);
+        copying = false;
+      }
+      if (task.state === 'verifying') await tickDue();
+      assert.equal(task.state, 'completed', observed());
+      assert.equal(task.result?.id, submitTarget.id, label);
+      assert.equal(task.result?.gpuVerified, true, label);
+      assert.equal(clicked, 1, label);
+      await listState('已完成');
+    };
+    await engine.tick();
+    if (scenario.startsWith('before')) {
+      assert.equal(task.state, 'watching', observed());
+      assert.equal(getSavedTask().operation, null, label);
+      assert.equal(task.raceLosses, 1, label);
+      await tickDue();
+      assert.equal(formLoads, 2, label);
+      assert.equal(task.state, 'watching', observed());
+      assert.equal(clicked, 0, label);
+      await listState('监测库存');
+      if (['before-count-disabled', 'before-prepare-button-disabled', 'before-submit-button-disabled'].includes(scenario)) {
+        stockRestored = true;
+        await tickDue();
+        assert.equal(formLoads, 3, label);
+        await verifyCompleted();
+      }
+    } else if (scenario.startsWith('accept')) {
+      await verifyCompleted({ delayedInstance: scenario === 'accept-late' });
+    } else if (scenario === 'reject') {
+      assert.equal(task.state, 'watching', observed());
+      assert.equal(task.operation, null, label);
+      assert.equal(task.raceLosses, 1, label);
+      assert.equal(postClickListReads, 2, label);
+      assert.match(task.submitRejections[0].message, new RegExp(stockChangedMessage));
+      await tickDue();
+      assert.equal(formLoads, 2, label);
+      assert.equal(task.state, 'watching', observed());
+      assert.equal(clicked, 1, label);
+      await listState('监测库存');
+    } else {
+      assert.equal(task.state, 'verifying', observed());
+      assert.equal(getSavedTask().operation?.stage, 'click_started', label);
+      assert.equal(task.operation.noAutoBind === true, scenario === 'reject-extra', label);
+      assert.equal(postClickListReads, scenario === 'reject-extra' ? 2 : 0, label);
+      // 任务调度用测试时钟，适配器读实际时钟。为临时记录模拟等待满两分钟。
+      store.patch(task, { operation: { ...task.operation, clickedAt: Date.now() - 2 * 60000 - 1000 } });
+      await tickDue();
+      if (scenario === 'uncertain-late') {
+        assert.equal(task.operation.receipt?.instanceId, submitTarget.id, observed());
+        if (copyDataDisk) { copying = false; await tickDue(); }
+        assert.equal(task.state, 'completed', observed());
+        await listState('已完成');
+      } else {
+        assert.equal(task.state, 'reconciling', observed());
+        assert.equal(task.operation.receipt?.instanceId, undefined, label);
+        await tickDue();
+        assert.equal(getSavedTask().operation?.stage, 'click_started', label);
+        await listState('等待绑定核对');
+      }
+      assert.equal(formLoads, 1, label);
+      assert.equal(clicked, 1, label);
+    }
+    for (const { form, saved } of clickChecks) {
+      assert.equal(saved.operation?.stage, 'click_started', label);
+      assert.deepEqual(saved.operation.baselineIds, [submitSource.id], label);
+      const quote = saved.operation.quote;
+      assert.deepEqual([quote.host.region, quote.host.gpuModel, quote.gpuCount], [submitTarget.region, submitTarget.gpuModel, submitTarget.gpuCount], label);
+      assert.deepEqual([form.region, form.models, form.count, form.host], [submitTarget.region, [submitTarget.gpuModel], submitTarget.gpuCount, submitHostId], label);
+      if (mode === 'create') assert.equal(form.image, submitImage.join(' / '), label);
+      else {
+        const url = new URL(form.href);
+        assert.equal(url.searchParams.get('id'), submitSource.id, label);
+        assert.equal(url.searchParams.get('copy_data_disk'), copyDataDisk ? '1' : '', label);
+        assert.equal(form.image, null, label);
+        assert.equal(quote.copyDataDisk, copyDataDisk, label);
+        assert.equal(quote.extraDiskGB, copyDataDisk ? 100 : 0, label);
+        assert.equal(form.disk, quote.extraDiskGB, label);
+      }
+    }
+    assert.equal(forbiddenCalls, 0, label);
+    console.log('新建与克隆流程回归通过：' + label);
+  } finally {
+    await ui.close();
+    await app?.close();
+    await context.close();
+  }
+}
+
 const executablePath = candidates.find(candidate => fs.existsSync(candidate));
 if (!executablePath) throw Error('未找到浏览器，请安装 Playwright Chromium 或用 AI_TEST_BROWSER 指定测试浏览器');
-const browser = await chromium.launch({ executablePath, headless: true, args: ['--host-resolver-rules=MAP * ~NOTFOUND'] });
+const browser = await chromium.launch({ executablePath, headless: true, args: ['--no-proxy-server', '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1'] });
 try {
   const context = await browser.newContext();
   await context.route('**/*', route => {
@@ -80,7 +348,7 @@ try {
   // 点击结果：跳回实例列表、新出现报错、AutoDL“已租满”通知、新弹窗、点击前已存在的旧报错、同一句通知再次弹出、中性提示后跳转。
   const outcomes = {};
   const readSignals = adapter.clickSignals.bind(adapter);
-  for (const mode of ['accept', 'toast', 'notify', 'dialog', 'stale', 'stale-repeat', 'info', 'custom', 'formerror', 'loading', 'progress-overlap', 'progress-grace', 'detail', 'network', 'network-overlap']) {
+  for (const mode of ['accept', 'toast', 'notify', 'dialog', 'stale', 'stale-repeat', 'info', 'custom', 'formerror', 'loading', 'progress-overlap', 'progress-grace', 'detail', 'network', 'network-overlap', 'stock-changed', 'stock-timeout']) {
     await main.goto('https://www.autodl.com/create?mode=' + mode);
     const formUrl = main.url();
     await adapter.markClickSignals();
@@ -107,6 +375,9 @@ try {
   assert.deepEqual(outcomes.accept, { kind: 'accepted' });
   assert.deepEqual(outcomes.toast, { kind: 'rejected', message: 'GPU资源不足，请稍后再试' });
   assert.deepEqual(outcomes.notify, { kind: 'rejected', message: '该主机已租满，请更换主机重新创建实例' });
+  assert.deepEqual(outcomes['stock-changed'], { kind: 'rejected', message: 'GPU库存发生变更，请刷新后重新选择' });
+  assert.equal(outcomes['stock-timeout'].kind, 'unknown');
+  assert.equal(outcomes['stock-timeout'].uncertain, true);
   assert.equal(outcomes.dialog.kind, 'dialog'); assert.match(outcomes.dialog.message, /是否继续/);
   assert.equal(outcomes.stale.kind, 'unknown'); assert.equal(outcomes.stale.busy, false); assert.deepEqual(outcomes.stale.others, []);
   assert.deepEqual(outcomes['stale-repeat'], { kind: 'rejected', message: '该主机已租满，请更换主机重新创建实例' });
@@ -129,6 +400,24 @@ try {
   assert.equal((await adapter.submitButton({ race: false }).catch(error => error)).code, 'SUBMIT_DOM');
   await main.goto('https://www.autodl.com/create?mode=accept');
   assert.equal(await (await adapter.submitButton()).count(), 1);
+  const runtime = fs.mkdtempSync(path.join(os.tmpdir(), 'autodl-submit-flow-'));
+  const modes = ['create', 'clone'];
+  const scenarios = ['accept', 'accept-late', 'before', 'before-missing', 'before-count-disabled', 'before-prepare-button-disabled',
+    'before-submit-missing', 'before-submit-button-disabled', 'reject', 'uncertain', 'uncertain-late', 'reject-extra'];
+  try {
+    for (const mode of modes) {
+      for (const scenario of scenarios) {
+        await verifySubmitFlow(browser, runtime, mode, scenario);
+      }
+    }
+    await verifySubmitFlow(browser, runtime, 'clone', 'accept', { copyDataDisk: false });
+  } finally {
+    const tempRoot = fs.realpathSync(os.tmpdir());
+    const tempRun = fs.realpathSync(runtime);
+    assert.equal(path.dirname(tempRun).toLowerCase(), tempRoot.toLowerCase());
+    assert.match(path.basename(tempRun), /^autodl-submit-flow-[a-z\d]+$/i);
+    fs.rmSync(tempRun, { recursive: true, force: true });
+  }
   assert.deepEqual(blocked, []); assert.deepEqual(errors, []);
-  console.log('提交页面回归通过，覆盖并行实例基线、登录状态、十五种点击结果和创建按钮缺失。点击结果包括处理中与报错并存、短暂处理中、实例子页、请求超时及超时与库存报错并存。合成页面已禁用域名解析。');
+  console.log(`提交页面回归通过，覆盖并行实例基线、登录状态、17 种点击结果、创建按钮缺失和 ${modes.length * scenarios.length + 1} 组从网页启动的新建与克隆任务流程。点击结果包括处理中与报错并存、短暂处理中、实例子页、请求超时及超时与库存报错并存。合成页面已禁用域名解析。`);
 } finally { await browser.close(); }

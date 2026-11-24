@@ -26,6 +26,7 @@ function fixture({ url = LIST, signals = {}, status = 200, failure = false } = {
   Object.assign(main, {
     isClosed: () => mainClosed,
     url: () => 'https://www.autodl.com/create',
+    evaluate: async () => ({}),
     goto: async () => { throw Error('must not navigate the user task page'); },
     bringToFront: async () => events.push(['main-front']),
     setDefaultTimeout: () => {}, setDefaultNavigationTimeout: () => {},
@@ -83,6 +84,7 @@ test('独立核验标签页确认会话并复用，完全不刷新任务表单�
 test('核验页已被用于其他表单时创建新的核验页，不刷新用户表单', async () => {
   const f = fixture();
   f.a.sessionPage = { isClosed: () => false, url: () => 'https://www.autodl.com/create',
+    evaluate: async () => ({}),
     goto: async () => { throw Error('must not navigate the existing form tab'); } };
   await f.a.checkLogin();
   assert.equal(f.events.filter(event => event[0] === 'new-page').length, 1);
@@ -238,6 +240,33 @@ test('现有核验页的登录与验证交互均不会被重复检查重置', as
     assert.deepEqual(f.events, [['front'], ['front']]);
     assert.equal(f.a.sessionPage, f.tab);
   }
+});
+
+test('已有核验标签页时，仍保留主标签页上出现的图片验证失败及登录流程', async () => {
+  const f = fixture();
+  f.a.sessionPage = f.tab;
+  f.main.url = () => 'https://www.autodl.com/';
+  f.main.evaluate = async () => ({ loginForm: true, imageVerificationFailed: true });
+  for (let i = 0; i < 2; i++) {
+    const result = await f.a.checkLogin();
+    assert.equal(result.session.state, 'human_required');
+    assert.match(result.message, /图片验证失败.*重新验证/);
+    await f.a.login();
+  }
+  assert.deepEqual(f.events, Array.from({ length: 4 }, () => ['main-front']));
+  f.main.evaluate = async () => ({ loginForm: true });
+  assert.equal((await f.a.checkLogin()).session.state, 'login_required');
+  f.main.evaluate = async () => ({});
+  assert.equal((await f.a.checkLogin()).session.state, 'ready');
+  assert.deepEqual(f.events.filter(event => event[0] === 'goto'), [['goto', LIST]]);
+  assert.equal(f.events.some(event => event[0] === 'new-page'), false);
+});
+
+test('非登录路径的独立核验标签页上有内嵌登录表单时保留该页', async () => {
+  const f = fixture({ url: 'https://www.autodl.com/', signals: { loginForm: true } });
+  f.a.sessionPage = f.tab;
+  assert.equal((await f.a.checkLogin()).session.state, 'login_required');
+  assert.deepEqual(f.events, [['front']]);
 });
 
 test('保留的人工验证完成后恢复独立核验，读不到页面时不导航重置交互', async () => {

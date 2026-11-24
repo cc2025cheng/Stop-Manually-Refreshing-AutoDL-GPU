@@ -10,6 +10,7 @@ import { SyntheticAdapter } from '../tests/fixtures/synthetic-adapter.mjs';
 import { seedGpuCatalog } from '../tests/fixtures/gpu-catalog.mjs';
 import { SYNTHETIC_IMAGES, syntheticImageOptions, selectSyntheticImage } from '../tests/fixtures/images.mjs';
 import { AppError } from '../src/errors.mjs';
+import { Store } from '../src/store.mjs';
 import { summarizePrivateImages } from '../src/adapters/autodl-images.mjs';
 import { createImagePage, consoleImagePage, DEFAULT_CREATE_CONFIG, DEFAULT_CONSOLE_CONFIG } from '../tests/fixtures/custom-image-pages.mjs';
 
@@ -28,7 +29,7 @@ const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'autodl-images-ui-isolated-'))
 const errors = [], blocked = [], requests = [], ids = ['#image-framework','#image-version','#image-python','#image-cuda'];
 const source = {id:'syntheticimage-source',region:'北京B区',gpuModel:'RTX 4090',gpuCount:1,stopped:true,running:false};
 let app, browser, ready = true, responseMode = 'normal', forbiddenCalls = 0, releaseRead, customMode = 'normal', releaseCustom;
-const customRequests = [];
+const customRequests = [], manualPriceRequests = [];
 const forbidden = async () => { forbiddenCalls++; throw Error('镜像回归禁止真实操作'); };
 const fixture = '<!doctype html><meta charset="utf-8"><style>[hidden]{display:none!important}.panel{display:flex}.el-cascader-menu{width:190px;margin:0;padding:10px;list-style:none}.el-cascader-node{padding:8px;cursor:pointer}.is-disabled{color:#aaa}input{width:650px}</style>' +
   '<label role="radio">基础镜像<input type="radio" checked></label><div class="el-cascader"><input readonly value="PyTorch / 2.8.0 / 3.12(ubuntu22.04) / 12.8"></div><div class="panel" hidden></div>' +
@@ -61,9 +62,13 @@ try {
       return result;
     },
   });
+  // 启动应用前写入上次同步的合成型号目录和单价。
+  const saved = new Store(dir);
+  seedGpuCatalog(saved);
+  saved.patchData({ gpuUnitPrices: { regions: [
+    { region: '北京B区', checkedAt: Date.now(), models: [{ model: 'RTX 4090', min: 1.98, max: 1.98 }] },
+  ] } });
   app=createApplication({runtimeDir:dir,startEngine:false,adapters:{autodl},aiOptions:{fetchImpl:forbidden},walletOptions:{fetchImpl:forbidden}});
-  // 模拟上次“同步 AutoDL 型号”保存在本机的合成目录。
-  seedGpuCatalog(app.store);
   await new Promise((resolve,reject)=>{app.server.once('error',reject);app.server.listen(0,'127.0.0.1',resolve);});
   const base='http://127.0.0.1:'+app.server.address().port;
   const executablePath=[process.env.AI_TEST_BROWSER, chromium.executablePath(),
@@ -76,6 +81,7 @@ try {
   await context.route('**/*',async route=>{
     const url=new URL(route.request().url());
     if(url.origin!==base){blocked.push(url.href);return route.abort();}
+    if (['/api/pricing/preview', '/api/wallet/preflight'].includes(url.pathname)) manualPriceRequests.push(url.pathname);
     if(url.pathname==='/fixture/images')return route.fulfill({contentType:'text/html; charset=utf-8',body:fixture});
     if(url.pathname==='/api/autodl/images'&&responseMode==='missing')return route.fulfill({status:404,json:{error:'NOT_FOUND',message:'接口不存在'}});
     if(url.pathname==='/api/autodl/images'&&responseMode==='failure')return route.fulfill({status:503,json:{error:'NETWORK',message:'合成菜单暂时无法读取'}});
@@ -104,10 +110,10 @@ try {
   await selectSyntheticImage(page);
   assert.deepEqual(requests,[[],['PyTorch'],['PyTorch','2.1.0'],['PyTorch','2.1.0','3.10(ubuntu22.04)']]);
   assert.deepEqual(await values(ids[3]),['12.1']);await assertPath(SYNTHETIC_IMAGES[0]);
-  await page.locator('#refresh-pricing').click();await page.waitForFunction(()=>document.querySelector('#price-hourly').textContent==='¥1.980');
+  assert.equal(await page.locator('#price-total').textContent(),'¥1.980');
   const beforeNewBranch=requests.length;
   await page.locator(ids[1]).selectOption('2.8.0');
-  await assertPath([]);assert.equal(await page.locator('#price-hourly').textContent(),'—');
+  await assertPath([]);assert.equal(await page.locator('#price-total').textContent(),'¥1.980');
   assert.equal(await page.locator(ids[2]).isDisabled(),true);assert.equal(await page.locator(ids[3]).isDisabled(),true);
   assert.equal(await page.locator('#sync-images').textContent(),'补读Python（系统）');assert.equal(requests.length,beforeNewBranch);
   await selectSyntheticImage(page,SYNTHETIC_IMAGES[1]);
@@ -129,7 +135,9 @@ try {
   const goodCache=await stored();assert.deepEqual(JSON.parse(goodCache).selection,SYNTHETIC_IMAGES[1]);
 
   await field('gpuModel').selectOption('RTX 4090');await field('action').selectOption('observe');
+  await page.locator('#open-account').click();
   await page.locator('#sync-instances').click();await page.waitForFunction(()=>document.querySelector('#task-form').elements.sourceId.options.length===2);
+  await page.locator('#close-account').click();
   await page.locator('[data-mode=clone]').click();await field('sourceId').selectOption(source.id);
   // 克隆不填写 CUDA：环境随源实例系统盘，首次检查时从 AutoDL 克隆页读取。
   assert.equal(await field('cuda').inputValue(),'');assert.equal(await field('cuda').evaluate(n=>n.type==='hidden'&&!n.required),true);
@@ -217,7 +225,7 @@ try {
   await page.locator('#toast').waitFor({state:'hidden',timeout:10000});
   await page.setViewportSize({width:1440,height:1080});await form.screenshot({path:path.join(root,'docs','official-images.png')});
   await page.setViewportSize({width:390,height:844});await form.screenshot({path:path.join(root,'docs','official-images-mobile.png')});
-  // ---- 我的镜像、社区镜像：表单切换来源、只读同步与搜索、选择后带入 CUDA、报价签名、建任务核对；全部为合成结果 ----
+  // ---- 我的镜像、社区镜像：表单切换来源、只读同步与搜索、选择后带入 CUDA、保留费用估算、建任务核对；全部为合成结果 ----
   await page.setViewportSize({width:1440,height:1080});
   const sourceRadio=value=>page.locator('#task-form input[name=imageSource][value='+value+']');
   const payload=()=>page.evaluate(()=>taskPayload());
@@ -226,10 +234,10 @@ try {
   const waitTasks=async count=>{for(const deadline=Date.now()+10000;app.store.tasks().length<count;await new Promise(resolve=>setTimeout(resolve,50)))if(Date.now()>deadline)throw Error('任务未建立：'+await page.locator('#toast').textContent());};
   await field('gpuModel').selectOption('RTX 4090');await field('action').selectOption('observe');
   assert.equal(await sourceRadio('official').isChecked(),true);assert.equal(await page.locator('#private-image-fields').isHidden(),true);
-  await page.locator('#refresh-pricing').click();await page.waitForFunction(()=>document.querySelector('#price-hourly').textContent==='¥1.980');
+  assert.equal(await page.locator('#price-total').textContent(),'¥1.980');
   await sourceRadio('private').check();
   assert.equal(await page.locator('#official-image-fields').isHidden(),true);assert.equal(await page.locator('#private-image-fields').isVisible(),true);
-  assert.equal(await field('cuda').inputValue(),'');assert.equal(await page.locator('#price-hourly').textContent(),'—');
+  assert.equal(await field('cuda').inputValue(),'');assert.equal(await page.locator('#price-total').textContent(),'¥1.980');
   assert.equal(await page.evaluate(()=>imageSelectionReady()),false);assert.equal(await page.evaluate(()=>window.getImagePlanRevision()),null);
   await page.locator('#submit-task').click();await toastHas('请同步我的镜像');
   await page.locator('#sync-private-images').click();await page.waitForFunction(()=>!document.querySelector('#private-image').disabled);
@@ -240,10 +248,9 @@ try {
   assert.equal(await field('cuda').inputValue(),'11.8');assert.equal(await page.evaluate(()=>imageSelectionReady()),true);
   let data=await payload();assert.equal(data.imageSource,'private');assert.deepEqual(data.imageRef,{name:'合成推理环境',id:'image-synthetic02'});assert.deepEqual(data.imagePath,[]);
   assert.match(await page.locator('#private-image-status').textContent(),/UUID image-synthetic02/);
-  // 报价签名包含镜像身份：换镜像后旧报价作废。
-  await page.locator('#refresh-pricing').click();await page.waitForFunction(()=>document.querySelector('#price-hourly').textContent==='¥1.980');
+  // 更换镜像身份时仍用所选 GPU 和地区的缓存单价。
   await page.locator('#private-image').selectOption('image-synthetic01');
-  assert.equal(await page.locator('#price-hourly').textContent(),'—');assert.equal(await field('cuda').inputValue(),'12.1');
+  assert.equal(await page.locator('#price-total').textContent(),'¥1.980');assert.equal(await field('cuda').inputValue(),'12.1');
   // 重新同步保留仍可选的选择。
   await page.locator('#sync-private-images').click();await page.waitForFunction(()=>!document.querySelector('#private-image').disabled);
   assert.equal(await page.locator('#private-image').inputValue(),'image-synthetic01');
@@ -251,7 +258,9 @@ try {
   // 新任务排在列表最前面。
   const privateTask=app.store.tasks()[0];
   assert.equal(privateTask.config.imageSource,'private');assert.deepEqual(privateTask.config.imageRef,{name:'合成训练环境',id:'image-synthetic01'});assert.equal(privateTask.config.cuda,'12.1');
-  await page.evaluate(()=>refresh());await page.waitForFunction(()=>document.querySelector('#tasks').textContent.includes('我的镜像'));
+  await page.locator('#open-task-queue').click();
+  await page.locator('#tasks').getByText(/我的镜像/).waitFor();
+  await page.locator('[data-view=dashboard]').click();
   // 社区镜像：按完整名称搜索版本；回车搜索不提交表单；改名称后旧版本失效。
   await sourceRadio('community').check();
   assert.equal(await field('cuda').inputValue(),'');assert.equal(await page.evaluate(()=>imageSelectionReady()),false);
@@ -261,6 +270,7 @@ try {
   assert.deepEqual(customRequests.at(-1),{source:'community',name:'synthetic/yolo-demo'});assert.equal(app.store.tasks().length,taskCount);
   assert.deepEqual(await optionsOf('#community-image-version'),[['v1.2',false],['v1.3',true],['v2.0',false]]);
   await page.locator('#community-image-version').selectOption('v2.0');assert.equal(await field('cuda').inputValue(),'12.4');
+  assert.equal(await page.locator('#price-total').textContent(),'¥1.980');
   await page.locator('#community-image-name').fill('synthetic/yolo-demo-2');
   assert.equal(await field('cuda').inputValue(),'');assert.equal(await page.locator('#community-image-version').isDisabled(),true);
   await page.locator('#community-image-name').fill('demo:v1');await page.locator('#search-community-image').click();
@@ -402,8 +412,8 @@ try {
   await expectCode(custom.selectCommunityImage(ref,'12.1'),'IMAGE_DOM');createConfig=DEFAULT_CREATE_CONFIG;
   await formPage.goto('https://www.autodl.com/console/image');assert.throws(()=>custom.assertCreateForm(),error=>error.code==='CREATE_URL');
   await customContext.close();
-  assert.equal(app.store.tasks().length,2);assert.equal(forbiddenCalls,0);assert.deepEqual(blocked,[]);assert.deepEqual(errors,[]);
-  console.log('官方镜像页面回归通过：手动补读、菜单与选择跨页面缓存、切分支不联网、刷新保留选择、失效分支不换版本、缓存损坏与存储不可用、AI填入缓存、CUDA自动带入、清除旧报价、创建/克隆独立配置、失败/404/空/禁用/重名选项、迟到响应、会话失效、5种宽度，以及本地Element菜单读取和精确选择；我的镜像与社区镜像：来源切换、只读同步与搜索、不可选项、CUDA 带入、报价签名、建任务核对、会话失效与迟到结果、窄屏，以及仿 Element Plus 2.0.10 合成页面上的分页目录核对、按名称唯一选择、版本与 CUDA 核对、点击前复核和异常停止。全部为隔离数据，无真实租卡或外部调用。');
+  assert.equal(app.store.tasks().length,2);assert.equal(forbiddenCalls,0);assert.deepEqual(blocked,[]);assert.deepEqual(errors,[]);assert.deepEqual(manualPriceRequests,[]);
+  console.log('官方镜像页面回归通过：手动补读、菜单与选择跨页面缓存、切分支不联网、刷新保留选择、失效分支不换版本、缓存损坏与存储不可用、AI填入缓存、CUDA自动带入、切换镜像保留费用估算、创建/克隆独立配置、失败/404/空/禁用/重名选项、迟到响应、会话失效、5种宽度，以及本地Element菜单读取和精确选择；我的镜像与社区镜像：来源切换、只读同步与搜索、不可选项、CUDA 带入、保留费用估算、建任务核对、会话失效与迟到结果、窄屏，以及仿 Element Plus 2.0.10 合成页面上的分页目录核对、按名称唯一选择、版本与 CUDA 核对、点击前复核和异常停止。全部为隔离数据，无真实租卡或外部调用。');
 } finally {
   releaseRead?.();await browser?.close();await app?.close();
   const resolved=path.resolve(dir),parent=path.resolve(os.tmpdir())+path.sep;

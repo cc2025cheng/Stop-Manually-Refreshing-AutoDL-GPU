@@ -1,48 +1,73 @@
 'use strict';
 let accountBusy = null, instanceSignature = null, sourceLocked = false, manualResource = null, appliedSource = null;
-let pricingSnapshot = null, pricingFormSignature = null, pricingError = '', pricingRevision = 0, walletSettingsLoaded = false;
-function currentPricingSignature() {
-  const c=taskPayload();
-  return JSON.stringify([c.provider,c.mode,c.gpuModel,c.gpuCount,c.regions,c.cuda,c.sourceId,c.imageSource??null,c.imageRef??null,c.imagePath,c.copyDataDisk,c.extraDiskGB]);
-}
-function clearPricing() { pricingSnapshot=null;pricingFormSignature=null;pricingError='';pricingRevision++;renderPricing(); }
-function currentQuote() {
-  return pricingSnapshot?.quote && pricingFormSignature===currentPricingSignature() && Date.now()-pricingSnapshot.checkedAt<=60000 ? pricingSnapshot.quote : null;
-}
-function pricingWaitMessage(snapshot) {
-  const availability=snapshot?.availability;
-  if(availability?.status==='no_stock'||(!snapshot?.available&&snapshot?.listed?.length))
-    return '已读到匹配主机的单卡价，但暂无满足所选数量等条件的空闲 GPU。可先启用监测；找到资源后读取完整报价，自动执行任务再按设置检查余额并提交。';
-  if(availability?.status==='no_match') {
-    const reasons=(availability.reasons||[]).map(item=>item.reason+'（'+item.count+' 台）').join('、');
-    return '已读取 '+availability.scannedHosts+' 台主机，暂无符合全部条件的资源'+(reasons?'：'+reasons:'')+'。可先启用监测，程序会保持当前条件。';
-  }
-  if(availability?.status==='empty')return '当前页面未读到主机，请核对专用浏览器是否已加载完成、地区筛选是否正确。未取得完整报价。';
-  return '暂未取得完整配置报价；单卡价格只覆盖已读取的匹配主机。可先启用监测，找到资源后读取完整报价并核对余额。';
-}
-function renderPricing() {
-  const signature=currentPricingSignature();
-  if(pricingFormSignature && signature!==pricingFormSignature){pricingSnapshot=null;pricingFormSignature=null;pricingError='';pricingRevision++;}
-  const snapshot=pricingSnapshot,quote=currentQuote(),expired=!!snapshot&&Date.now()-snapshot.checkedAt>60000;
-  let unit=quote?money(quote.unitHourly):'—';
-  if(snapshot&&!expired&&!quote&&snapshot.listed?.length){const prices=snapshot.listed.map(h=>h.price).filter(Number.isFinite);if(prices.length)unit=money(Math.min(...prices))+(Math.max(...prices)>Math.min(...prices)?'～'+money(Math.max(...prices)):'');}
-  // 只突出单卡每小时；读到完整配置报价后，下方一行再写配置总价（多卡时注明卡数）与磁盘日费。
-  $('#price-unit').textContent=unit;$('#price-hourly').textContent=money(quote?.hourly);$('#price-storage').textContent=money(quote?.storageDaily);
-  $('#price-cards').textContent=quote&&quote.gpuCount>1?'（'+quote.gpuCount+' 卡）':'';$('#price-detail').hidden=!quote;
-  $('#price-status').textContent=accountBusy==='pricing'?'正在读取配置页面；不会提交租用。':pricingError?'读取失败：'+pricingError:expired?'报价已过期，请重新读取。':quote?'已读取 '+quote.region+' 当前配置报价；提交时会再次核对。':snapshot?pricingWaitMessage(snapshot):'选好配置后读取报价；真实价格来自 AutoDL 页面。';
-  $('#price-source').textContent=snapshot?snapshot.source+' · '+time(snapshot.checkedAt,true)+' · 当前已读取页面，非全站价格保证':'尚未读取';
-  const button=$('#refresh-pricing');
-  button.disabled=!!accountBusy||!!browserAction||(!accountReady()||!!appState.browser?.busy);
-  button.textContent=accountBusy==='pricing'?'读取中…':'读取 AutoDL 官方报价';
-}
+let walletSettingsLoaded = false, unitPriceBusy = false, unitPriceNotice = '';
 const money = n => Number.isFinite(n) ? '¥' + n.toFixed(3) : '—';
+function priceRange(min, max) {
+  const low = money(min), high = money(max);
+  return low === high ? low : `${low}～${high}`;
+}
+function cachedUnitPrice() {
+  if (currentMode === 'clone' && !pickedSource()) return null;
+  const key = gpuIdentity(selectedGpuModel()), regions = checkedRegions();
+  if (!key || !regions.length) return null;
+  const results = [];
+  for (const region of regions) {
+    const saved = appState.gpuUnitPrices?.regions.find(row => row.region === region);
+    const price = saved?.models.find(item => gpuIdentity(item.model) === key);
+    if (price) results.push({ region, checkedAt: saved.checkedAt, ...price });
+  }
+  if (!results.length) return null;
+  const missing = regions.filter(region => !results.some(row => row.region === region));
+  const covered = results.map(({ region, checkedAt, min, max }) => regions.length > 1
+    ? `${region} ${priceRange(min, max)}（${time(checkedAt, true)}）` : `${region} · ${time(checkedAt, true)}`);
+  return {
+    min: Math.min(...results.map(row => row.min)),
+    max: Math.max(...results.map(row => row.max)),
+    partial: missing.length > 0,
+    source: `已缓存 · ${covered.join(' / ')}${missing.length ? ' · '+missing.join('、')+' 暂无单价' : ''}`,
+  };
+}
+function scalePrice(price, factor) {
+  if (!price || !Number.isFinite(factor) || factor <= 0) return null;
+  const min = price.min * factor, max = price.max * factor;
+  return Number.isFinite(max) ? { min, max } : null;
+}
+function renderPricing(unit, hourly, total, count) {
+  $('#price-unit').textContent = unit ? priceRange(unit.min, unit.max) : '—';
+  $('#price-hourly').textContent = hourly ? priceRange(hourly.min, hourly.max) : '—';
+  $('#price-total').textContent = total ? priceRange(total.min, total.max) : '—';
+  $('#price-cards').textContent = hourly && count > 1 ? '（' + count + ' 卡）' : '';
+  $('#price-detail').hidden = !hourly || count === 1;
+  const source = $('#price-source');
+  source.textContent = unit?.source || '';
+  source.hidden = !unit;
+
+  let guidance = '';
+  if (currentMode === 'clone' && !pickedSource()) guidance = '选择源实例后显示所在地区的单价。';
+  else if (!selectedGpuModel() || !checkedRegions().length) guidance = '选择 GPU 型号和地区后显示单价。';
+  else if (!unit) guidance = appState.gpuUnitPrices ? '所选型号和地区暂无缓存单价。' : '首次使用请同步 GPU 单价。';
+  else if (!hourly) guidance = '请选择 GPU 卡数。';
+  else if (!total) guidance = '请填写有效的预计运行时长。';
+  const status = $('#price-status');
+  if (status.textContent !== guidance) status.textContent = guidance;
+  status.hidden = !guidance;
+
+  const progress = appState.gpuPriceSync, syncing = unitPriceBusy || !!progress;
+  const syncButton = $('#sync-unit-prices'), syncStatus = $('#unit-price-sync');
+  syncButton.disabled = syncing || !!accountBusy || !!browserAction || !accountReady();
+  syncButton.textContent = syncing ? '同步中…' : appState.gpuUnitPrices ? '刷新 GPU 单价' : '同步 GPU 单价';
+  let syncMessage = unitPriceNotice;
+  if (syncing) syncMessage = progress ? `${progress.region ? '正在读取 ' + progress.region + '，' : ''}已处理 ${progress.done} / ${progress.total} 个地区。` : '正在打开 AutoDL 单价列表…';
+  if (syncStatus.textContent !== syncMessage) syncStatus.textContent = syncMessage;
+  syncStatus.hidden = !syncMessage;
+}
 function accountReady() { return appState.browser?.session?.state === 'ready' && appState.browser.session.browserOpen; }
 function pickedSource() { return appState.autodlInstances?.instances?.find(i => i.id === $('#task-form').elements.sourceId.value); }
 function rememberAccountResource() {
   const form=$('#task-form');
   if(!sourceLocked)manualResource={model:form.elements.gpuModel.value,custom:form.elements.customGpuModel.value,count:form.elements.gpuCount.value,regions:$$('input[name=region]:checked').map(n=>n.value)};
 }
-function updateAccountForm() {
+function updateAccountForm(options) {
   const form=$('#task-form'),locked=currentMode==='clone';
   if(locked&&!sourceLocked&&!manualResource) rememberAccountResource();
   if(!locked&&sourceLocked&&manualResource) {
@@ -71,25 +96,48 @@ function updateAccountForm() {
   $$('input[name=region]').forEach(n=>n.disabled=locked);
   form.elements.sourceId.disabled=!locked;form.elements.sourceId.required=locked;
   $('#copy-disk-note').textContent=form.elements.copyDataDisk.checked?'克隆系统盘并复制数据盘，目标扩容至少等于源扩容。源实例和源数据盘只被读取，原样保留。':'仅克隆系统盘，数据盘文件不会自动复制。目标数据盘按填写的扩容配置；源实例和源数据盘原样保留。';
-  renderBudget();
+  renderBudget(options);
 }
-function renderBudget() {
-  renderPricing();
-  const f=$('#task-form'),wallet=appState.wallet||{},s=wallet.snapshot,quote=currentQuote();
-  const hours=Number(f.elements.expectedHours.value),reserve=Number(f.elements.balanceReserve.value),node=$('#budget-status');
-  node.classList.remove('error');
-  if(!f.elements.balanceGuard.checked){node.textContent='此任务未启用余额保护，按提交时的官方报价执行。';return;}
-  if(!Number.isFinite(hours)||hours<=0||!Number.isFinite(reserve)||reserve<0){node.textContent='请填写有效的预计运行时长和保留余额。';return;}
-  if(!quote){
-    node.textContent=!wallet.configured?'自动执行任务已启用余额保护，请先连接余额 Token，或主动关闭余额保护。暂无完整报价时，连接后仍可先开始监测。':'暂无完整配置报价，暂不能预检所需预算。仍可先启用监测；找到资源后按完整官方报价检查余额，余额不足时不会提交。';
-    return;
+function renderBudget({ refreshIfStale = false } = {}) {
+  const fields = $('#task-form').elements;
+  const unit = cachedUnitPrice(), count = Number(fields.gpuCount.value);
+  const hourly = scalePrice(unit, count);
+  const total = scalePrice(hourly, fields.expectedHours.validity.valid ? fields.expectedHours.valueAsNumber : 0);
+  renderPricing(unit, hourly, total, count);
+
+  const node = $('#budget-status');
+  let message, shortfall = false, queryBalance = false;
+  if (!fields.balanceGuard.checked) message = '提交前余额检查已关闭。';
+  else if (!fields.balanceReserve.validity.valid) message = '请填写有效的保留余额。';
+  else {
+    const reserve = fields.balanceReserve.valueAsNumber;
+    // 与提交前余额检查一样，所需金额按千分元向上取整。缓存只包含 GPU 价格。
+    const low = total ? Math.ceil((total.min + reserve) * 1000 - 1e-8) : null;
+    const high = total ? Math.ceil((total.max + reserve) * 1000 - 1e-8) : null;
+    const hasEstimate = Number.isSafeInteger(high);
+    const scope = unit?.partial ? '已读地区的 ' : '';
+    message = hasEstimate ? scope + 'GPU 费用加保留余额约 ' + priceRange(low / 1000, high / 1000) + '。' : '等待所选配置的费用估算。';
+    const wallet = appState.wallet, snapshot = wallet?.snapshot;
+    if (!wallet?.configured) message += '可在「AutoDL 账户」连接余额 Token。';
+    else if (accountBusy === 'wallet-refresh' || wallet.status === 'refreshing') message += '正在查询余额…';
+    else if (wallet.lastError) message += '余额查询失败，可手动刷新。';
+    else if (!snapshot || wallet.stale) {
+      message += snapshot ? '余额待更新。' : '尚未查询余额。';
+      queryBalance = refreshIfStale && hasEstimate && !accountBusy
+        && !$('#dashboard').classList.contains('hidden') && !accountDialog.open;
+    } else {
+      const includeVouchers = fields.includeVouchers.checked;
+      const available = Math.round(snapshot.balance * 1000) + (includeVouchers ? Math.round(snapshot.vouchers * 1000) : 0);
+      message += '可用余额 ' + money(available / 1000) + '（' + (includeVouchers ? '含' : '不含') + '代金券）。';
+      if (hasEstimate && available < low) {
+        message += '余额低于预估下限。';
+        shortfall = true;
+      } else if (hasEstimate && available < high) message += '区间内较高的价格可能超出余额。';
+    }
   }
-  const required=Math.ceil((quote.hourly*hours+quote.storageDaily*Math.max(1,Math.ceil(hours/24))+reserve)*1000-1e-8)/1000;
-  const available=s?s.balance+(f.elements.includeVouchers.checked?s.vouchers:0):null;
-  if(!wallet.configured){node.textContent='按当前报价估算需 '+money(required)+'。请连接开发者 Token，或主动关闭余额保护。';return;}
-  if(!s||wallet.stale||wallet.lastError){node.textContent='按当前报价估算需 '+money(required)+'。余额未知、已过期或查询失败，请刷新。';return;}
-  node.classList.toggle('error',available<required);
-  node.textContent='按当前报价估算需 '+money(required)+'，可用 '+money(available)+'（'+(f.elements.includeVouchers.checked?'含':'不含')+'代金券）：'+(available>=required?'当前估算充足':'余额不足')+'。提交前重查，不预留资金，也不自动关机。';
+  node.classList.toggle('error', shortfall);
+  if (node.textContent !== message) node.textContent = message;
+  if (queryBalance) void refreshAccountWallet({ quiet: true });
 }
 function renderAccount() {
   const sync=appState.autodlInstances||{instances:[],checkedAt:null},rows=sync.instances||[],select=$('#task-form').elements.sourceId;
@@ -106,7 +154,12 @@ function renderAccount() {
   for(const id of ['sync-instances','refresh-sources']){const b=$('#'+id);b.disabled=busy||!accountReady();b.textContent=accountBusy==='instances'?'正在同步…':id==='sync-instances'?'同步实例':'同步实例列表';}
   const wallet=appState.wallet||{},s=wallet.snapshot;
   $('#wallet-balance').textContent=money(s?.balance);$('#wallet-vouchers').textContent=money(s?.vouchers);
-  $('#wallet-status').textContent=wallet.lastError?'余额查询失败：'+wallet.lastError:s?'最近查询 '+time(s.checkedAt,true)+(wallet.stale?' · 已过期，请刷新':' · 提交前会再次查询'):wallet.configured?'Token 已连接，请查询余额。':'余额 Token 尚未连接。';
+  let walletStatus;
+  if (accountBusy === 'wallet-refresh' || wallet.status === 'refreshing') walletStatus = '正在查询余额…';
+  else if (wallet.lastError) walletStatus = '余额查询失败：' + wallet.lastError;
+  else if (s) walletStatus = '最近查询 ' + time(s.checkedAt, true) + (wallet.stale ? ' · 余额可能已变动' : '');
+  else walletStatus = wallet.configured ? 'Token 已连接，请查询余额。' : '余额 Token 尚未连接。';
+  $('#wallet-status').textContent = walletStatus;
   const wf=$('#wallet-form'),storage=appState.credentialStorage;
   if(appState.wallet&&!walletSettingsLoaded){wf.elements.rememberToken.checked=!!wallet.rememberToken;walletSettingsLoaded=true;}
   wf.elements.token.required=!wallet.configured;
@@ -114,14 +167,14 @@ function renderAccount() {
   $('#wallet-key-status').textContent=(wallet.configured?(wallet.rememberToken?'已配置 · 已加密记住':'已配置 · 仅本次服务使用'):'尚未配置')+(storage?' · '+storage.method:'');
   if(storage){for(const form of [wf,$('#settings-form')]){const field=form.elements.rememberToken||form.elements.rememberCredentials;field.disabled=!storage.available;if(!storage.available)field.checked=false;}}
   $('#refresh-wallet').disabled=!!accountBusy||!wallet.configured;$('#clear-wallet').disabled=!!accountBusy||!wallet.configured;
-  $('#check-budget').disabled=!!accountBusy||!wallet.configured||!currentQuote();
-  $('#check-budget').title=!wallet.configured?'请先连接余额 Token':!currentQuote()?'暂无完整报价，可先启用监测；找到资源后自动核对余额':'';
+  $('#refresh-budget-wallet').disabled = !!accountBusy || !wallet.configured;
+  $('#refresh-budget-wallet').title = wallet.configured ? '' : '请先连接余额 Token';
   $('#wallet-form button[type=submit]').disabled=!!accountBusy;
   updateAccountForm();
 }
-async function accountCommand(action,work) {
+async function accountCommand(action, work, { quiet = false } = {}) {
   if(accountBusy)return;accountBusy=action;renderAccount();
-  try{await work();}catch(error){toast(error.message,true);}
+  try{await work();}catch(error){if (!quiet) toast(error.message,true);}
   finally{accountBusy=null;await refresh();renderAccount();}
 }
 async function syncAccountInstances() {
@@ -129,23 +182,61 @@ async function syncAccountInstances() {
 }
 $('#sync-instances').addEventListener('click',()=>void syncAccountInstances());
 $('#refresh-sources').addEventListener('click',()=>void syncAccountInstances());
-$('#task-form').elements.sourceId.addEventListener('change',updateAccountForm);
-$('#task-form').addEventListener('input',renderBudget);
-$('#task-form').addEventListener('change',updateAccountForm);
-$('#refresh-pricing').addEventListener('click',()=>void accountCommand('pricing',async()=>{
-  const payload=taskPayload(),signature=currentPricingSignature(),revision=pricingRevision;pricingError='';
+const balancePreviewFields = new Set(['gpuModel', 'customGpuModel', 'gpuCount', 'region', 'sourceId',
+  'expectedHours', 'balanceReserve', 'balanceGuard', 'includeVouchers']);
+$('#task-form').addEventListener('input', () => renderBudget());
+$('#task-form').addEventListener('change', ({ target }) => {
+  updateAccountForm({ refreshIfStale: balancePreviewFields.has(target.name) });
+});
+$('#sync-unit-prices').addEventListener('click', async () => {
+  if (unitPriceBusy || appState.gpuPriceSync) return;
+  unitPriceBusy=true;
+  unitPriceNotice='';
+  renderBudget();
+  let updatedPrices = false;
   try {
-    const result=await api('/api/pricing/preview',payload);
-    if(signature!==currentPricingSignature()||revision!==pricingRevision){toast('配置已变化，请按新配置重新读取报价');return;}
-    pricingSnapshot=result;pricingFormSignature=signature;renderBudget();
-    toast(result.quote?'已读取 AutoDL 当前配置报价':result.availability?.status==='no_stock'||(!result.available&&result.listed?.length)?'当前暂无符合条件的空闲卡，可先启用监测':'未取得完整报价，请查看报价区域的具体原因');
-  } catch(error){pricingSnapshot=null;pricingFormSignature=null;pricingError=error.message;throw error;}
-}));
+    const result=await api('/api/pricing/unit-prices', { preferredRegions: checkedRegions() });
+    appState.gpuUnitPrices=result.cache;
+    updatedPrices = result.updated.length > 0;
+    const failed=result.failed.map(row=>row.region).join('、');
+    unitPriceNotice=`已更新 ${result.updated.length} 个地区，用时 ${(result.elapsedMs/1000).toFixed(1)} 秒。`;
+    if (failed) unitPriceNotice+=`${failed}未更新，有旧单价时继续显示原读取时间。`;
+    if (result.interrupted) unitPriceNotice+=`同步提前结束。${result.interrupted}`;
+  } catch (error) {
+    unitPriceNotice=error.message;
+  } finally {
+    unitPriceBusy=false;
+    renderBudget({ refreshIfStale: updatedPrices });
+    await refresh();
+  }
+});
 $('#wallet-form').addEventListener('submit',e=>{e.preventDefault();const f=e.target,value=f.elements.token.value,rememberToken=f.elements.rememberToken.checked;f.elements.token.value='';void accountCommand('wallet',async()=>{const result=await api('/api/wallet/token',{token:value,rememberToken});appState.wallet=result.wallet;walletSettingsLoaded=false;toast(rememberToken?'Token 已加密记住，余额已同步':'余额已同步；Token 仅在本次服务中使用');});});
-$('#refresh-wallet').addEventListener('click',()=>void accountCommand('wallet',async()=>{const result=await api('/api/wallet/refresh',{});appState.wallet=result.wallet;toast('余额已更新');}));
+function refreshAccountWallet({ quiet = false } = {}) {
+  return accountCommand('wallet-refresh', async () => {
+    const result = await api('/api/wallet/refresh', {});
+    appState.wallet = result.wallet;
+    if (!quiet) toast('余额已更新');
+  }, { quiet });
+}
+for (const id of ['refresh-wallet', 'refresh-budget-wallet']) {
+  $('#' + id).addEventListener('click', () => void refreshAccountWallet());
+}
 $('#clear-wallet').addEventListener('click',()=>void accountCommand('wallet',async()=>{const result=await api('/api/wallet/clear-token',{});appState.wallet=result.wallet;walletSettingsLoaded=false;$('#wallet-form').elements.token.value='';toast('余额 Token 已从内存及保存配置中清除');}));
-$('#check-budget').addEventListener('click',()=>void accountCommand('budget',async()=>{const result=await api('/api/wallet/preflight',taskPayload());appState.wallet=result.wallet;toast('当前余额通过按官方报价的预检，提交前还会重新核对');}));
-function resetAccountState(){walletSettingsLoaded=false;instanceSignature=null;$('#wallet-form').reset();clearPricing();}
-$('#account-instances').addEventListener('click',e=>{const button=e.target.closest('[data-source]');if(!button||button.disabled)return;const f=$('#task-form');document.querySelector('[data-mode=clone]').click();f.elements.sourceId.value=button.dataset.source;updateAccountForm();$('#live-source-fields').scrollIntoView({block:'center',behavior:'smooth'});});
+function resetAccountState(){walletSettingsLoaded=false;instanceSignature=null;$('#wallet-form').reset();}
+$('#account-instances').addEventListener('click', event => {
+  const button = event.target.closest('[data-source]');
+  if (!button || button.disabled) return;
+  accountDialog.close();
+  showView('dashboard');
+  $('[data-mode=clone]').click();
+  const source = $('#task-form').elements.sourceId;
+  source.value = button.dataset.source;
+  updateAccountForm({ refreshIfStale: true });
+  source.focus({ preventScroll: true });
+  const reduceMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  $('#live-source-fields').scrollIntoView({ block: 'center', behavior: reduceMotion ? 'auto' : 'smooth' });
+});
 window.addEventListener('appstatechange',renderAccount);
+// 状态轮询只更新显示。第一次加载可按需查询余额，之后由页面切换和表单操作触发。
+window.addEventListener('appstatechange', () => renderBudget({ refreshIfStale: true }), { once: true });
 renderAccount();

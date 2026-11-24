@@ -44,9 +44,15 @@ try {
   if (!executablePath) throw Error('未找到浏览器，请安装 Playwright Chromium 或用 AI_TEST_BROWSER 指定测试浏览器');
   browser = await chromium.launch({ executablePath, headless: true });
   const context = await browser.newContext({ viewport: { width: 1440, height: 1080 }, serviceWorkers: 'block' });
+  let interceptNextState = null;
   await context.route('**/*', async route => {
     const url = new URL(route.request().url());
     if (url.origin !== base) { blocked.push(url.href); return route.abort(); }
+    if (url.pathname === '/api/state' && interceptNextState) {
+      const intercept = interceptNextState;
+      interceptNextState = null;
+      return intercept(route);
+    }
     if (fixtures.has(url.pathname)) return route.fulfill({ status: 200, contentType: 'text/html; charset=utf-8', body: fixtures.get(url.pathname) });
     return route.continue();
   });
@@ -59,13 +65,14 @@ try {
   await page.waitForFunction(() => document.querySelector('#connection').textContent === '已连接');
   const form = page.locator('#task-form'), model = form.locator('[name=gpuModel]'), custom = form.locator('[name=customGpuModel]');
   assert.equal(await form.locator('[name=provider]').count(), 0);
-  // 默认发现空卡后自动创建并开机，此时必须勾选费用授权；本脚本之后改为“只通知”，不需要余额 Token。
   const action = form.locator('[name=action]');
+  const start = page.locator('#submit-task');
   assert.equal(await action.inputValue(), 'execute');
-  assert.equal(await form.locator('[name=paidConsent]').evaluate(input => input.required && !input.checked), true);
-  assert.equal(await page.locator('#consent-label').isVisible(), true);
+  assert.equal(await start.getAttribute('type'), 'button');
+  assert.equal(await page.getByRole('button', { name: '启动自动创建并开机', exact: true }).count(), 1);
   await action.selectOption('observe');
-  assert.equal(await form.locator('[name=paidConsent]').evaluate(input => input.required), false);
+  assert.equal(await start.getAttribute('type'), 'submit');
+  assert.equal(await page.getByRole('button', { name: '开始真实库存监测', exact: true }).count(), 1);
   const poll = form.locator('[name=pollSeconds]');
   assert.deepEqual(await poll.evaluate(input => ({ min: input.min, max: input.max, step: input.step, value: input.value })), { min: '1', max: '600', step: '1', value: '1' });
   for (const value of ['-1', '0', '0.5', '601', '20.5']) { await poll.fill(value); assert.equal(await poll.evaluate(input => input.validity.valid), false); }
@@ -81,7 +88,8 @@ try {
   assert.equal(await model.inputValue(), '');
   assert.equal(await model.evaluate(input => input.validity.valueMissing), true);
   assert.equal(await custom.isDisabled(), true);
-  assert.equal(await page.locator('#metric-gpu-model').textContent(), '尚未选择');
+  assert.equal(await page.locator('#metric-gpu-model').textContent(), '未选择');
+  assert.equal(await page.locator('#metric-gpu-detail').isHidden(), true);
   // 同步前没有内置预设，只有提示项和“其他型号”。
   const optionValues = () => model.locator('option').evaluateAll(options => options.map(option => option.value).filter(value => value && value !== '__custom__'));
   const optionText = value => model.locator('option').evaluateAll((options, value) => options.find(option => option.value === value)?.textContent, value);
@@ -96,14 +104,14 @@ try {
   let releaseState, stateCaptured;
   const heldState = new Promise(resolve => { releaseState = resolve; });
   const capturedState = new Promise(resolve => { stateCaptured = resolve; });
-  await page.route('**/api/state', async route => {
+  interceptNextState = async route => {
     const response = await route.fetch();
     const snapshot = await response.json();
     assert.equal(Boolean(snapshot.gpuCatalog), false);
     stateCaptured();
     await heldState;
     await route.fulfill({ response, json: snapshot });
-  }, { times: 1 });
+  };
   await capturedState;
   await page.evaluate(() => {
     window.catalogUpdates = [];
@@ -154,8 +162,10 @@ try {
   await page.locator('#sync-gpus').click();
   await waitOptionText('A100', 'A100（2/8）');
   assert.equal(await model.inputValue(), 'A100');
+  await page.locator('#open-account').click();
   await page.locator('#sync-instances').click();
   await page.waitForFunction(() => document.querySelectorAll('#account-instances .instance-row').length === 3);
+  await page.locator('#close-account').click();
   await page.locator('[data-mode=clone]').click();
   await form.locator('[name=sourceId]').selectOption('syntheticl20-source');
   assert.equal(await poll.inputValue(), '1');
@@ -211,8 +221,8 @@ try {
   assert.deepEqual(saved.tasks.map(task => task.config.gpuModel), posts.map(post => post.gpuModel).reverse());
   assert.equal(posts.every(post => post.pollSeconds === '1'), true);
   assert.equal(saved.tasks.every(task => task.config.pollSeconds === 1), true);
-  assert.equal(posts.every(post => post.scanScope === 'first-page' && post.fullScanSeconds === '20' && post.action === 'observe'), true);
-  assert.equal(saved.tasks.every(task => task.config.scanScope === 'first-page' && task.config.fullScanSeconds === 20), true);
+  assert.equal(posts.every(post => post.scanScope === 'first-page' && post.fullScanSeconds === '20' && post.action === 'observe' && post.paidConsent === false), true);
+  assert.equal(saved.tasks.every(task => task.config.scanScope === 'first-page' && task.config.fullScanSeconds === 20 && task.config.paidConsent === false), true);
   assert.equal(app.store.tasks().every(task => task.state === 'queued' && !task.operation), true);
 
   // 长名称和窄屏仍可阅读，不引起整页横向滚动；两种模式均检查。
@@ -326,7 +336,7 @@ try {
   }
   assert.equal(checkboxResults.filter(result => result.outcome === 'wrong-pass').length, 0);
   assert.equal(forbiddenCalls, 0); assert.deepEqual(blocked, []); assert.deepEqual(errors, []);
-  console.log('型号页面回归通过：默认自动创建并要求费用授权、1秒检查与20秒完整翻页默认值；按地区同步官方型号（只列所选地区、加选地区合集、重新同步后保留原选择）、新建/克隆型号与自定义、必选校验、轮询/扫描范围/模式切换保留、实际请求与落盘、18种模式/宽度布局，以及本地浏览器型号筛选、按地区读取型号目录和表格解析；' + checkboxResults.length + '个合成复选框场景（' + checkboxResults.filter(result => result.outcome === 'pass').length + '个按要求生效，' + checkboxResults.filter(result => result.outcome === 'fail').length + '个按预期安全停止，0个误报成功）。临时目录、引擎未启动，无真实登录、监测、租卡、通知或模型调用。');
+  console.log('型号页面回归通过：默认自动创建的付费启动按钮与只通知模式、1秒检查与20秒完整翻页默认值；按地区同步官方型号（只列所选地区、加选地区合集、重新同步后保留原选择）、新建/克隆型号与自定义、必选校验、轮询/扫描范围/模式切换保留、实际请求与落盘、18种模式/宽度布局，以及本地浏览器型号筛选、按地区读取型号目录和表格解析；' + checkboxResults.length + '个合成复选框场景（' + checkboxResults.filter(result => result.outcome === 'pass').length + '个按要求生效，' + checkboxResults.filter(result => result.outcome === 'fail').length + '个按预期安全停止，0个误报成功）。临时目录、引擎未启动，无真实登录、监测、租卡、通知或模型调用。');
 } finally {
   await browser?.close(); await app?.close();
   const resolved = path.resolve(dir), parent = path.resolve(os.tmpdir()) + path.sep;

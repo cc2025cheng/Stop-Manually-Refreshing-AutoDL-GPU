@@ -35,6 +35,16 @@ export function parseHostRow(raw, region, expectedModel = '') {
     driver: driver?.[1] || '', maxCuda: cuda?.[1] || '', price: price ? number(price[1]) : null,
     disabled: raw.disabled === true };
 }
+// 只接收明确写了按小时计价的金额，以及地区菜单里确切存在的型号。
+export function parseListedUnitPrice({ cells = [], priceText = '' }, models) {
+  const lines = cells.filter(cell => !/(?:^|\n)\s*CPU[：:]/i.test(cell))
+    .flatMap(cell => cell.split(/\r?\n/).map(line => line.trim()).filter(Boolean));
+  const gpuModel = uniqueModel(lines.filter(line => models.has(gpuKey(line))));
+  // priceText comes from the 单卡 column with struck-out prices removed. An explicitly labelled 原价 is ignored too.
+  const prices = new Set([...priceText.matchAll(/(原价\s*[：:]?\s*)?[￥¥]\s*((?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?)\s*(?:[/／]\s*卡\s*)?(?:[/／]\s*)?(?:小时|时)(?![间长段])/g)]
+    .filter(match => !match[1]).map(match => Number(match[2].replace(/,/g, ''))));
+  return { gpuModel, price: prices.size === 1 ? prices.values().next().value : null };
+}
 const INSTANCE_ID = '[a-z0-9]{8,24}-[a-z0-9]{6,24}';
 const EXACT_ID = new RegExp('^' + INSTANCE_ID + '$', 'i');
 const LABELLED_ID = new RegExp('^实例\\s*ID\\s*[:：]?\\s*(' + INSTANCE_ID + ')$', 'i');

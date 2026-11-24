@@ -3,12 +3,15 @@ import fs from 'node:fs/promises';
 import { AppError, fail, redact, messageOf } from '../errors.mjs';
 import { gpuKey, archCudaProblem, candidateReasons, verifyQuote, requiredDiskGB, wantsDataDisk } from '../matching.mjs';
 import { parseHostRow, parseInstanceRow, parseQuoteText, parseGpuStockLabel, isGpuModelLabel } from './dom.mjs';
-import { SESSION_DETAILS, classifySessionSnapshot, readSessionSnapshot, isNetworkAccessDenied, isInstanceListUrl } from './autodl-session.mjs';
+import { SESSION_DETAILS, IMAGE_VERIFICATION_MESSAGE, classifySessionSnapshot, readSessionSnapshot, isNetworkAccessDenied, isInstanceListUrl } from './autodl-session.mjs';
 import { validateCloneSource } from '../instances.mjs';
 import { IMAGE_LEVELS, normalizeImagePrefix, imageLabel, imageCuda, exactImagePath, createImageSource } from '../images.mjs';
 import { customImageMethods } from './autodl-images.mjs';
+import { readRegionUnitPrices } from './autodl-unit-prices.mjs';
 const BASE = 'https://www.autodl.com';
 const LIST = `${BASE}/console/instance/list`;
+const INTERACTIVE_SESSION = new Set(['login_required', 'expired', 'human_required']);
+const isAutoDLPage = page => page && !page.isClosed() && page.url().startsWith(`${BASE}/`);
 const escaped = text => String(text).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 const ALL_OPTION = /^全部(?:\s*[(（]\s*\d+\s*\/\s*\d+\s*[)）])?$/;
@@ -70,17 +73,21 @@ function readInstanceRows(rows) {
     return { text: row.innerText, cells: [...row.cells].map(td => ({ header: coordinate(td), text: td.innerText })) };
   });
 }
+function isSingleCheckedRadio(inputs) {
+  return inputs.length === 1 && inputs[0].checked && !inputs[0].matches(':disabled');
+}
 function instanceRowsChanged(before) {
   const visible = row => row.getClientRects().length && getComputedStyle(row).visibility !== 'hidden';
   return JSON.stringify([...document.querySelectorAll('table tbody tr')].filter(visible).map(row => row.innerText)) !== before;
 }
 // 平台拒绝创建时的提示：账户类问题需要人工处理，其余（库存不足、已被占用等）按竞争失败继续监测。
 const ACCOUNT_PROBLEM = /余额|欠费|充值|实名|认证|权限|封禁|冻结|限额|上限|配额/;
-// AutoDL 的“该主机已租满”有时是无图标通知。网络、超时或请求异常不能说明平台拒绝了这笔提交。
-const FAILURE_TEXT = /已租满|租满|库存已满|主机已满|售罄|(?:库存|资源|GPU|余额|配额)不足|主机不可用|无法创建|无法开机|创建失败|开机失败|请更换主机/;
+// 提交期间库存变化可能给出无图标通知。匹配完整提示，沿用提交结果校验和对账。
+const STOCK_CHANGED_TEXT = /GPU\s*库存发生变更\s*[，,]\s*请刷新后重新选择/;
+const FAILURE_TEXT = new RegExp(/已租满|租满|库存已满|主机已满|售罄|(?:库存|资源|GPU|余额|配额)不足|主机不可用|无法创建|无法开机|创建失败|开机失败|请更换主机/.source + '|' + STOCK_CHANGED_TEXT.source);
 const SUBMIT_UNCERTAIN = /超时|网络|连接中断|连接失败|(?:系统|服务|请求|连接)异常/;
 // 不是 Element 提示组件的新元素，只有出现这些明确的失败说法才算报错，避免把页面其他变化当成拒绝。
-const STRONG_FAILURE_TEXT = /已租满|租满|已满|售罄|库存不足|资源不足|GPU不足|余额不足|无法创建|创建失败|开机失败|请更换主机/;
+const STRONG_FAILURE_TEXT = new RegExp(/已租满|租满|已满|售罄|库存不足|资源不足|GPU不足|余额不足|无法创建|创建失败|开机失败|请更换主机/.source + '|' + STOCK_CHANGED_TEXT.source);
 // AutoDL 下单前的架构提示（如“Blackwell架构的GPU（如50系列等）, 该架构的GPU需使用CUDA12.8及以上版本的CUDA”）。
 // 这类问题换主机也解决不了，识别后停止任务并说明，不反复点击。
 const SUBMIT_PROGRESS = /(?:正在|等待).{0,15}(?:处理|创建|提交|开机)|(?:处理|创建|提交|开机)中|(?:已|正在)排队|已(?:受理|提交)/;
@@ -176,12 +183,13 @@ export class AutoDLBrowserAdapter {
     this.runtimeDir = path.resolve(runtimeDir);
     this.profileDir = path.join(this.runtimeDir, 'browser-profile');
     this.context = null; this.page = null; this.sessionPage = null; this.prepared = null; this.probed = null;
+    this.sessionInteractionPage = null;
     this.previouslyReady = false; this.checkboxTimeoutMs = 5000;
     // 点击“创建并开机”后的观察时长；按钮仍在加载时最多等到 clickLoadingMs。测试中可缩短。
     this.clickOutcomeMs = 15000; this.clickLoadingMs = 65000; this.clickPollMs = 100; this.rejectGraceMs = 1500; this.rejectRecheckMs = 4000;
     // 镜像菜单标签页：保留时长、复用时等待展开标记的上限；imageReuse=false 表示本次运行不再复用。
     this.imageTab = null; this.imageTabTimer = null; this.imageTabTtlMs = 120000; this.imageExpandMs = 5000;
-    this.catalogTab = null;
+    this.catalogTab = null; this.priceTab = null;
     // 我的镜像下拉加载、社区镜像搜索结果与版本确认的等待上限。测试中可缩短。
     this.imageListWaitMs = 8000; this.communitySearchMs = 8000; this.communityConfirmMs = 10000;
     // 选地区后等待型号筛选显示的上限。测试中可缩短。
@@ -193,10 +201,12 @@ export class AutoDLBrowserAdapter {
     this.session = { state: 'not_open', ...SESSION_DETAILS.not_open, checkedAt: null };
     this.lastStatus = this.session.message;
   }
-  setSession(state, { checked = false } = {}) {
+  setSession(state, { checked = false, imageVerificationFailed = false } = {}) {
     // readySince：本次进入“会话可用”的时间（例如每次检查登录通过后）；网页据此在登录后自动刷新一次型号目录。
     const readySince = state === 'ready' ? (this.session?.state === 'ready' ? this.session.readySince : Date.now()) : null;
-    this.session = { state, ...SESSION_DETAILS[state], checkedAt: checked ? Date.now() : this.session.checkedAt, ...(readySince ? { readySince } : {}) };
+    const details = SESSION_DETAILS[state];
+    const message = state === 'human_required' && imageVerificationFailed ? IMAGE_VERIFICATION_MESSAGE : details.message;
+    this.session = { state, ...details, message, checkedAt: checked ? Date.now() : this.session.checkedAt, ...(readySince ? { readySince } : {}) };
     if (state === 'ready') this.previouslyReady = true;
     this.lastStatus = this.session.message;
     return this.sessionStatus();
@@ -240,11 +250,12 @@ export class AutoDLBrowserAdapter {
       context.on('close', () => {
         if (this.context !== context) return;
         this.context = null; this.page = null; this.sessionPage = null; this.prepared = null; this.probed = null;
-        clearTimeout(this.imageTabTimer); this.imageTab = null; this.catalogTab = null; this.cloneCache = null; this.setSession('closed');
+        this.sessionInteractionPage = null;
+        clearTimeout(this.imageTabTimer); this.imageTab = null; this.catalogTab = null; this.priceTab = null; this.cloneCache = null; this.setSession('closed');
       });
     }
-    // 镜像菜单、型号目录标签页只用于读取，不作为任务主页面。
-    const page = this.context.pages().find(p => !p.isClosed() && p !== this.imageTab && p !== this.catalogTab) || await this.context.newPage();
+    // 镜像菜单、型号目录和单卡价标签页只用于读取，不作为任务主页面。
+    const page = this.context.pages().find(p => !p.isClosed() && p !== this.imageTab && p !== this.catalogTab && p !== this.priceTab) || await this.context.newPage();
     this.page = page;
     page.setDefaultTimeout(12000); page.setDefaultNavigationTimeout(30000);
     page.on('close', () => {
@@ -256,7 +267,9 @@ export class AutoDLBrowserAdapter {
   }
   async login() {
     const page = await this.browser();
-    const target = this.sessionPage && !this.sessionPage.isClosed() ? this.sessionPage : page;
+    const interaction = this.sessionInteractionPage;
+    const target = INTERACTIVE_SESSION.has(this.session.state) && isAutoDLPage(interaction) ? interaction
+      : this.sessionPage && !this.sessionPage.isClosed() ? this.sessionPage : page;
     try {
       // 已打开的登录/验证页面保留；网络拒绝恢复后允许重试失败的核验页。
       // 准备中的任务表单不因“打开登录”被刷新。
@@ -284,27 +297,27 @@ export class AutoDLBrowserAdapter {
     const context = this.context;
     this.setSession('checking');
     try {
-      // 先只读观察现有登录/验证页；人工交互过程中不导航、不新开验证码页。
-      const isCheckPage = page => {
-        if (!page || page.isClosed()) return false;
-        try {
-          const url = new URL(page.url());
-          return url.origin === BASE && (isInstanceListUrl(url)
-            || /\/(?:login|register|signin)(?:[/.]|$)/i.test(url.pathname)
-            || /(?:^#\/?|\/)(?:login|register|signin)(?:[/?]|$)/i.test(url.hash));
-        } catch { return false; }
-      };
+      // 登录表单和验证提示可以出现在任意官方路径。先检查现有标签页，保留正在进行的人工操作。
       let tab = this.sessionPage;
-      const reusable = tab !== this.page && isCheckPage(tab);
-      const interactionPage = reusable ? tab : isCheckPage(this.page) ? this.page : null;
-      const interactionState = interactionPage ? classifySessionSnapshot(await readSessionSnapshot(interactionPage),
-        { previouslyReady: this.previouslyReady }) : null;
-      if (['login_required','expired','human_required'].includes(interactionState)) {
-        this.setSession(interactionState, { checked: true });
+      const hasCheckTab = tab !== this.page && isAutoDLPage(tab);
+      const pages = hasCheckTab ? [tab, this.page] : [this.page];
+      let interactionPage = null;
+      for (const candidate of pages) {
+        if (!isAutoDLPage(candidate)) continue;
+        const snapshot = await readSessionSnapshot(candidate);
+        const state = classifySessionSnapshot(snapshot, { previouslyReady: this.previouslyReady });
+        if (!INTERACTIVE_SESSION.has(state)) continue;
+        interactionPage = candidate;
+        this.setSession(state, { checked: true, imageVerificationFailed: snapshot.imageVerificationFailed });
+        break;
+      }
+      if (interactionPage) {
+        this.sessionInteractionPage = interactionPage;
         await interactionPage.bringToFront();
       } else {
-        // 没有未完成的人工交互时，再使用独立标签页读取实例列表正向证据。
-        if (!reusable) {
+        this.sessionInteractionPage = null;
+        // 只复用仍在实例列表的核验页。用户若已把它用于其它表单，保留原页。
+        if (!hasCheckTab || !isInstanceListUrl(new URL(tab.url()))) {
           tab = await context.newPage();
           this.sessionPage = tab;
           tab.on('close', () => { if (this.sessionPage === tab) this.sessionPage = null; });
@@ -314,8 +327,12 @@ export class AutoDLBrowserAdapter {
         const snapshot = await readSessionSnapshot(tab);
         const state = classifySessionSnapshot(snapshot, { previouslyReady: this.previouslyReady });
         const httpFailed = response && response.status() >= 400;
-        this.setSession(httpFailed && !['login_required','expired','human_required'].includes(state) ? 'error' : state, { checked: true });
-        if (['login_required','expired','human_required'].includes(state)) await tab.bringToFront();
+        this.setSession(httpFailed && !INTERACTIVE_SESSION.has(state) ? 'error' : state,
+          { checked: true, imageVerificationFailed: snapshot.imageVerificationFailed });
+        if (INTERACTIVE_SESSION.has(state)) {
+          this.sessionInteractionPage = tab;
+          await tab.bringToFront();
+        }
       }
     } catch (error) {
       const open = this.context === context && this.page && !this.page.isClosed();
@@ -328,8 +345,9 @@ export class AutoDLBrowserAdapter {
   async checkPage() {
     const snapshot = await readSessionSnapshot(this.page);
     const state = classifySessionSnapshot(snapshot, { previouslyReady: this.previouslyReady });
-    if (['login_required','expired','human_required'].includes(state)) {
-      this.setSession(state, { checked: true });
+    if (INTERACTIVE_SESSION.has(state)) {
+      this.sessionInteractionPage = this.page;
+      this.setSession(state, { checked: true, imageVerificationFailed: snapshot.imageVerificationFailed });
       fail(state === 'human_required' ? 'HUMAN_REQUIRED' : 'LOGIN_REQUIRED', this.session.message);
     }
     if (state === 'ready') this.setSession('ready', { checked: true });
@@ -375,7 +393,7 @@ export class AutoDLBrowserAdapter {
     if (await input.isChecked()) return;
     await label.click();
     await this.settle();
-    if (!(await input.isChecked())) fail('DOM_CHANGED', `未能选中“${name}”`);
+    if (!(await input.evaluateAll(isSingleCheckedRadio))) fail('DOM_CHANGED', `未能选中“${name}”`);
   }
   // control 读取匹配项并点击；name 用于错误提示，便于判断具体是哪个选项未生效。
   checkboxControl(label) {
@@ -812,12 +830,15 @@ export class AutoDLBrowserAdapter {
     this.imageTabTimer.unref?.();
   }
   // 使用独立的标签页和克隆缓存，避免影响监测任务所用页面。
-  async withModelTab(work, { code = 'GPU_CATALOG', label = '型号目录' } = {}) {
-    await this.browser();
-    const context = this.context, main = this.page, adapter = this;
-    const tab = await context.newPage();
-    tab.setDefaultTimeout(12000); tab.setDefaultNavigationTimeout(30000);
-    this.catalogTab = tab;
+  async withModelTab(work, { code = 'GPU_CATALOG', label = '型号目录', slot = 'catalogTab', runStep = work => work() } = {}) {
+    const adapter = this;
+    const { context, main, tab } = await runStep(async () => {
+      await this.browser();
+      const context = this.context, main = this.page, tab = await context.newPage();
+      tab.setDefaultTimeout(12000); tab.setDefaultNavigationTimeout(30000);
+      this[slot] = tab;
+      return { context, main, tab };
+    });
     const view = Object.create(this, {
       page: { value: tab, writable: true },
       cloneCache: { value: null, writable: true },
@@ -827,9 +848,11 @@ export class AutoDLBrowserAdapter {
     try {
       return await work(view, tab);
     } finally {
-      if (this.catalogTab === tab) this.catalogTab = null;
       await tab.close().catch(() => {});
-      if (this.context !== context || !main || main.isClosed()) { this.page = null; this.prepared = null; this.probed = null; this.setSession('closed'); }
+      if (this[slot] === tab) this[slot] = null;
+      if (this.context === context && this.page === main && main.isClosed()) {
+        this.page = null; this.prepared = null; this.probed = null; this.setSession('closed');
+      }
     }
   }
   // 只读同地区官方克隆表单的型号筛选，不勾选目标型号或提交表单。
@@ -870,6 +893,35 @@ export class AutoDLBrowserAdapter {
       return { checkedAt: Date.now(), regions: rows };
     });
   }
+  // 用一个独立的创建页遍历各地区的按量计费列表，只操作筛选和分页。
+  async gpuUnitPrices(regions, { runStep = work => work(), onRegion = () => {} } = {}) {
+    return this.withModelTab(async (view, tab) => {
+      const readStep = work => runStep(async () => {
+        if (tab.isClosed()) fail('PRICE_TAB_CLOSED', '单卡价标签页已关闭');
+        return work();
+      });
+      const openPriceList = async () => {
+        await readStep(() => view.goto(`${BASE}/create`));
+        await readStep(() => view.radio('按量计费'));
+      };
+      await openPriceList();
+      let reopenList = false;
+      for (const region of regions) {
+        let row;
+        try {
+          if (reopenList) await openPriceList();
+          row = await readRegionUnitPrices(view, region, readStep);
+          reopenList = false;
+        } catch (error) {
+          if (SESSION_ERRORS.includes(error.code) || ['BUSY', 'PRICE_TAB_CLOSED', 'SESSION_CHANGED'].includes(error.code) || tab.isClosed()) throw error;
+          // 地区或翻页超时后，迟到的请求可能覆盖表格。下一个地区从重新加载的列表开始。
+          reopenList = true;
+          row = { region, error: error instanceof AppError ? error.message : '读取单卡价失败，请重新同步' };
+        }
+        onRegion(row);
+      }
+    }, { slot: 'priceTab', code: 'PRICE_TAB_CLOSED', label: '单卡价', runStep });
+  }
   async selectImage(c) {
     const cascader = await this.openImageMenu();
     await this.chooseImagePath(c.imagePath);
@@ -903,8 +955,31 @@ export class AutoDLBrowserAdapter {
       close: () => tab.close().catch(() => {}),
     };
   }
-  async prepare(t, candidate, source) {
+  async requireAvailableHost(candidate, config, source) {
+    const hosts = await this.readHosts(candidate.region, config.gpuModel);
+    const host = hosts.find(row => row.id === candidate.id);
+    if (!host || candidateReasons(host, config, source).length)
+      fail('RESOURCE_GONE', '候选主机的库存或配置已变化，未提交，继续监测', RACE);
+    return host;
+  }
+  async selectHost(candidate, config, source) {
+    const form = this.page, url = form.url();
+    try {
+      // 翻回候选所在页或滚动段，再精确选中主机。
+      await this.locateHost(candidate.id);
+      await this.radio(candidate.id);
+    } catch (error) {
+      // 选中时表格可能刷新。仅在原表单中重新读取该候选，并优先识别登录或人工验证问题。
+      if (this.page === form && !form.isClosed()) {
+        await this.checkPage();
+        if (form.url() === url) await this.requireAvailableHost(candidate, config, source);
+      }
+      throw error;
+    }
+  }
+  async prepare(t, candidate, source, { previewOnly = false } = {}) {
     const c = t.config, started = Date.now(), reuse = this.canReuseProbe(t, candidate);
+    this.prepared = null;
     this.probed = null;
     // 提交前保存实例全集作为对账基线：与表单准备并行，在点击前读取完成。
     const baseline = await this.startBaseline(c.gpuModel);
@@ -917,13 +992,21 @@ export class AutoDLBrowserAdapter {
         else await this.goto(`${BASE}/create`);
       }
       // 复用时这些选项通常已是所需状态，只核对、不点击也不等待。
-      await this.radio('按量计费'); await this.radio(candidate.region); await this.selectModel(c.gpuModel, c.mode); await this.radio(String(c.gpuCount));
+      await this.radio('按量计费');
+      try {
+        await this.radio(candidate.region);
+        await this.selectModel(c.gpuModel, c.mode);
+        await this.radio(String(c.gpuCount));
+      } catch (error) {
+        // 扫描刚命中的地区、型号或卡数在核验时可能因库存变化而不可选。
+        if (error.code === 'OPTION_DISABLED')
+          throw new AppError('RESOURCE_GONE', messageOf(error) + '，候选资源已变化，继续监测', RACE);
+        throw error;
+      }
       const scan = await this.scanHosts(candidate.region,{config:c,source,untilId:candidate.id}), current = scan.hosts.find(h => h.id === candidate.id);
       if (!current && scan.stalled) fail('PAGE_STUCK', '提交前找回候选主机时资源列表翻页没有前进；本次未提交', LIMITED_RETRY);
       if (!current || candidateReasons(current,c,source).length) throw new AppError('RESOURCE_GONE', '候选主机库存或价格已改变，继续监测', RACE);
-      // 翻回候选所在页/滚动段，避免选择错误的同号节点。
-      await this.locateHost(candidate.id);
-      await this.radio(candidate.id);
+      await this.selectHost(candidate, c, source);
       // 有的主机要求多卡起租（rent_mode，如“该主机2卡起租”）：选中后平台会把 GPU 数量改大或让原数量不可选。
       // 这台主机满足不了任务的卡数，换下一台；不当作页面故障停下任务。
       await this.checkGpuCountKept(c.gpuCount);
@@ -952,14 +1035,21 @@ export class AutoDLBrowserAdapter {
         const row = before.find(i => hasId(i, c.sourceId));
         this.checkCloneSourceSnapshot(c, row && { ...row, id: c.sourceId }, source);
       }
+      const host = await this.requireAvailableHost(candidate, c, source);
       const money = parseQuoteText(await this.page.locator('body').innerText());
-      const quote = { host:current, gpuCount:c.gpuCount, extraDiskGB, copyDataDisk: c.mode === 'clone' && !!new URL(this.page.url()).searchParams.get('copy_data_disk'),
+      const quote = { host, gpuCount:c.gpuCount, extraDiskGB, copyDataDisk: c.mode === 'clone' && !!new URL(this.page.url()).searchParams.get('copy_data_disk'),
         ...money, baselineIds: [...new Set(before.map(instance => instance.id))], imageVerified:true, image, ...(imageKey ? { imageKey } : {}), preparedAt:Date.now(),
         timing:{ reused:reuse, formMs, totalMs:Date.now() - started } };
       const reasons = verifyQuote(quote,c,source);
       if (reasons.length) fail('QUOTE', `最终费用或配置校验失败：${reasons.join('、')}`);
-      if (!(await (await this.submitButton()).isEnabled())) fail('SUBMIT_DISABLED', 'AutoDL 的“创建并开机”按钮不可用，请检查余额、镜像与配置');
-      this.prepared = { taskId:t.id, quote, source, sourceCheckedAt: c.mode === 'clone' ? baseline.navigatedAt : null }; return quote;
+      if (previewOnly) return quote;
+      if (!(await (await this.submitButton()).isEnabled())) {
+        // 核验报价期间库存还可能变化，区分候选失效与其他导致按钮不可用的原因。
+        await this.requireAvailableHost(candidate, c, source);
+        fail('SUBMIT_DISABLED', 'AutoDL 的“创建并开机”按钮不可用，请检查余额、镜像与配置');
+      }
+      this.prepared = { taskId:t.id, quote, source, sourceCheckedAt: c.mode === 'clone' ? baseline.navigatedAt : null };
+      return quote;
     } finally { await baseline.close(); await imageCheck?.close(); }
   }
   // 此前被拒绝或确认未创建的点击之后（30分钟内），实例列表出现了与任务相符的新实例：可能是平台延迟创建，停止并请用户核对，不再点击。
@@ -1052,7 +1142,7 @@ export class AutoDLBrowserAdapter {
     this.verifyPreparation(t, quote);
     await this.checkPage();
     const selected = this.radioLabel(quote.host.id).locator('input[type=radio]');
-    if (!(await selected.isChecked())) throw new AppError('SELECTION_CHANGED','候选主机选择已改变（可能已被占用），重新监测',RACE);
+    if (!(await selected.evaluateAll(isSingleCheckedRadio))) fail('SELECTION_CHANGED', '候选主机选择已改变（可能已被占用），未提交，继续监测', RACE);
     const freshHosts = await this.readHosts(quote.host.region,t.config.gpuModel), host = freshHosts.find(h=>h.id===quote.host.id);
     const money = parseQuoteText(await this.page.locator('body').innerText());
     const freshQuote = {...quote,host:host || {},...money};
@@ -1097,10 +1187,13 @@ export class AutoDLBrowserAdapter {
     const finalQuote = await this.verifyPreparedForm(t, quote);
     if (finalQuote.hourly !== freshQuote.hourly || finalQuote.storageDaily !== freshQuote.storageDaily)
       throw new AppError('QUOTE_CHANGED', '余额/源实例检查期间报价改变，未提交，重新监测', RACE);
-    const button = await this.submitButton({ race: true });
     await this.markClickSignals();
+    // 记录页面提示耗时期间按钮可能变灰，此时尚未进入点击边界，可以恢复监测。
+    const button = await this.submitButton({ race: true });
+    const enabled = await button.isEnabled();
     if (t.state === 'paused' || t.state === 'cancelled') fail('CANCELLED', '任务已暂停或停止，未提交');
     if (this.page !== formPage || formPage.url() !== formUrl) fail('PREPARATION', '点击前已离开核验过的表单，未提交');
+    if (!enabled) fail('RESOURCE_GONE', '点击前提交按钮已不可用，未提交，继续监测', RACE);
     const timeForClick = () => {
       const now = Date.now(), taskRemaining = t.deadlineAt - now;
       if (!(taskRemaining > 0)) fail('TASK_EXPIRED', '监测时限已到，尚未点击租用按钮');
@@ -1292,7 +1385,7 @@ export class AutoDLBrowserAdapter {
       try { await fs.rm(target,{recursive:true,force:true,maxRetries:3,retryDelay:100}); }
       catch { fail('PROFILE_BUSY','专用浏览器资料仍被占用，未能完整清除；请关闭该窗口后重试退出'); }
     }
-    this.context=null;this.page=null;this.sessionPage=null;this.prepared=null;this.probed=null;this.imageTab=null;this.catalogTab=null;this.cloneCache=null;this.previouslyReady=false;
+    this.context=null;this.page=null;this.sessionPage=null;this.sessionInteractionPage=null;this.prepared=null;this.probed=null;this.imageTab=null;this.catalogTab=null;this.priceTab=null;this.cloneCache=null;this.previouslyReady=false;
     this.setSession('not_open',{checked:true});
     return {session:this.sessionStatus(),message:'已退出本项目的 AutoDL 登录并清除专用浏览器资料；云端实例与数据盘保留'};
   }

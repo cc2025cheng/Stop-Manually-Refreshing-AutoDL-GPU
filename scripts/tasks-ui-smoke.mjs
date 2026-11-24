@@ -40,12 +40,32 @@ try {
   await page.goto(base);await page.waitForFunction(()=>document.querySelector('#connection').textContent==='已连接');
   const form=page.locator('#task-form'),field=name=>form.locator('[name='+name+']'),dialog=page.locator('#task-conflict-dialog');
   await selectSyntheticImage(page);await field('gpuModel').selectOption('RTX 4090');await field('pollSeconds').fill('1');await field('extraDiskGB').fill('50');
-  await field('balanceGuard').uncheck();await field('action').selectOption('execute');await field('paidConsent').check();
-  await page.locator('#submit-task').click();await dialog.waitFor({state:'visible'});
+  await field('balanceGuard').uncheck();await field('action').selectOption('execute');
+  const start = page.getByRole('button', { name: '启动自动创建并开机', exact: true });
+  assert.equal(await form.locator('#consent-label, [name=paidConsent], .form-footnote').count(), 0);
+  assert.equal(await page.locator('#task-queue').isHidden(), true);
+  await page.locator('#open-task-queue').click();
+  assert.equal(await page.locator('[data-view=task-queue]').getAttribute('aria-current'), 'page');
+  assert.equal(await page.evaluate(() => document.activeElement.id), 'queue-title');
+  await page.locator('#dashboard').waitFor({ state: 'hidden' });
+  await page.locator('[data-view=dashboard]').click();
+  assert.equal(await field('pollSeconds').inputValue(), '1');
+  assert.equal(await field('extraDiskGB').inputValue(), '50');
+  await field('pollSeconds').fill('0');
+  await start.click();
+  assert.equal(posts.length, 0);
+  await field('pollSeconds').fill('1');
+  await field('name').press('Enter');
+  await form.evaluate(node => node.requestSubmit());
+  assert.equal(posts.length, 0);
+  await start.click();
+  await dialog.waitFor({ state: 'visible' });
+  assert.equal(posts.length, 1);
+  assert.equal(posts[0].paidConsent, true);
   assert.match(await page.locator('#conflict-old').textContent(),/CUDA 13\.0/);assert.match(await page.locator('#conflict-error').textContent(),/13\.0.*失效/);
   assert.match(await page.locator('#conflict-current').textContent(),/CUDA 12\.1/);assert.match(await page.locator('#conflict-current').textContent(),/自动提交并开机/);
   assert.equal(await page.locator('#replace-task').isVisible(),true);assert.equal(old.state,'attention');assert.equal(app.store.tasks().length,1);
-  await page.locator('#conflict-close').click();assert.equal(await field('pollSeconds').inputValue(),'1');assert.equal(await field('extraDiskGB').inputValue(),'50');assert.equal(await field('paidConsent').isChecked(),true);
+  await page.locator('#conflict-close').click();assert.equal(await field('pollSeconds').inputValue(),'1');assert.equal(await field('extraDiskGB').inputValue(),'50');assert.equal(await start.isVisible(),true);
   await page.locator('#submit-task').click();await dialog.waitFor({state:'visible'});await page.locator('#conflict-view').click();await page.locator('#task-dialog').waitFor({state:'visible'});
   assert.match(await page.locator('#detail-content').textContent(),/13\.0.*失效/);await page.locator('#close-dialog').click();
   await page.locator('#submit-task').click();await dialog.waitFor({state:'visible'});
@@ -59,6 +79,7 @@ try {
   const next=app.store.tasks()[0];assert.equal(old.state,'cancelled');assert.equal(old.replacedBy,next.id);assert.equal(next.replacesTaskId,old.id);
   assert.equal(next.config.cuda,'12.1');assert.equal(next.config.pollSeconds,1);assert.equal(next.config.extraDiskGB,50);assert.equal(next.config.action,'execute');assert.equal(next.config.paidConsent,true);assert.equal(next.operation,null);
   assert.equal(posts.at(-1).replaceTaskId,old.id);assert.equal(posts.at(-1).pollSeconds,'1');
+  assert.equal(posts.at(-1).paidConsent, true);
 
   // 停止后仍保留的提交必须阻止重建，不能因状态 cancelled 就重复租用。
   app.store.patch(next,{state:'cancelled',operation:{stage:'click_started',at:1},lastError:'提交结果需核对'});
@@ -73,13 +94,17 @@ try {
   assert.equal(await field('pollSeconds').inputValue(),'1');assert.equal(app.store.tasks().length,2);
   // 已停止的不明提交：详情页可重新核对实例列表；合成列表没有新增实例时保留记录，继续防止重复创建。
   legacyConflict=false;app.store.patch(next,{operation:{...next.operation,at:Date.now()-3*60000,baselineIds:[]}});await page.evaluate(()=>refresh());
+  await page.locator('[data-view=task-queue]').click();
   await page.locator(`[data-detail="${next.id}"]`).click();await page.locator('#task-dialog').waitFor({state:'visible'});
   assert.equal(await page.locator('#attach-form').count(),1);const recheck=page.locator('#detail-content [data-command="recheck"]');assert.equal(await recheck.count(),1);
   page.once('dialog',confirmDialog=>void confirmDialog.accept());await recheck.click();
   await page.waitForFunction(()=>document.querySelector('#toast').textContent.includes('已保留提交记录'));
   assert.equal(next.operation.stage,'click_started');assert.equal(next.state,'cancelled');assert.ok(next.logs.some(l=>/重新核对/.test(l.message)));
-  await page.locator('#close-dialog').click();await page.locator('#submit-task').click();
+  await page.locator('#close-dialog').click();
+  await page.locator('[data-view=dashboard]').click();
+  await page.locator('#submit-task').click();
   await dialog.waitFor({state:'visible'});assert.equal(app.store.tasks().length,2);assert.equal(await page.locator('#replace-task').isHidden(),true);await page.locator('#conflict-close').click();
+  await page.locator('[data-view=task-queue]').click();
   // 已受理不等于已绑定：两处入口都不得把未绑定提交当成可恢复监测。
   const resume=page.locator(`[data-command="resume"][data-id="${next.id}"]`);
   app.store.patch(next,{state:'attention',operation:{...next.operation,stage:'accepted',receipt:{acceptedAt:Date.now()}}});
@@ -98,19 +123,40 @@ try {
   await page.waitForFunction(()=>document.querySelector('#detail-state').textContent.includes('验证实例与数据'));
   assert.equal(next.operation.receipt.instanceId,'synthetic-bound-target');assert.equal(next.state,'verifying');
   await page.locator('#close-dialog').click();
-  // 任务队列：两栏布局下与左侧表单底部对齐，任务多时在队列内部滚动；可以收起，刷新页面后保持。
+  // 独立队列页里长列表在面板内部滚动。收起状态在刷新页面后继续生效。
   await page.setViewportSize({width:1440,height:1080});
   for(let i=0;i<10;i++){const extra=app.store.create(normalizeConfig(configInput({name:'合成队列任务 '+(i+1)})));app.store.patch(extra,{state:'cancelled',lastScan:{at:Date.now(),count:10,summary:'合成扫描摘要：北京B区（1 页，已到末页），用于验证队列滚动'}});}
   await page.waitForFunction(()=>document.querySelector('#task-count').textContent==='12');
-  const queue=await page.evaluate(()=>{const list=document.querySelector('#tasks'),panel=document.querySelector('#queue-panel'),composer=document.querySelector('.composer'),column=document.querySelector('.task-column');
-    return {scrolls:list.scrollHeight>list.clientHeight+10,columnBottom:column.getBoundingClientRect().bottom,composerBottom:composer.getBoundingClientRect().bottom,panelHeight:panel.getBoundingClientRect().height};});
-  assert.equal(queue.scrolls,true);assert.ok(Math.abs(queue.columnBottom-queue.composerBottom)<=2,JSON.stringify(queue));assert.ok(queue.panelHeight>=390,JSON.stringify(queue));
+  const list = page.locator('#tasks');
+  for (const width of [1440, 390, 320]) {
+    await page.setViewportSize({ width, height: 844 });
+    assert.equal(await list.evaluate(node => node.scrollHeight > node.clientHeight + 10), true, 'queue should scroll at ' + width);
+    assert.equal(await list.evaluate(node => node.scrollWidth > node.clientWidth + 1), false, 'queue overflow at ' + width);
+  }
+  await list.evaluate(node => { node.scrollTop = 300; });
+  const scrollTop = await list.evaluate(node => node.scrollTop);
+  assert.ok(scrollTop >= 250);
+  app.store.patch(app.store.tasks()[0], { lastProgress: '合成队列更新' });
+  await page.evaluate(() => refresh());
+  assert.equal(await list.evaluate(node => node.scrollTop), scrollTop);
+  await list.evaluate(node => { node.scrollTop = 0; });
+  await page.locator('#toast').waitFor({ state: 'hidden', timeout: 10000 });
+  await page.setViewportSize({ width: 1440, height: 1080 });
+  await page.screenshot({ path: path.join(root, 'docs', 'task-queue.png') });
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.screenshot({ path: path.join(root, 'docs', 'task-queue-mobile.png') });
   await page.locator('#toggle-queue').click();
   assert.equal(await page.locator('#tasks').isHidden(),true);const folded=(await page.locator('#queue-summary').textContent()).match(/已收起：进行中 (\d+) 个，需要处理 (\d+) 个，其余 (\d+) 个/);
   assert.ok(folded&&Number(folded[1])+Number(folded[2])+Number(folded[3])===12,String(folded));
-   await page.reload();await page.waitForFunction(()=>document.querySelector('#task-count').textContent==='12');
-  assert.equal(await page.locator('#tasks').isHidden(),true);assert.equal(await page.locator('#toggle-queue').textContent(),'展开');
-  await page.locator('#toggle-queue').click();assert.equal(await page.locator('#tasks').isVisible(),true);
+  await page.reload();
+  await page.waitForFunction(() => document.querySelector('#task-count').textContent === '12');
+  await page.locator('[data-view=task-queue]').click();
+  assert.equal(await list.isHidden(), true);
+  assert.equal(await page.locator('#toggle-queue').getAttribute('aria-expanded'), 'false');
+  assert.equal(await page.locator('#toggle-queue').textContent(), '展开');
+  await page.locator('#toggle-queue').click();
+  assert.equal(await list.isVisible(), true);
+  assert.equal(await page.locator('#toggle-queue').getAttribute('aria-expanded'), 'true');
   // 详情日志：往下翻看旧日志时，每2秒的刷新和新增日志都不会把它弹回最上面。
   const logged=app.store.tasks()[0];app.store.patch(logged,{logs:Array.from({length:60},(_,i)=>({at:Date.now()-(60-i)*1000,level:'info',message:'合成日志第 '+(i+1)+' 条：用于验证滚动位置在刷新后保持不变'}))});
   await page.locator('[data-detail="'+logged.id+'"]').click();
@@ -127,7 +173,7 @@ try {
   assert.equal(after.key,before.key,JSON.stringify({before,after}));assert.ok(after.scrollTop>=before.scrollTop,JSON.stringify({before,after}));
   await page.locator('#close-dialog').click();
   assert.equal(app.store.data.notifications.length,0);assert.equal(forbiddenCalls,0);assert.deepEqual(blocked,[]);assert.deepEqual(errors,[]);
-   console.log('任务界面回归通过，覆盖显式重建、不明提交重新核对后保留记录并阻止重复创建、旧后台提示、队列和日志的刷新恢复，以及 320～1440px 布局。使用隔离会话和合成任务。');
+   console.log('任务界面回归通过，覆盖点击启动付费任务、启动前校验、字段回车和直接提交表单无授权、显式重建、不明提交重新核对后保留记录并阻止重复创建、旧后台提示、队列和日志的刷新恢复，以及 320～1440px 布局。使用隔离会话和合成任务。');
 } finally {
   await browser?.close();await app?.close();const target=path.resolve(dir);
   assert.equal(path.dirname(target),path.resolve(os.tmpdir()));assert.ok(path.basename(target).startsWith('autodl-tasks-ui-isolated-'));fs.rmSync(target,{recursive:true,force:true});

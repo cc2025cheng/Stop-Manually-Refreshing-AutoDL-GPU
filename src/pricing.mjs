@@ -21,7 +21,7 @@ export async function previewPricing(adapter,config,{clock=()=>Date.now()}={}) {
     scannedHosts:observation.hosts.length,matchingHosts:listed.length,
     reasons:[...reasons].map(([reason,count])=>({reason,count})),
   };
-  const quote=candidate?await adapter.prepare(task,candidate,observation.source):null;
+  const quote=candidate?await adapter.prepare(task,candidate,observation.source,{previewOnly:true}):null;
   if(candidate && !quote)fail('PRICE_UNKNOWN','配置页面未返回完整官方报价，请重新读取；不会用列表单卡价估算');
   if(quote && (!(Number.isFinite(quote.hourly)&&quote.hourly>0) || !(Number.isFinite(quote.storageDaily)&&quote.storageDaily>=0)))
     fail('PRICE_UNKNOWN','无法读取完整官方配置报价与磁盘日费；不会用预设价格代替');

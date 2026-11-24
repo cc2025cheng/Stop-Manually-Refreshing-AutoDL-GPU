@@ -68,7 +68,6 @@ function rememberImageMenu(menu){
 function invalidateImagePath(){
   const form=$('#task-form');form.elements.imagePath.value='';
   if(currentMode==='create')form.elements.cuda.value='';
-  window.clearPricing?.();
 }
 function resetImageLevels(from){
   for(let i=from;i<4;i++){
@@ -95,7 +94,7 @@ function restoreImageMenus(wanted){
     if(!menu.options.some(item=>item.label===wanted[level]&&!item.disabled))break;
     imageSelects[level].value=wanted[level];prefix.push(wanted[level]);
   }
-  writeImageSelection();window.renderBudget?.();return prefix;
+  writeImageSelection();return prefix;
 }
 function missingImageLevel(){
   const prefix=[];
@@ -137,14 +136,13 @@ function updateImageForm(){
   }
   // CUDA 不单独显示：新建由第四级镜像带入隐藏字段，克隆随源实例。
   form.elements.cuda.required=create;
-  $('#cuda-hint').textContent=create?(imageSourceMode()==='official'?'新建时 CUDA 随下方选择的官方镜像带入':imageSourceMode()==='private'?'新建时 CUDA 取自所选镜像的“原基础镜像信息”':'新建时 CUDA 取自所选社区镜像版本的说明')+'，宿主驱动需支持它；扩容数据盘可能在关机后继续计费。':'克隆原样复制源实例的系统盘，Python、PyTorch、CUDA 与源实例相同，不需要填写。首次检查时从 AutoDL 克隆页读取源环境 CUDA，只选驱动支持它的主机；读到的版本写在任务日志中。';
   form.elements.imagePath.required=create;form.elements.imagePath.disabled=!create;
   renderImages();
 }
 async function syncImageMenus(){
   if(imageLoading||currentMode!=='create'||!accountReady())return;
   const revision=++imageRevision,wanted=imageSelectionValues(),missing=missingImageLevel();
-  imageLoading=true;window.clearPricing?.();
+  imageLoading=true;
   imageMessage=missing===null?'正在刷新当前镜像路径的官方菜单…':'正在读取 AutoDL 官方'+imageNames[missing]+'选项…';renderImages();
   try{
     // 缺项只补读一级；已有菜单则刷新当前路径，并保留仍有效的选择。
@@ -255,8 +253,7 @@ function fillCommunityOptions(keep){
   }));
   select.value=result?.versions.some(item=>item.version===keep&&item.selectable)?keep:'';
 }
-// 换镜像会让旧报价失效：报价签名包含镜像来源与镜像身份。
-function customSelectionChanged(){writeImageSelection();window.clearPricing?.();renderImages();window.renderBudget?.();}
+function customSelectionChanged(){writeImageSelection();renderImages();}
 function renderCustomImages(){
   const source=imageSourceMode(),create=currentMode==='create',ready=accountReady(),busy=!!browserAction||!!accountBusy;
   $('#private-image-fields').classList.toggle('hidden',source!=='private');

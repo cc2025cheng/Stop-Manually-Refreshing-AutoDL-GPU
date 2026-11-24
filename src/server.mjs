@@ -12,6 +12,7 @@ import { normalizeGpuCatalog, catalogModelCount } from './gpu-catalog.mjs';
 import { officialPricing } from './matching.mjs';
 import { blocksTask, sameTaskResource, canReplaceTask, conflictError } from './task-conflicts.mjs';
 import { previewPricing, pricingKey, QUOTE_MAX_AGE } from './pricing.mjs';
+import { normalizeGpuUnitPrices } from './gpu-unit-prices.mjs';
 import { normalizeImagePrefix, normalizeCustomImageRequest, createImageSource } from './images.mjs';
 import { Wallet, minimumBudget, availableMilli } from './wallet.mjs';
 import { validateCloneSource, publicInstance } from './instances.mjs';
@@ -21,6 +22,13 @@ import { AutoDLBrowserAdapter } from './adapters/autodl.mjs';
 import { AiAssistant, AI_PROVIDERS } from './ai.mjs';
 import { normalizePlanInput, extractConstraints, buildPlan, normalizeImageHint, findOfficialImagePath } from './env-plan.mjs';
 export const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const backgroundFiles = new Map([
+  ['/backgrounds/forest.webp', 'backgrounds/forest.webp'],
+  ['/backgrounds/violet.webp', 'backgrounds/violet.webp'],
+  ['/backgrounds/blossom.webp', 'backgrounds/blossom.webp'],
+  ['/backgrounds/maple.webp', 'backgrounds/maple.webp'],
+  ['/backgrounds/sky.webp', 'backgrounds/sky.webp'],
+]);
 export const npmCommand = process.platform === 'win32' ? 'npm.cmd' : 'npm';
 export function serverPort(value = process.env.PORT) {
   const text = value?.trim() || '8787';
@@ -211,6 +219,7 @@ function initializeApplication({ runtimeDir, adapters: suppliedAdapters, startEn
   let workersStopped;
   const stopWorkers = () => workersStopped ??= Promise.all([engine.stop(), notifier.stop()]);
   let pricePreview = null;
+  let gpuUnitPrices = normalizeGpuUnitPrices(store.data.gpuUnitPrices), gpuPriceSync = null;
   let instanceSync = { instances: [], checkedAt: null, error: null };
   // 本会话最近一次只读读取的“我的镜像”目录与社区镜像版本（仅内存），记下读取时的登录会话。建任务时据此核对所选镜像；
   // 重新检查登录、退出或会话变化后作废，避免换账号后沿用旧目录。
@@ -253,6 +262,56 @@ function initializeApplication({ runtimeDir, adapters: suppliedAdapters, startEn
     if(engine.busy || engine.stopping) fail('BUSY','正在执行页面操作，请稍后重试；如持续忙碌，请先暂停真实任务',{status:409});
     engine.busy=true;
     try { return await work(); } finally { engine.busy=false; }
+  }
+  async function syncGpuUnitPrices(preferredRegions) {
+    if (gpuPriceSync) fail('BUSY', 'GPU 单价正在同步，请稍候', { status: 409 });
+    requireSession();
+    if (typeof adapters.autodl.gpuUnitPrices !== 'function') fail('GPU_PRICES', '当前后台还不支持同步 GPU 单价');
+    const regions = [...new Set([...preferredRegions, ...REGIONS])];
+    const session = sessionMark(), startedAt = Date.now(), updated = [], failed = [];
+    function requireSameSession() {
+      requireSession();
+      if (session !== sessionMark()) fail('SESSION_CHANGED', 'AutoDL 会话已切换，请重新同步单价', { status: 409 });
+    }
+    const runStep = async work => {
+      // 有监测任务时留出一个引擎调度周期，再去争用浏览器锁。
+      if (taskCounts(store.tasks()).active) await new Promise(resolve => setTimeout(resolve, 500));
+      return browserWork(async () => {
+        requireSameSession();
+        const result = await work();
+        requireSameSession();
+        return result;
+      }, { waitMs: imageBusyWaitMs });
+    };
+    const onRegion = row => {
+      requireSameSession();
+      if (engine.stopping) fail('BUSY', '后台正在停止，已结束单价同步', { status: 409 });
+      const entry = normalizeGpuUnitPrices({ regions: [row] })?.regions[0];
+      if (entry) {
+        const cache = normalizeGpuUnitPrices({ regions: [entry, ...(gpuUnitPrices?.regions || [])] });
+        store.patchData({ gpuUnitPrices: cache });
+        gpuUnitPrices = cache;
+        updated.push(entry.region);
+      } else failed.push({ region: row.region, reason: redact(row.error || '未读到单价') });
+      gpuPriceSync.done++;
+      gpuPriceSync.region = regions[gpuPriceSync.done] || null;
+    };
+    gpuPriceSync = { done: 0, total: regions.length, region: regions[0] };
+    let interrupted = null;
+    try {
+      try { await adapters.autodl.gpuUnitPrices(regions, { runStep, onRegion }); }
+      catch (error) {
+        if (!updated.length || !(error instanceof AppError)) throw error;
+        interrupted = redact(error.message);
+      }
+      if (!updated.length) {
+        const detail = failed[0];
+        fail('GPU_PRICES', '未能更新单卡价' + (detail ? '。' + detail.region + '读取结果：' + detail.reason : '，请检查 AutoDL 页面后重试'), { status: 502 });
+      }
+      return { cache: gpuUnitPrices, updated, failed, interrupted, elapsedMs: Date.now() - startedAt };
+    } finally {
+      gpuPriceSync = null;
+    }
   }
   function checkTaskSlot(config, replaceTaskId = null) {
     const replaces = replaceTaskId ? store.get(replaceTaskId) : null;
@@ -303,7 +362,7 @@ function initializeApplication({ runtimeDir, adapters: suppliedAdapters, startEn
     try {
       const host = assertLocalRequest(req);
       const url = new URL(req.url,`http://${host}`);
-      if (url.pathname === '/api/health' && req.method === 'GET') return json(res,200,{ok:true,version:'0.3.0'});
+      if (url.pathname === '/api/health' && req.method === 'GET') return json(res,200,{ok:true,version:'0.4.0'});
       if(url.pathname.startsWith('/api/')) {
         if(req.headers['x-local-token'] !== token) fail('TOKEN','本地访问令牌无效，请重新加载页面',{status:403});
         if (req.method === 'GET' && url.pathname === '/api/server/status')
@@ -312,7 +371,8 @@ function initializeApplication({ runtimeDir, adapters: suppliedAdapters, startEn
           browser:{status:adapters.autodl.lastStatus || '会话不可用',busy:engine.busy,
             session:adapters.autodl.sessionStatus?.() || {state:'unavailable',label:'会话不可用',message:'请打开专用浏览器并核验登录',checkedAt:null,browserOpen:false}},
           autodlInstances: adapters.autodl.sessionStatus?.()?.state === 'ready' ? instanceSync : {instances:[],checkedAt:null,error:null},
-          wallet:wallet.publicState(),credentialStorage:store.secretStorage.publicState(),regions:REGIONS,gpuCatalog:normalizeGpuCatalog(store.data.gpuCatalog),ai:ai.publicState(),aiProviders:AI_PROVIDERS,server:serverState(),now:Date.now()});
+          wallet:wallet.publicState(),credentialStorage:store.secretStorage.publicState(),regions:REGIONS,gpuCatalog:normalizeGpuCatalog(store.data.gpuCatalog),
+          gpuUnitPrices, gpuPriceSync, ai:ai.publicState(),aiProviders:AI_PROVIDERS,server:serverState(),now:Date.now()});
         if(req.method !== 'POST') fail('METHOD','不支持的请求方法',{status:405});
         if(!(req.headers['content-type'] || '').startsWith('application/json')) fail('CONTENT_TYPE','控制请求需使用 JSON',{status:415});
         const data = await body(req);
@@ -407,6 +467,12 @@ function initializeApplication({ runtimeDir, adapters: suppliedAdapters, startEn
               fail('GPU_CATALOG', '当前后台不支持从克隆表单核对型号');
             return adapters.autodl.checkCloneModel(config);
           }, { waitMs: imageBusyWaitMs }));
+        }
+        if(url.pathname === '/api/pricing/unit-prices') {
+          const preferred = data.preferredRegions ?? [];
+          if (!Array.isArray(preferred) || preferred.length > REGIONS.length || preferred.some(region => !REGIONS.includes(region)))
+            fail('CONFIG', '同步单价时请使用支持的地区');
+          return json(res, 200, await syncGpuUnitPrices(preferred));
         }
         if(url.pathname === '/api/pricing/preview') {
           const config=normalizeConfig({...data,action:'observe',paidConsent:false});
@@ -512,7 +578,13 @@ function initializeApplication({ runtimeDir, adapters: suppliedAdapters, startEn
         fail('NOT_FOUND','接口不存在',{status:404});
       }
       if(req.method!=='GET') fail('METHOD','不支持的请求方法',{status:405});
-      const assets = {'/':'index.html','/index.html':'index.html','/app.js':'app.js','/account.js':'account.js','/images.js':'images.js','/ai.js':'ai.js','/plan.js':'plan.js','/project-files.js':'project-files.js','/style.css':'style.css','/favicon.svg':'favicon.svg'};
+      const backgroundFile = backgroundFiles.get(url.pathname);
+      if (backgroundFile) {
+        const content = fs.readFileSync(path.join(ROOT, 'public', backgroundFile));
+        res.writeHead(200, { 'Content-Type': 'image/webp', 'Cache-Control': 'no-cache' });
+        return res.end(content);
+      }
+      const assets = {'/':'index.html','/index.html':'index.html','/app.js':'app.js','/account.js':'account.js','/images.js':'images.js','/ai.js':'ai.js','/plan.js':'plan.js','/project-files.js':'project-files.js','/background.js':'background.js','/style.css':'style.css','/favicon.svg':'favicon.svg'};
       const asset=assets[url.pathname];
       if(!asset) fail('NOT_FOUND','页面不存在',{status:404});
       const contentType=asset.endsWith('.css')?'text/css':asset.endsWith('.js')?'text/javascript':asset.endsWith('.svg')?'image/svg+xml':'text/html';
