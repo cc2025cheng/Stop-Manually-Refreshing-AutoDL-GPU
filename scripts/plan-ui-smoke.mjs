@@ -15,6 +15,9 @@ const PROJECT = 'pip install torch==2.1.0+cu121\nVicuna-7B requires around 14GB 
 const KEY = 'sk-plan-ui-synthetic-not-real-123456';
 const FILE_SECRET = 'synthetic-project-secret-never-send';
 const projectDir = path.join(dir, 'synthetic-project');
+const unsupportedDir = path.join(dir, 'unsupported-project');
+fs.mkdirSync(unsupportedDir);
+fs.writeFileSync(path.join(unsupportedDir, 'sample.dat'), '非项目资料');
 for (const sub of ['src', '.runtime', 'data', 'models']) fs.mkdirSync(path.join(projectDir, sub), { recursive: true });
 for (const [name, content] of Object.entries({ 'README.md': PROJECT, 'requirements.txt': 'torch==2.1.0',
   'src/infer.py': 'import torch\nmodel = AutoModel.from_pretrained("Vicuna-13B")\napi_key="' + FILE_SECRET + '"',
@@ -65,14 +68,21 @@ try {
   await page.locator('[data-view=ai]').click();
   // 1) 没有 Key：只能用规则估算，不调用模型
   assert.equal(await page.locator('#plan-submit').isDisabled(), true);
+  const folderInput = page.locator('#plan-folder'), folderSelection = page.locator('#plan-folder-selection');
+  assert.equal(await page.locator('#plan-folder-button .file-control-action').textContent(), '选择文件夹');
+  assert.equal(await folderSelection.textContent(), '未选择文件夹');
+  assert.equal(await folderInput.isHidden(), true);
+  await folderInput.setInputFiles(unsupportedDir);
+  await page.waitForFunction(() => document.querySelector('#plan-folder-selection').textContent === '文件夹未整理');
+  assert.match(await page.locator('#plan-folder-status').textContent(), /没有找到可整理的运行资料/);
   // 大目录用内存中的合成文件清单触发同一个选择处理流程，不落地一万份测试文件。
-  await page.locator('#plan-folder').evaluate(input => {
+  await folderInput.evaluate(input => {
     const files = Array.from({ length: 12000 }, (_, i) => ({
-      name: 'main.js', webkitRelativePath: 'synthetic-project/node_modules/pkg-' + i + '/main.js', size: 0,
+      name: 'main.js', webkitRelativePath: 'synthetic-large-project/node_modules/pkg-' + i + '/main.js', size: 0,
       text: async () => { throw Error('不应读取排除文件'); },
     }));
     const dependency = new File(['torch==2.1.0'], 'requirements.txt', { type: 'text/plain' });
-    Object.defineProperty(dependency, 'webkitRelativePath', { value: 'synthetic-project/requirements.txt' });
+    Object.defineProperty(dependency, 'webkitRelativePath', { value: 'synthetic-large-project/requirements.txt' });
     files.push(dependency);
     Object.defineProperty(input, 'files', { configurable: true, value: files });
     try { input.dispatchEvent(new Event('change', { bubbles: true })); }
@@ -82,19 +92,31 @@ try {
   assert.match(await page.locator('#plan-folder-status').textContent(), /跳过 12000 个文件、0 个过大文件、0 个读取失败文件/);
   assert.match(await page.locator('#plan-form [name=projectText]').inputValue(), /torch==2\.1\.0/);
   assert.equal(calls, 0); assert.equal(await page.locator('#plan-form [name=consent]').isChecked(), false);
-  await page.locator('#plan-folder').setInputFiles(projectDir);
-  await page.waitForFunction(() => document.querySelector('#plan-folder-status').textContent.includes('已从'));
-  const preview = await page.locator('#plan-form [name=projectText]').inputValue();
+  assert.equal(await folderSelection.textContent(), '已选择：synthetic-large-project');
+  const [chooser] = await Promise.all([page.waitForEvent('filechooser'), page.locator('#plan-folder-button').press('Enter')]);
+  await chooser.setFiles(projectDir);
+  await page.waitForFunction(() => document.querySelector('#plan-folder-selection').textContent === '已选择：synthetic-project');
+  assert.equal(await folderInput.inputValue(), ''); // 原生控件已重置，但页面上仍保留文件夹名称。
+  const projectText = page.locator('#plan-form [name=projectText]');
+  const preview = await projectText.inputValue();
   assert.match(preview, /【文件 "README.md"】/); assert.match(preview, /L1: pip install torch==2.1.0/);
   assert.match(preview, /src\/infer.py/); assert.match(preview, /权重元数据/);
   assert.equal(preview.includes(FILE_SECRET), false); assert.equal(preview.includes('synthetic-weight-body-never-send'), false);
   assert.equal(preview.includes('state.json'), false); assert.equal(preview.includes('data/private.json'), false);
+  await projectText.fill('重选同一文件夹前的临时修改');
+  await folderInput.setInputFiles(projectDir);
+  await page.waitForFunction(expected => document.querySelector('#plan-form [name=projectText]').value === expected, preview);
+  await folderInput.setInputFiles(unsupportedDir);
+  await page.waitForFunction(() => document.querySelector('#plan-folder-status').textContent.includes('原有资料已保留'));
+  assert.equal(await folderSelection.textContent(), '已选择：synthetic-project');
+  assert.equal(await projectText.inputValue(), preview);
   assert.equal(await page.locator('#plan-form [name=consent]').isChecked(), false); assert.equal(calls, 0);
   assert.equal(await page.locator('#plan-form [name=gpuCount]').inputValue(), 'auto');
   await page.locator('#plan-rules').click(); await page.locator('#plan-results').waitFor({ state: 'visible' });
   const rules = await page.locator('#plan-results').textContent();
   assert.match(rules, /规则估算 · 只作参考/); assert.match(rules, /读出的条件/); assert.match(rules, /最大的 28GB/); assert.equal(calls, 0);
   // 2) 填写自己的 DeepSeek Key 后，AI 先追问，回答后给出结论
+  await page.locator('#ai [data-ai-settings]').click();
   const settings = page.locator('#ai-settings-form');
   await settings.locator('[name=apiKey]').fill(KEY); await settings.locator('[name=enabled]').check(); await settings.locator('button[type=submit]').click();
   await page.waitForFunction(() => !document.querySelector('#plan-submit').disabled);
@@ -177,13 +199,14 @@ try {
   assert.equal(await page.locator('#task-form [name=gpuCount]').inputValue(), '2'); assert.equal(app.store.tasks().length, 0);
   await page.locator('[data-view=ai]').click();
   await page.locator('#plan-folder-clear').click();
-  assert.equal(await page.locator('#plan-form [name=projectText]').inputValue(), '');
+  assert.equal(await folderSelection.textContent(), '未选择文件夹');
+  assert.equal(await projectText.inputValue(), '');
   assert.equal(await page.locator('#plan-results').isHidden(), true); assert.equal(await page.locator('#plan-form [name=consent]').isChecked(), false);
   await page.setViewportSize({ width: 390, height: 844 });
   assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth + 1), true);
   assert.deepEqual(errors, []);
   assert.equal((await page.content()).includes(KEY), false); assert.equal(fs.readFileSync(path.join(dir, 'state.json'), 'utf8').includes(KEY), false);
-  console.log('规划页面回归通过：超过一万文件仍筛选末尾资料、文件夹本地筛选与发送预览、凭据与权重正文不发送、无 Key 规则估算、AI 追问、核验改判、建议卡数填入任务草稿、资料变更与清除使旧结果失效、Key 不回显不落盘、窄屏布局。模型为内存替身，无外部调用。');
+  console.log('规划页面回归通过：文件夹按钮与状态、同目录重选、整理失败保留原资料、超过一万文件仍筛选末尾资料、文件夹本地筛选与发送预览、凭据与权重正文不发送、无 Key 规则估算、AI 追问、核验改判、建议卡数填入任务草稿、资料变更与清除使旧结果失效、Key 不回显不落盘、窄屏布局。模型为内存替身，无外部调用。');
 } finally {
   await browser?.close(); await app?.close();
   const resolved = path.resolve(dir), parent = path.resolve(os.tmpdir()) + path.sep;

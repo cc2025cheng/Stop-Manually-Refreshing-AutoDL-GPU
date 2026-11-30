@@ -3,18 +3,19 @@ import assert from 'node:assert/strict';
 import { AutoDLBrowserAdapter } from '../src/adapters/autodl.mjs';
 import { AppError } from '../src/errors.mjs';
 import { testConfig } from './fixtures/config.mjs';
+import { fakeResourceForm } from './fixtures/resource-form.mjs';
 // 内存中的合成分页资源列表：只验证扫描编排，不启动浏览器、不访问 AutoDL。
 const row = (id, { cuda = '12.8', free = 2, disk = 500 } = {}) => ({ id, cells: ['', id + '机', 'RTX 4090', free + ' / 8',
   'CPU：合成', '数据盘：50GB\n可扩容：' + disk + 'GB', '驱动：570.1 CUDA：' + cuda, '￥2.18 /时'] });
 const oldCuda = id => row(id, { cuda: '12.4' });
 function listAdapter(regions, { stuck = false } = {}) {
   const adapter = new AutoDLBrowserAdapter('unused-isolated-scan-profile');
-  const view = { region: Object.keys(regions)[0], index: Object.fromEntries(Object.keys(regions).map(r => [r, 0])), nextClicks: 0, reads: 0, firstClicks: 0 };
+  const view = { region: Object.keys(regions)[0], index: Object.fromEntries(Object.keys(regions).map(r => [r, 0])), nextClicks: 0, reads: 0, firstClicks: 0, countOption: 'selected' };
   const pages = () => regions[view.region];
   adapter.settle = async () => {}; adapter.checkPage = async () => {}; adapter.goto = async () => {};
   adapter.selectModel = async () => {};
   adapter.radio = async name => { if (regions[name]) view.region = name; };
-  adapter.page = { locator(selector) {
+  adapter.page = { url: () => 'https://www.autodl.com/create', locator(selector) {
     if (selector === 'table tbody tr') return { evaluateAll: async () => { view.reads++; return pages()[view.index[view.region]]; } };
     if (selector === '.el-pagination .btn-next:visible') return { count: async () => pages().length > 1 ? 1 : 0,
       isEnabled: async () => view.index[view.region] < pages().length - 1,
@@ -24,6 +25,8 @@ function listAdapter(regions, { stuck = false } = {}) {
     throw Error('unexpected synthetic locator: ' + selector);
   } };
   adapter.radioLabel = id => ({ count: async () => pages()[view.index[view.region]].some(h => h.id === id) ? 1 : 0, scrollIntoViewIfNeeded: async () => {} });
+  fakeResourceForm(adapter.page, () => ({ config: config(), region: view.region, rows: pages()[view.index[view.region]],
+    countOption: view.countOption }));
   return { adapter, view };
 }
 const config = (extra = {}) => testConfig({ gpuModel: 'RTX 4090', cuda: '12.8', imagePath: ['PyTorch', '2.8.0', '3.12(ubuntu22.04)', '12.8'], pricePolicy: 'official', ...extra });
@@ -87,7 +90,7 @@ test('多地区：某地区没有此型号时跳过该地区，继续检查其�
 test('所选地区都没有此型号、单地区没有此型号、或同名多项时报错停止，不改用其他型号', async () => {
   const both = listAdapter({ 北京B区: [[row('a1')]], 西北B区: [[row('b1')]] });
   missingIn(both.adapter, both.view, ['北京B区', '西北B区']);
-  await assert.rejects(both.adapter.probe({ config: config({ regions: ['北京B区', '西北B区'] }) }), error => error.code === 'MODEL_MISSING' && /都没有“RTX 4090”/.test(error.message) && !error.retryable);
+  await assert.rejects(both.adapter.probe({ config: config({ regions: ['北京B区', '西北B区'] }) }), error => error.code === 'MODEL_MISSING' && /没有可用的目标型号（RTX 4090）/.test(error.message) && !error.retryable);
   const single = listAdapter({ 北京B区: [[row('a1')]] });
   missingIn(single.adapter, single.view, ['北京B区']);
   await assert.rejects(single.adapter.probe({ config: config() }), error => error.code === 'MODEL_MISSING' && error.absent);
@@ -128,13 +131,15 @@ test('滚动加载列表：滚动后读取新行；容器滚不动时按到底�
     // 合成滚动容器：每次滚动 240px 显示下一段行。
     const el = { clientHeight: 300, scrollHeight: 300 + 240 * (segments.length - 1), top: 0,
       get scrollTop() { return this.top; }, set scrollTop(v) { if (movable) this.top = Math.max(0, Math.min(v, this.scrollHeight - this.clientHeight)); } };
-    adapter.page = { locator(selector) {
+    adapter.page = { url: () => 'https://www.autodl.com/create', locator(selector) {
       if (selector === 'table tbody tr') return { evaluateAll: async () => { view.reads++; return segments[Math.round(el.top / 240)]; } };
       if (selector === '.el-table__body-wrapper') return { evaluateAll: async fn => fn([el]) };
       if (selector === '.el-pagination .btn-next:visible') return { count: async () => 0 };
       throw Error('unexpected synthetic locator: ' + selector);
     } };
-    return { adapter, view };
+    fakeResourceForm(adapter.page, () => ({ config: config(), region: view.region, rows: pages()[view.index[view.region]],
+    countOption: view.countOption }));
+  return { adapter, view };
   };
   const scrolling = make([[oldCuda('a1')], [oldCuda('a2')], [row('a3')]]);
   const scan = await scrolling.adapter.scanHosts('北京B区', { config: config() });

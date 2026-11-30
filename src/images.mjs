@@ -1,4 +1,5 @@
 import { fail } from './errors.mjs';
+export const MUSA_REGION = '摩尔线程专区';
 export const CREATE_IMAGE_SOURCES = Object.freeze(['official', 'private', 'community']);
 export const createImageSource = config => config.imageSource ?? 'official';
 export const privateImageId = value => typeof value === 'string' && /^[a-z0-9][a-z0-9_-]{0,127}$/i.test(value);
@@ -46,12 +47,16 @@ export function normalizeImagePrefix(prefix = []) {
     fail('IMAGE_PREFIX', '镜像前缀必须是最多三级的官方菜单路径');
   return prefix.map(part => part.trim());
 }
-export function imageLabel(text, level) {
-  const label = String(text ?? '').trim();
-  return (label.startsWith(IMAGE_LEVELS[level]) ? label.slice(IMAGE_LEVELS[level].length) : label).trim();
+export const imageLevelName = (level, runtime = 'cuda') => level === 3 && runtime === 'musa' ? 'MUSA版本' : IMAGE_LEVELS[level];
+export function imageLabel(text, level, runtime) {
+  const label = String(text ?? '').trim(), heading = imageLevelName(level, runtime);
+  return (heading && label.startsWith(heading) ? label.slice(heading.length) : label).trim();
 }
 export function imageCuda(label) { return String(label ?? '').match(/^(?:CUDA\s*)?(1\d\.\d{1,2})$/i)?.[1] ?? null; }
-export function exactImagePath(selected, expected) {
+export function imageMusa(label) { return String(label ?? '').trim().match(/^(?:MUSA\s*)?([1-9]\d?\.\d{1,2}\.\d{1,2})$/i)?.[1] ?? null; }
+// 只放行 AutoDL 公开创建表单已明确列出的驱动/镜像组合，不推断其他版本。
+export const musaForDriver = driver => driver === '2.7.0' ? '3.1.0' : driver === '5.2.0-server' ? '5.2.0' : '';
+export function exactImagePath(selected, expected, runtime) {
   const parts = String(selected).split('/').map(part => part.trim());
-  return parts.length === expected.length && parts.every((part, i) => imageLabel(part, i) === imageLabel(expected[i], i));
+  return parts.length === expected.length && parts.every((part, i) => imageLabel(part, i, runtime) === imageLabel(expected[i], i, runtime));
 }

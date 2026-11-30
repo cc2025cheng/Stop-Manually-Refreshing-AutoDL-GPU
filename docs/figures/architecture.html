@@ -31,16 +31,18 @@
       <div class="zone-title">使用者的电脑（不需要 GPU）</div>
       <div class="row">
         <div class="box">浏览器控制台<small>只连 127.0.0.1 · 本机令牌 · 同源检查</small>
-          <ul><li>新建 / 克隆任务表单</li><li>AI 环境与选卡</li><li>任务队列与运行日志</li><li>消息与通知设置</li></ul></div>
+          <ul><li>资源监测：新建 / 克隆，多型号候选</li><li>任务队列与运行日志</li><li>AI 选卡 · AI 客服</li><li>AutoDL 账户 · 消息与通知</li></ul></div>
         <div class="arrow">⇄</div>
         <div class="box svc">本机服务（Node.js）
           <div class="mods">
             <div class="mod ai">AI 选卡（可选）<small>知识库 + 型号目录 + 资料交给 DeepSeek · 追问 · 判断每张卡</small></div>
             <div class="mod ai">GPU 知识库 · 程序核验<small>架构对 CUDA / PyTorch 的下限 · 显存估算 · 引用原文 · 只改得更保守</small></div>
-            <div class="mod exec">任务引擎<small>提交边界落盘 · 点击后对账 · 结果不明停下 · 主机冷却</small></div>
+            <div class="mod ai">AI 客服（可选）<small>本机检索项目资料（147 张资料卡、62 个页面入口）· 带证据交给 DeepSeek · 只指路不操作</small></div>
+            <div class="mod exec">任务引擎<small>提交意图落盘 · 只点一次 · 点击后对账 · 结果不明停下</small></div>
+            <div class="mod exec">库存复核 · 主机冷却<small>点击前按空闲卡数复核 · 不足零点击并继续监测 · 被拒主机暂避</small></div>
             <div class="mod exec">AutoDL 网页适配器<small>同步型号与镜像 · 选主机 · 核对报价 · 克隆只读源实例</small></div>
             <div class="mod">状态存储 · 凭据<small>.runtime 本机保存 · DPAPI 加密记住的 Key/Token</small></div>
-            <div class="mod">通知 · 余额预检<small>站内、桌面、微信、Webhook · 开发者 Token</small></div>
+            <div class="mod">通知 · 余额 · 单价缓存<small>站内、桌面、微信、Webhook · 开发者 Token · 分地区单价</small></div>
           </div></div>
         <div class="arrow">⇄</div>
         <div class="box">专用浏览器<small>Playwright 驱动 · 用户自己登录 AutoDL · 只操作可见页面</small></div>
@@ -48,11 +50,11 @@
     </div>
     <div class="zone ext">
       <div class="zone-title">外部服务</div>
-      <div class="box key">AutoDL 网页<small>型号目录 · 官方镜像菜单 · 主机列表 · 创建并开机 · 克隆 · 实例列表</small></div>
+      <div class="box key">AutoDL 网页<small>型号目录 · 镜像（官方 / 我的 / 社区）· 主机列表 · 创建并开机 · 克隆 · 实例列表 · 子账号</small></div>
       <div class="box">AutoDL 开发者接口<small>余额（可选，用户自己的 Token）</small></div>
-      <div class="box llm">DeepSeek API（可选）<small>用户自己的 Key · 只发送用户确认的资料、知识库与型号目录</small></div>
+      <div class="box llm">DeepSeek API（可选）<small>用户自己的 Key · 选卡：确认后的资料、知识库与型号目录 · 客服：问题、截图与检索到的资料</small></div>
       <div class="box">AutoDL 微信 / Webhook<small>通知（可选）</small></div>
-      <div class="box">开源项目资料<small>README · 依赖文件 · 报错（用户粘贴）</small></div>
+      <div class="box">开源项目资料<small>选择项目文件夹 · 本地筛选依赖与配置 · 预览确认后才发送</small></div>
     </div>
   </div>
   <div class="legend">图例：<span style="background:#e8f5f0;border:1px solid #b9dfcf"></span>AI 与规划<span style="background:#fff6e4;border:1px solid #ead6ae"></span>付费操作相关<span style="background:#eef3f8;border:1px solid #d8e2ea"></span>其他</div>

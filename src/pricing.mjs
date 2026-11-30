@@ -1,11 +1,11 @@
-import { candidateReasons, selectCandidate, verifyQuote } from './matching.mjs';
+import { candidateReasons, gpuModelsOf, sameHostIdentity, selectCandidate, verifyQuote } from './matching.mjs';
 import { fail } from './errors.mjs';
 import { createImageSource, imageRefKey } from './images.mjs';
 export const QUOTE_MAX_AGE=60000;
 export function pricingKey(c) {
   const source = c.mode === 'create' ? createImageSource(c) : null;
   const image = source && source !== 'official' ? imageRefKey(source, c.imageRef, c.cuda) : c.imagePath;
-  return JSON.stringify([c.provider,c.mode,c.gpuModel,c.gpuCount,c.regions,c.cuda,c.sourceId,source,image,
+  return JSON.stringify([c.provider,c.mode,gpuModelsOf(c),c.gpuCount,c.regions,c.cuda,c.musa,c.sourceId,source,image,
     c.copyDataDisk,c.extraDiskGB,c.pricePolicy,c.maxGpuHourly,c.maxTotalHourly,c.maxStorageDaily]);
 }
 // 预览只操作配置表单并读取可见报价，绝不调用提交动作。
@@ -25,9 +25,9 @@ export async function previewPricing(adapter,config,{clock=()=>Date.now()}={}) {
   if(candidate && !quote)fail('PRICE_UNKNOWN','配置页面未返回完整官方报价，请重新读取；不会用列表单卡价估算');
   if(quote && (!(Number.isFinite(quote.hourly)&&quote.hourly>0) || !(Number.isFinite(quote.storageDaily)&&quote.storageDaily>=0)))
     fail('PRICE_UNKNOWN','无法读取完整官方配置报价与磁盘日费；不会用预设价格代替');
-  if(quote && verifyQuote(quote,config,observation.source).length)fail('PRICE_CONFIG','配置报价与资源、环境或数据盘选项不一致，未作为有效预览');
+  if(quote && (!sameHostIdentity(quote.host,candidate)||verifyQuote(quote,config,observation.source).length))fail('PRICE_CONFIG','配置报价与资源、环境或数据盘选项不一致，未作为有效预览');
   return {configKey:pricingKey(config),provider:config.provider,source:'AutoDL 官方页面',
     checkedAt:clock(),available:!!candidate,availability,summary:observation.summary,
     listed:listed.slice(0,100).map(h=>({id:h.id,region:h.region,gpuModel:h.gpuModel,available:h.available,price:h.price,maxCuda:h.maxCuda,driver:h.driver})),
-    quote:quote?{unitHourly:quote.host.price,hourly:quote.hourly,storageDaily:quote.storageDaily,gpuCount:quote.gpuCount,region:quote.host.region,hostId:quote.host.id,image:quote.image}:null};
+    quote:quote?{unitHourly:quote.host.price,hourly:quote.hourly,storageDaily:quote.storageDaily,gpuCount:quote.gpuCount,gpuModel:quote.host.gpuModel,region:quote.host.region,hostId:quote.host.id,image:quote.image}:null};
 }

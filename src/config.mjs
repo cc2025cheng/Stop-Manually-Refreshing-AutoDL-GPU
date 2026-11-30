@@ -1,9 +1,10 @@
 import { fail } from './errors.mjs';
-import { archCudaProblem } from './matching.mjs';
-import { CREATE_IMAGE_SOURCES, createImageSource, imageCuda, normalizeImageRef } from './images.mjs';
-export const REGIONS = ['北京B区', '西北B区', '重庆A区', '内蒙B区', '北京A区', '佛山区'];
+import { archCudaProblem, gpuKey } from './matching.mjs';
+import { CREATE_IMAGE_SOURCES, createImageSource, imageCuda, imageMusa, MUSA_REGION, normalizeImageRef } from './images.mjs';
+export const REGIONS = ['北京B区', '西北B区', '重庆A区', '内蒙B区', '北京A区', '佛山区', 'V100专区', 'A800专区', MUSA_REGION];
 // GPU 型号不再内置预设：表单从 AutoDL 创建页按地区同步官方型号（gpu-catalog.mjs），其他型号由用户精确填写。
 export const GPU_MODEL_MAX_LENGTH = 80;
+export const MAX_TASK_GPU_MODELS = 20;
 export const GPU_COUNTS = Object.freeze([1, 2, 3, 4, 5, 6, 7, 8, 10, 12]);
 export function parseGpuCount(value, fallback = 1) {
   if (value === undefined) return fallback;
@@ -20,6 +21,17 @@ export function normalizeGpuModel(value) {
   const model = value.trim().replace(/\s+/gu, ' ');
   if (model.length > GPU_MODEL_MAX_LENGTH || !/[\p{L}\p{N}]/u.test(model)) fail('CONFIG', 'GPU 型号应为 1～80 字符的精确名称，不能仅有符号');
   return model;
+}
+export function normalizeGpuModels(input) {
+  if (input.gpuModels === undefined) return [normalizeGpuModel(input.gpuModel)];
+  if (!Array.isArray(input.gpuModels) || !input.gpuModels.length || input.gpuModels.length > MAX_TASK_GPU_MODELS)
+    fail('CONFIG', `请选择 1～${MAX_TASK_GPU_MODELS} 个 GPU 精确型号`);
+  const models = new Map();
+  for (const value of input.gpuModels) {
+    const model = normalizeGpuModel(value), key = gpuKey(model);
+    if (!models.has(key)) models.set(key, model);
+  }
+  return [...models.values()];
 }
 const text = (value, max = 120) => String(value ?? '').trim().slice(0, max);
 // 只接受数字或十进制数字字符串；true、[5]、"0x10" 之类经 Number() 会变成数字的值一律拒绝。
@@ -40,19 +52,27 @@ export function normalizeConfig(input = {}) {
   const action = input.action ?? 'observe';
   if (!['observe', 'execute'].includes(action)) fail('CONFIG', '执行方式无效');
   if (action === 'execute' && input.paidConsent !== true) fail('CONSENT', '自动创建会产生 AutoDL 费用，请在表单中明确启用并确认预算');
-  const gpuModel = normalizeGpuModel(input.gpuModel);
+  const gpuModels = normalizeGpuModels(input), [gpuModel] = gpuModels;
   if (input.regions !== undefined && (!Array.isArray(input.regions) || input.regions.some(region => typeof region !== 'string')))
     fail('CONFIG', '地区必须由有效地区组成');
   const regions = [...new Set((input.regions ?? ['北京B区']).map(x => x.trim()))];
   if (!regions.length || regions.some(x => !REGIONS.includes(x))) fail('CONFIG', '至少选择一个有效地区');
   if (mode === 'clone' && regions.length !== 1) fail('CONFIG', '克隆任务必须指定源实例所在的单个地区');
+  const musaRegion = regions.includes(MUSA_REGION);
+  if (musaRegion && regions.length !== 1) fail('CONFIG', '摩尔线程专区使用 MUSA 镜像，请与其他地区分开建任务');
+  if (musaRegion && mode === 'clone') fail('CONFIG', '摩尔线程专区暂只支持使用官方 MUSA 镜像新建，不支持克隆');
   // 旧新建任务使用基础镜像，克隆继续从源实例读取 CUDA。
   const imageSource = mode === 'clone' ? null : createImageSource(input);
   if (mode === 'create' && !CREATE_IMAGE_SOURCES.includes(imageSource)) fail('CONFIG', '镜像来源无效');
   const customImage = mode === 'create' && imageSource !== 'official';
+  if (musaRegion && customImage) fail('CONFIG', '摩尔线程专区请使用官方 MUSA 镜像，暂不支持我的镜像或社区镜像');
+  if (!musaRegion && input.musa) fail('CONFIG', 'MUSA 镜像只能用于摩尔线程专区');
+  const musa = musaRegion ? input.musa : '';
+  if (musaRegion && (typeof musa !== 'string' || imageMusa(musa) !== musa || input.cuda))
+    fail('CONFIG', '请为摩尔线程专区同步并选定官方 MUSA 镜像，不使用 CUDA 镜像');
   const imageRef = customImage ? normalizeImageRef(imageSource, input.imageRef) : null;
-  const cuda = mode === 'clone' ? '' : customImage ? input.cuda : text(input.cuda || '12.1', 10);
-  if (mode === 'create' && (typeof cuda !== 'string' || !/^1\d\.\d{1,2}$/.test(cuda)))
+  const cuda = mode === 'clone' || musaRegion ? '' : customImage ? input.cuda : text(input.cuda || '12.1', 10);
+  if (mode === 'create' && !musaRegion && (typeof cuda !== 'string' || !/^1\d\.\d{1,2}$/.test(cuda)))
     fail('CONFIG', customImage ? '所选镜像的 CUDA 未确认，请重新读取镜像目录' : 'CUDA 版本请写成 12.1、12.8、13.0 等格式');
   const gpuCount = parseGpuCount(input.gpuCount);
   if (gpuCount === null) fail('CONFIG', 'GPU 数量必须是 AutoDL 支持的 1–8、10 或 12 张');
@@ -62,11 +82,12 @@ export function normalizeConfig(input = {}) {
     ? (Array.isArray(input.imagePath) ? input.imagePath : text(input.imagePath, 500).split('/')).map(x => text(x, 150)).filter(Boolean)
     : [];
   if (imageSource === 'official') {
-    if (imagePath.length !== 4) fail('CONFIG', '请填写基础镜像四级完整路径：框架 / 框架版本 / Python(系统) / CUDA');
-    if (imageCuda(imagePath.at(-1)) !== cuda) fail('CONFIG', '镜像路径最后一级 CUDA 必须与任务 CUDA 完全一致');
+    if (imagePath.length !== 4) fail('CONFIG', '请选择官方镜像的完整四级路径：框架 / 框架版本 / Python(系统) / ' + (musaRegion ? 'MUSA' : 'CUDA'));
+    if (musaRegion ? imageMusa(imagePath.at(-1)) !== musa : imageCuda(imagePath.at(-1)) !== cuda)
+      fail('CONFIG', '镜像路径最后一级必须与任务的 ' + (musaRegion ? 'MUSA' : 'CUDA') + ' 版本完全一致');
   }
-  if (mode === 'create') {
-    const arch = archCudaProblem(gpuModel, cuda);
+  if (mode === 'create' && !musaRegion) {
+    const arch = gpuModels.map(model => archCudaProblem(model, cuda)).find(Boolean);
     if (arch) fail('CONFIG', arch + '。请改选 CUDA 12.8 及以上的镜像或其他 GPU 型号');
   }
   // 旧任务继续尊重既有价格边界；新表单明确选择按官方实时报价。
@@ -79,8 +100,8 @@ export function normalizeConfig(input = {}) {
   const scanScope = input.scanScope ?? 'full';
   if (!SCAN_SCOPES.includes(scanScope)) fail('CONFIG', '扫描方式无效');
   return {
-    name: text(input.name || `${mode === 'clone' ? '迁移克隆' : '新建实例'} · ${gpuModel}`, 80),
-    provider, mode, action, paidConsent: action === 'execute', gpuModel, gpuCount, regions, cuda,
+    name: text(input.name || `${mode === 'clone' ? '迁移克隆' : '新建实例'} · ${gpuModels.join(' / ')}`, 80),
+    provider, mode, action, paidConsent: action === 'execute', gpuModel, gpuModels, gpuCount, regions, cuda, ...(musa ? { musa } : {}),
     sourceId: mode === 'clone' ? sourceId : '',
     imageSource, imagePath, imageRef,
     copyDataDisk: mode === 'clone' && input.copyDataDisk !== false,

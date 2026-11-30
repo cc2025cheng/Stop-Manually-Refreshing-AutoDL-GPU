@@ -1,0 +1,22 @@
+name: 功能建议
+description: 提议改进候机室的功能或使用体验。
+title: "[建议] "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        此反馈公开可见。请先查看已有 Issues，不要填写账号、密钥或其他个人信息。
+  - type: textarea
+    id: use-case
+    attributes:
+      label: 你遇到的困难
+      description: 在哪个页面或操作中遇到了什么问题？现有做法哪里不方便？
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: 希望怎么改
+      description: 描述你希望实现的效果，不需要写实现方案。
+    validations:
+      required: true

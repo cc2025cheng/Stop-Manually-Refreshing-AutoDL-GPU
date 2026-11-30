@@ -7,6 +7,39 @@ import { testConfig as normalizeConfig } from './fixtures/config.mjs';
 import { fixture, gate } from './helpers.mjs';
 import { blocksTask } from '../src/task-conflicts.mjs';
 
+test('释放确认只允许结束有明确目标的克隆，保存失败时仍阻止同源入队', async t => {
+  const f = fixture(t, { mode: 'clone' });
+  await f.engine.tick();
+  const operation = f.task.operation, instanceId = operation.receipt.instanceId;
+  const confirm = (task = f.task) => f.engine.control(task, 'confirm-clone-release', { confirmed: true, instanceId });
+  assert.throws(() => confirm(), { code: 'STATE' });
+  f.engine.control(f.task, 'cancel');
+  for (const unresolved of [
+    { ...operation, stage: 'click_started' },
+    { ...operation, receipt: { ...operation.receipt, instanceId: null } },
+    { ...operation, receipt: { ...operation.receipt, instanceId: f.task.config.sourceId } },
+  ]) {
+    f.store.patch(f.task, { operation: unresolved });
+    assert.throws(() => confirm(), { code: 'STATE' });
+    assert.equal(f.task.cloneRelease, undefined);
+    assert.equal(blocksTask(f.task, f.task.config), true);
+  }
+  f.store.patch(f.task, { operation });
+  const other = f.store.create(normalizeConfig({ mode: 'create' }));
+  f.store.patch(other, { state: 'cancelled', operation });
+  assert.throws(() => confirm(other), { code: 'STATE' });
+  assert.throws(() => confirm(), { code: 'INSTANCE_CLAIMED' });
+  f.store.patch(other, { state: 'completed', operation: { ...operation, receipt: { ...operation.receipt, instanceId: 'synthetic-other-target' } } });
+  const oldLogs = structuredClone(f.task.logs);
+  const failedSave = t.mock.method(f.store, 'save', () => { throw Error('合成写入失败'); });
+  try { assert.throws(() => confirm(), /合成写入失败/); }
+  finally { failedSave.mock.restore(); }
+  assert.equal(f.task.cloneRelease, undefined);
+  assert.deepEqual(f.task.logs, oldLogs);
+  assert.deepEqual(f.task.operation, operation);
+  assert.equal(blocksTask(f.task, f.task.config), true);
+});
+
 test('合成测试新建只提交一次，验证完成后不重复租用',async t=>{
   const f=fixture(t);await f.engine.tick();assert.equal(f.task.state,'verifying');assert.equal(f.submissions,1);
   await f.due(40000);assert.equal(f.task.state,'completed');assert.equal(f.task.result.progress,'GPU 实例已运行');await f.due(100000);
@@ -152,10 +185,99 @@ test('克隆复制失败保留记录，不误报成功，也不重新克隆',asy
   assert.equal(f.task.state,'attention');assert.equal(f.task.result.copyFailed,true);assert.equal(f.task.result.progress,'数据盘复制失败');assert.equal(f.submissions,1);
   assert.equal(f.store.data.notifications.some(n=>n.event==='completed'),false);
 });
+test('克隆只在目标 GPU 运行确证后提前提醒，暂停、恢复及重启不重复提醒，拷盘完成才结束', async t => {
+  const f = fixture(t, { mode: 'clone' });
+  await f.engine.tick();
+  const id = f.task.operation.receipt.instanceId;
+  let instance = { id, running: false, gpuVerified: true, copyComplete: false, progress: '数据盘复制中' };
+  f.adapter.reconcile = async () => ({ instance });
+  const notices = (store = f.store) => store.data.notifications.map(n => n.event);
+  assert.deepEqual(notices(), ['submitted']);
+  assert.match(f.task.lastProgress, /克隆请求已提交.*已找到目标实例.*GPU 运行状态待确认/);
+  await f.due();
+  assert.match(f.task.lastProgress, /GPU 运行状态待确认.*数据盘复制中/);
+  instance = { ...instance, running: true, gpuVerified: false };
+  await f.due();
+  assert.deepEqual(notices(), ['submitted']);
+  instance = { ...instance, gpuVerified: true, copyComplete: true };
+  await f.due();
+  assert.match(f.task.lastProgress, /GPU 实例已运行.*数据盘复制中/);
+  assert.equal(f.task.state, 'verifying');
+  assert.deepEqual(notices(), ['submitted', 'gpu-running']);
+  f.engine.control(f.task, 'pause');
+  f.engine.control(f.task, 'resume');
+  await f.engine.tick();
+  const store = new Store(f.dir, { clock: f.clock });
+  const restarted = new Engine(store, { autodl: f.adapter }, f.notifier, { clock: f.clock, random: () => 0 });
+  await restarted.tick();
+  assert.deepEqual(notices(store), ['submitted', 'gpu-running']);
+  instance = { ...instance, progress: '' };
+  f.advance(25000);
+  await restarted.tick();
+  assert.equal(store.get(f.task.id).state, 'completed');
+  assert.equal(store.get(f.task.id).operation.receipt.instanceId, id);
+  assert.deepEqual(notices(store), ['submitted', 'gpu-running', 'completed']);
+  assert.equal(f.submissions, 1);
+});
+test('克隆先读到数据盘复制完成，仍要独立确认 GPU 运行；身份不一致不报里程碑', async t => {
+  const f = fixture(t, { mode: 'clone' });
+  await f.engine.tick();
+  const id = f.task.operation.receipt.instanceId;
+  let instance = { id, running: false, gpuVerified: true, copyComplete: true };
+  f.adapter.reconcile = async () => ({ instance });
+  await f.due();
+  assert.equal(f.task.state, 'verifying');
+  assert.match(f.task.lastProgress, /GPU 运行状态待确认.*数据盘复制已确认完成/);
+  const notices = (store = f.store) => store.data.notifications.map(n => n.event);
+  assert.deepEqual(notices(), ['submitted', 'data-copied']);
+  instance = { ...instance, id: 'synthetic-unrelated-target', running: true };
+  await f.due();
+  assert.equal(f.task.state, 'attention');
+  assert.equal(f.task.operation.receipt.instanceId, id);
+  assert.deepEqual(notices(), ['submitted', 'data-copied', 'verify-failed']);
+  f.engine.control(f.task, 'resume');
+  const store = new Store(f.dir, { clock: f.clock });
+  const restarted = new Engine(store, { autodl: f.adapter }, f.notifier, { clock: f.clock, random: () => 0 });
+  instance = { id, running: false, gpuVerified: true, copyComplete: false };
+  await restarted.tick();
+  assert.deepEqual(notices(store), ['submitted', 'data-copied', 'verify-failed']);
+  assert.equal(store.get(f.task.id).result.copyEvidence, 'platform');
+  instance = { ...instance, running: true };
+  f.advance(25000);
+  await restarted.tick();
+  assert.equal(store.get(f.task.id).state, 'completed');
+  assert.deepEqual(notices(store), ['submitted', 'data-copied', 'verify-failed', 'completed']);
+  assert.equal(f.submissions, 1);
+});
+
+test('已确认复制之后若又显示复制中或失败，不用旧证据判定完成', async t => {
+  const f = fixture(t, { mode: 'clone' });
+  await f.engine.tick();
+  const id = f.task.operation.receipt.instanceId;
+  let instance = { id, running: false, gpuVerified: true, copyComplete: true };
+  f.adapter.reconcile = async () => ({ instance });
+  await f.due();
+  assert.equal(f.task.result.copyEvidence, 'platform');
+  instance = { ...instance, running: true, copyComplete: false, progress: '数据盘复制中' };
+  await f.due();
+  assert.equal(f.task.state, 'verifying');
+  assert.equal(f.task.result.copyEvidence, undefined);
+  instance = { ...instance, progress: '' };
+  await f.due();
+  assert.equal(f.task.state, 'verifying');
+  instance = { ...instance, copyFailed: true };
+  await f.due();
+  assert.equal(f.task.state, 'attention');
+  assert.equal(f.task.result.copyEvidence, undefined);
+  assert.deepEqual(f.store.data.notifications.map(n => n.event), ['submitted', 'data-copied', 'gpu-running', 'copy-or-start-failure']);
+  assert.equal(f.submissions, 1);
+});
 test('缺少复制证据时需要明确人工确认数据盘，确认后仍检查GPU',async t=>{
   const f=fixture(t,{mode:'clone'});await f.engine.tick();f.adapter.reconcile=async()=>({instance:{id:f.task.operation.receipt.instanceId,running:true,gpuVerified:true}});
   await f.due();assert.equal(f.task.state,'verifying');assert.throws(()=>f.engine.control(f.task,'verify-data',{confirmed:false}),/明确核验/);
   f.engine.control(f.task,'verify-data',{confirmed:true});await f.engine.tick();assert.equal(f.task.state,'completed');
+  assert.equal(f.task.result.copyEvidence, 'manual');
+  assert.match(f.store.data.notifications.find(n => n.event === 'completed').message, /数据盘已人工核验完整/);
 });
 test('绑定校验期间取消，不重新激活本地任务',async t=>{
   const f=fixture(t);f.store.patch(f.task,{state:'reconciling',operation:{stage:'click_started',at:f.clock()}});

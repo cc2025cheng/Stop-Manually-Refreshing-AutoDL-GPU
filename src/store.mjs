@@ -102,8 +102,8 @@ export class Store {
     const entry = { at: this.clock(), level, message, ...(details ? { details } : {}) };
     this.patch(task, { logs: [...task.logs.slice(-199), entry] });
   }
-  enqueueNotification(task, event, message) {
-    const key = `${task.id}:${task.notifyEpoch || 0}:${event}`;
+  enqueueNotification(task, event, message, { oncePerTask = false } = {}) {
+    const key = `${task.id}:${oncePerTask ? 'once' : task.notifyEpoch || 0}:${event}`;
     if (this.data.notifications.some(n => n.key === key)) return;
     this.data.notifications.push({ id: randomUUID(), key, taskId: task.id, event, name: task.config.name,
       message, at: this.clock(), deliveries: {}, attempts: 0, nextAttemptAt: this.clock(), read: false });

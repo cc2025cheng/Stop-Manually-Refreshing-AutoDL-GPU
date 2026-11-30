@@ -1,0 +1,49 @@
+name: 报错反馈
+description: 候机室报错或没有按预期运行。
+title: "[报错] "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        此反馈公开可见。请先查看已有 Issues，不要粘贴账号、密码、Cookie、Token、API Key、完整实例 ID 或完整运行目录。
+        若已点击创建、克隆或开机且结果不明，请保留原任务记录，不要为了复现再次下单。
+  - type: input
+    id: version
+    attributes:
+      label: 候机室版本
+      placeholder: 例如 v0.4.0；不知道可填「不确定」
+    validations:
+      required: true
+  - type: input
+    id: system
+    attributes:
+      label: 操作系统
+      placeholder: 例如 Windows 11 或 macOS 15
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: 操作步骤
+      description: 写清页面和点过的按钮。与任务有关时，请说明是新建、克隆还是只通知，是否已点击官网提交，有无回执。克隆问题可注明是否选择复制数据盘。
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: 预期结果
+      description: 你希望发生什么？
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: 实际结果
+      description: 实际发生了什么？有报错时可写下错误码或已脱敏的报错原文。
+    validations:
+      required: true
+  - type: textarea
+    id: evidence
+    attributes:
+      label: 脱敏日志或截图（可选）
+      description: 可粘贴相关的几行日志或拖入已打码的局部截图，无需上传完整文件。

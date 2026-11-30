@@ -8,16 +8,23 @@ function priceRange(min, max) {
 }
 function cachedUnitPrice() {
   if (currentMode === 'clone' && !pickedSource()) return null;
-  const key = gpuIdentity(selectedGpuModel()), regions = checkedRegions();
-  if (!key || !regions.length) return null;
-  const results = [];
+  const models = selectedGpuModels(), regions = checkedRegions();
+  if (!gpuChoicesComplete() || !regions.length) return null;
+  const results = [], missing = [];
   for (const region of regions) {
     const saved = appState.gpuUnitPrices?.regions.find(row => row.region === region);
-    const price = saved?.models.find(item => gpuIdentity(item.model) === key);
-    if (price) results.push({ region, checkedAt: saved.checkedAt, ...price });
+    for (const model of models) {
+      const price = saved?.models.find(item => gpuIdentity(item.model) === gpuIdentity(model));
+      if (price) results.push({ region, checkedAt: saved.checkedAt, ...price });
+      else missing.push(region + (models.length>1?' '+model:''));
+    }
   }
   if (!results.length) return null;
-  const missing = regions.filter(region => !results.some(row => row.region === region));
+  if (models.length>1) return {
+    min: Math.min(...results.map(row => row.min)), max: Math.max(...results.map(row => row.max)), partial: !!missing.length,
+    source: '已缓存 '+results.length+' / '+(models.length*regions.length)+' 个地区与型号组合 · 估算，不是最终报价'
+      +(missing.length?' · 暂无单价：'+missing.slice(0,3).join('、')+(missing.length>3?' 等 '+missing.length+' 项':''):''),
+  };
   const covered = results.map(({ region, checkedAt, min, max }) => regions.length > 1
     ? `${region} ${priceRange(min, max)}（${time(checkedAt, true)}）` : `${region} · ${time(checkedAt, true)}`);
   return {
@@ -44,7 +51,7 @@ function renderPricing(unit, hourly, total, count) {
 
   let guidance = '';
   if (currentMode === 'clone' && !pickedSource()) guidance = '选择源实例后显示所在地区的单价。';
-  else if (!selectedGpuModel() || !checkedRegions().length) guidance = '选择 GPU 型号和地区后显示单价。';
+  else if (!gpuChoicesComplete() || !checkedRegions().length) guidance = '选好 GPU 型号和地区后显示单价。';
   else if (!unit) guidance = appState.gpuUnitPrices ? '所选型号和地区暂无缓存单价。' : '首次使用请同步 GPU 单价。';
   else if (!hourly) guidance = '请选择 GPU 卡数。';
   else if (!total) guidance = '请填写有效的预计运行时长。';
@@ -65,7 +72,7 @@ function accountReady() { return appState.browser?.session?.state === 'ready' &&
 function pickedSource() { return appState.autodlInstances?.instances?.find(i => i.id === $('#task-form').elements.sourceId.value); }
 function rememberAccountResource() {
   const form=$('#task-form');
-  if(!sourceLocked)manualResource={model:form.elements.gpuModel.value,custom:form.elements.customGpuModel.value,count:form.elements.gpuCount.value,regions:$$('input[name=region]:checked').map(n=>n.value)};
+  if(!sourceLocked)manualResource={model:form.elements.gpuModel.value,custom:form.elements.customGpuModel.value,count:form.elements.gpuCount.value,models:gpuCandidateValues(),regions:$$('input[name=region]:checked').map(n=>n.value)};
 }
 function updateAccountForm(options) {
   const form=$('#task-form'),locked=currentMode==='clone';
@@ -73,7 +80,7 @@ function updateAccountForm(options) {
   if(!locked&&sourceLocked&&manualResource) {
     form.elements.customGpuModel.value=manualResource.custom;form.elements.gpuCount.value=manualResource.count;
     // 先恢复地区，再按新地区的型号列表恢复原来的型号选择。
-    regions(manualResource.regions);keepGpuModel(manualResource.model,'所选地区当前未列出');updateGpuSelection();manualResource=null;
+    regions(manualResource.regions);keepGpuModel(manualResource.model,'所选地区当前未列出');setGpuCandidateValues(manualResource.models);updateGpuSelection();manualResource=null;
   }
   if(!locked)appliedSource=null;
   sourceLocked=locked;
@@ -82,13 +89,16 @@ function updateAccountForm(options) {
     // 克隆只能在源实例所在地区，地区锁定。GPU 型号和数量在选中源实例时带入源实例的规格，之后可以改成其他型号或数量。
     // 地区按钮已是源实例所在地区时不重建（每2秒刷新一次，重建会让按钮失去焦点）。
     if(checkedRegions().join('|')!==source.region||$('#regions input')?.type!=='radio')regions([source.region]);
-    if(appliedSource!==source.id){keepGpuModel(source.gpuModel,'源实例型号');form.elements.gpuCount.value=String(source.gpuCount);appliedSource=source.id;}
+    if(appliedSource!==source.id){setGpuCandidateValues();keepGpuModel(source.gpuModel,'源实例型号');form.elements.gpuCount.value=String(source.gpuCount);appliedSource=source.id;}
     updateGpuSelection();
-    const model=selectedGpuModel(),changed=!!model&&(gpuIdentity(model)!==gpuIdentity(source.gpuModel)||form.elements.gpuCount.value!==String(source.gpuCount));
+    const models=selectedGpuModels().filter(Boolean),changed=!!models.length&&(models.length>1||gpuIdentity(models[0])!==gpuIdentity(source.gpuModel)||form.elements.gpuCount.value!==String(source.gpuCount));
     const text=source.id+' · '+source.region+' · '+source.gpuModel+' × '+source.gpuCount+'。地区固定为源实例所在地区；目标 GPU 型号和数量默认与源实例相同，可以更换。源实例只被读取，不会被改动。'
-      +(changed?'已改为 '+model+' × '+form.elements.gpuCount.value+'：克隆后的环境与源实例相同，请确认它能在这张卡上运行（例如 50 系列需要 CUDA 12.8 及以上，程序会检查）。':'');
+      +(changed?'已改为 '+models.join(' / ')+' × '+form.elements.gpuCount.value+'：克隆后的环境与源实例相同，请确认它能在这张卡上运行（例如 50 系列需要 CUDA 12.8 及以上，程序会检查）。':'');
     if($('#source-summary').textContent!==text)$('#source-summary').textContent=text;
-  } else if(locked) $('#source-summary').textContent='请先同步并选择已关机的源实例；无法识别地区或型号的实例不可用于自动克隆。';
+  } else if(locked) {
+    if(appliedSource&&form.elements.sourceId.value!==appliedSource){appliedSource=null;setGpuCandidateValues();updateGpuSelection();}
+    $('#source-summary').textContent='请先同步并选择已关机的源实例；无法识别地区或型号的实例不可用于自动克隆。';
+  }
   // 克隆只锁地区；源实例本身只被读取，程序不会改动它。
   form.elements.gpuModel.disabled=false;form.elements.gpuCount.disabled=false;
   form.elements.customGpuModel.disabled=form.elements.gpuModel.value!==CUSTOM_GPU_MODEL;

@@ -1,10 +1,12 @@
 import { REGIONS, normalizeGpuModel } from './config.mjs';
 import { fail } from './errors.mjs';
+import { MUSA_REGION } from './images.mjs';
 
 export function sourceProblem(source) {
   if (!source) return '源实例已不存在或未出现在当前账号的实例列表中';
   if (!source.stopped || source.running) return '克隆要求源实例已关机；程序不会自动关闭实例';
   if (!REGIONS.includes(source.region)) return '源实例地区未知或尚未支持';
+  if (source.region === MUSA_REGION) return '摩尔线程专区暂只支持使用官方 MUSA 镜像新建，不支持克隆';
   try { normalizeGpuModel(source.gpuModel); } catch { return '源实例的精确 GPU 型号无法识别'; }
   if (![1,2,3,4,5,6,7,8,10,12].includes(source.gpuCount)) return '源实例 GPU 数量未知或尚未支持';
   if (source.failed) return '源实例处于失败状态，请先在 AutoDL 核对';

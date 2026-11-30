@@ -1,8 +1,9 @@
 import { randomUUID } from 'node:crypto';
 import { AppError, messageOf, redact, fail } from './errors.mjs';
-import { selectCandidate, verifyQuote, assessInstance, gpuKey } from './matching.mjs';
+import { selectCandidate, verifyQuote, assessInstance, gpuModelsOf, gpuModelsOverlap, matchesGpu, sameHostIdentity } from './matching.mjs';
 import { minimumBudget, availableMilli } from './wallet.mjs';
 import { coolHost, isCooled, cooldownNote, carryRejections } from './host-cooldown.mjs';
+import { stoppedCloneTargetId, hasConfirmedCloneRelease } from './task-conflicts.mjs';
 const ACTIVE = new Set(['queued', 'watching', 'preparing', 'submitting', 'verifying']);
 const stopped = t => ['paused', 'cancelled'].includes(t.state);
 // 点击前余额结果最多可沿用的时长；发现候选时已并行刷新，正常情况下不再额外请求。
@@ -40,7 +41,7 @@ export class Engine {
   // 另一个任务（同型号、同卡数、地区有重叠）有尚未绑定实例的提交时，本任务不提交：两边同时等结果时分不清新实例属于谁。
   pendingOverlap(t) {
     return this.store.tasks().find(o => o.id !== t.id && o.config.provider === 'autodl' && o.operation && !o.operation.receipt?.instanceId
-      && gpuKey(o.config.gpuModel) === gpuKey(t.config.gpuModel) && o.config.gpuCount === t.config.gpuCount
+      && gpuModelsOverlap(o.config, t.config) && o.config.gpuCount === t.config.gpuCount
       && o.config.regions.some(r => t.config.regions.includes(r))) || null;
   }
   // 此前有被拒绝或确认未创建的点击之后，另一台主机出现了与任务相符的新实例：可能多租了一台，提醒一次。
@@ -79,7 +80,7 @@ export class Engine {
   start() { if (!this.timer) this.timer = setInterval(() => this.tick().catch(e => console.error(redact(messageOf(e)))), 500); }
   async stop() { this.stopping = true; clearInterval(this.timer); this.timer = null;
     while (this.busy) await new Promise(resolve => setTimeout(resolve, 50)); }
-  alert(t, event, message) { this.store.enqueueNotification(t, event, message); }
+  alert(t, event, message, options) { this.store.enqueueNotification(t, event, message, options); }
   // 首页优先任务：到期才完整翻页；没有扫描策略的旧任务保持每轮完整翻页。
   scanScope(t) {
     if (t.config.scanScope !== 'first-page') return 'full';
@@ -105,7 +106,7 @@ export class Engine {
       return !!host;
     }
     if (t.balanceLow?.kind === 'token') { this.store.patch(t, { balanceLow: null }); this.store.log(t, 'info', '余额 Token 已连接，恢复自动提交'); }
-    const prices = (host ? [host] : hosts.filter(h => gpuKey(h.gpuModel) === gpuKey(t.config.gpuModel) && t.config.regions.includes(h.region)))
+    const prices = (host ? [host] : hosts.filter(h => matchesGpu(h.gpuModel, t.config) && t.config.regions.includes(h.region)))
       .map(h => h.price).filter(price => Number.isFinite(price) && price > 0);
     const price = prices.length ? Math.min(...prices) : null, need = price && minimumBudget(t.config, price);
     if (!need) return false;
@@ -162,7 +163,7 @@ export class Engine {
         const before = t.source, now = observation.source;
         if (!before || before.sourceCuda !== now.sourceCuda || before.extraDiskGB !== now.extraDiskGB)
           this.store.log(t, 'info', `已只读读取源实例：${now.gpuModel || '型号未知'} × ${now.gpuCount ?? '?'}，镜像 CUDA ${now.sourceCuda || '未知'}`
-            + (t.config.copyDataDisk !== false ? `，数据盘扩容 ${now.extraDiskGB ?? 0} GB` : '') + `；目标 ${t.config.gpuModel} × ${t.config.gpuCount}，按源环境 CUDA 筛选宿主驱动`);
+            + (t.config.copyDataDisk !== false ? `，数据盘扩容 ${now.extraDiskGB ?? 0} GB` : '') + `；目标 ${gpuModelsOf(t.config).join(' / ')} × ${t.config.gpuCount}，按源环境 CUDA 筛选宿主驱动`);
         this.store.patch(t, { source: observation.source });
       }
       const usable = observation.hosts.filter(h => !cooled(h)), skipped = observation.hosts.length - usable.length;
@@ -174,12 +175,13 @@ export class Engine {
         ...(observation.complete === true ? { lastFullScanAt: roundStart } : {}) });
       const short = await this.lowBalance(t, usable, host, canContinue);
       if (!canContinue()) return;
-      if (!host) { this.store.patch(t, { retryStreak: 0 }); this.store.log(t, 'info', summary || '暂无同时满足型号、CUDA、容量及预算的 GPU'); this.schedule(t, { from: roundStart }); return; }
+      if (!host) { this.store.patch(t, { retryStreak: 0 }); this.store.log(t, 'info', summary || '暂无同时满足型号、镜像环境、容量及预算的 GPU'); this.schedule(t, { from: roundStart }); return; }
       // 记录命中的候选，之后核验失败时日志能看出失败发生在配置报价阶段。
       this.store.log(t, 'info', `${summary || '找到合格候选'}。候选：${host.region} ${host.number ? host.number + ' ' : ''}${host.gpuModel}，空闲 ${host.available}${host.total ? '/' + host.total : ''}，单卡 ¥${host.price}/时；${short ? (t.balanceLow?.kind === 'token' ? '没有连接余额 Token，未核验和提交' : '余额不足，未核验和提交，请先充值') : '开始核验配置与完整报价'}`);
-      if (short) { this.schedule(t, { from: roundStart }); return; }
+      if (short) { this.store.patch(t, { retryStreak: 0 }); this.schedule(t, { from: roundStart }); return; }
       const overlap = t.config.action === 'execute' ? this.pendingOverlap(t) : null;
       if (overlap) {
+        this.store.patch(t, { retryStreak: 0 });
         this.store.log(t, 'warn', '任务“' + (overlap.config.name || overlap.id) + '”（同型号、同卡数）的提交还在等待核对结果；本任务暂不提交，避免分不清新实例属于哪个任务。请先处理那个任务');
         this.schedule(t, { from: roundStart }); return;
       }
@@ -190,12 +192,14 @@ export class Engine {
       const quote = await adapter.prepare(t, host, observation.source);
       if (!canContinue()) return;
       const reasons = verifyQuote(quote, t.config, observation.source);
+      if (!sameHostIdentity(quote.host, host)) reasons.push('报价不是这次扫描命中的 GPU 和主机');
       if (reasons.length) throw new AppError('QUOTE', `提交前校验未通过：${reasons.join('、')}`);
-      this.store.patch(t, { quote, retryStreak: 0 });
+      // 报价完成不代表本轮提交守卫通过。点击前的有限重试必须跨轮累计。
+      this.store.patch(t, { quote });
       const prepared = quote.timing ? `配置核验用时 ${(quote.timing.totalMs / 1000).toFixed(1)} 秒（${quote.timing.reused ? '沿用扫描页面' : '重新打开页面'}，实例基线并行读取）` : '配置核验完成';
       if (t.config.action === 'observe') {
-        this.store.patch(t, { state: 'found' }); this.store.log(t, 'info', `${prepared}；发现符合条件的 GPU，已停止在付费提交之前`);
-        this.alert(t, 'found', `找到 ${host.region} ${t.config.gpuModel} × ${t.config.gpuCount}，配置报价 ¥${quote.hourly}/时，磁盘 ¥${quote.storageDaily}/日；当前为仅监测任务，未租用`); return;
+        this.store.patch(t, { state: 'found', retryStreak: 0 }); this.store.log(t, 'info', `${prepared}；发现符合条件的 GPU，已停止在付费提交之前`);
+        this.alert(t, 'found', `找到 ${host.region} ${host.gpuModel} × ${t.config.gpuCount}，配置报价 ¥${quote.hourly}/时，磁盘 ¥${quote.storageDaily}/日；当前为仅监测任务，未租用`); return;
       }
       const checkBalance = async (freshQuote, maxAge) => {
         if (t.config.provider !== 'autodl' || !t.config.balanceGuard) return;
@@ -216,14 +220,14 @@ export class Engine {
           fail('ADAPTER_MARK', '提交记录已经变化，无法保存平台拒绝标记');
         this.store.patch(t, { operation: { ...operation, noAutoBind: true } });
       };
-      const receipt = await adapter.submit(t, quote, () => {
+      const { initialInstance, ...receipt } = await adapter.submit(t, quote, () => {
         if (this.stopping) throw new AppError('ENGINE_STOPPING', '后台正在停止，未点击付费按钮');
         if (!canContinue()) fail('STOPPED', '本轮已被任务操作中止，未点击付费按钮');
         if (t.operation !== op || t.state !== 'submitting') fail('ADAPTER_MARK', '操作意图已变化，已停止提交');
         const now = this.clock();
         if (now >= t.deadlineAt) fail('TASK_EXPIRED', '监测时限已到，尚未提交租用');
         if (t.config.balanceGuard) this.wallet.confirm(t.balanceCheck);
-        this.store.patch(t, { operation: { ...op, stage: 'click_started', clickedAt: now } });
+        this.store.patch(t, { operation: { ...op, stage: 'click_started', clickedAt: now }, retryStreak: 0 });
         clickedAt = now;
       }, freshQuote => checkBalance(freshQuote, BALANCE_CLICK_MAX_AGE), { markRejected });
       if (t.operation?.stage !== 'click_started') throw new AppError('ADAPTER_MARK', '适配器未确认持久化提交边界，已停止');
@@ -234,11 +238,17 @@ export class Engine {
         this.stopOnClaimConflict(t, receipt.instanceId);
         return;
       }
-      this.store.patch(t, { operation: { ...t.operation, stage: 'accepted', receipt }, state: stopped(t) ? t.state : 'verifying', unclearStreak: 0 });
-      this.notePossibleDuplicates(t, receipt?.lateIds);
-      this.alert(t, 'submitted', `创建请求已提交${receipt.instanceId ? `，目标实例 ${receipt.instanceId}` : ''}；正在验证 GPU 运行${t.config.mode === 'clone' && t.config.copyDataDisk !== false ? '及数据盘复制。请勿在复制完成前写入目标数据盘' : t.config.mode === 'clone' ? '；本次未复制数据盘' : ''}`);
-      this.store.log(t, 'info', `提交已返回（本轮开始到点击 ${((clickedAt - roundStart) / 1000).toFixed(1)} 秒），正在核对目标实例与数据盘进度`);
-      this.schedule(t);
+      const cloning = t.config.mode === 'clone';
+      const submitted = `${cloning ? '克隆' : '新建'}请求已提交`;
+      const target = receipt.instanceId ? `已找到目标实例 ${receipt.instanceId}` : '等待实例列表出现目标';
+      this.store.patch(t, { operation: { ...t.operation, stage: 'accepted', receipt }, state: stopped(t) ? t.state : 'verifying',
+        unclearStreak: 0, lastProgress: `${submitted}；${target}，GPU 运行状态待确认` });
+      this.notePossibleDuplicates(t, receipt.lateIds);
+      this.alert(t, 'submitted', `${submitted}；${target}${cloning ? (t.config.copyDataDisk !== false ? '；请勿在复制完成前写入目标数据盘' : '；本次不复制数据盘') : ''}`);
+      this.store.log(t, 'info', `${submitted}（本轮开始到点击 ${((clickedAt - roundStart) / 1000).toFixed(1)} 秒）；${target}`);
+      // 受理后首次实例列表若已核实同一个目标，直接使用该快照，不必等下一轮轮询。
+      if (canContinue() && receipt.instanceId && initialInstance?.id === receipt.instanceId) this.#recordInstanceProgress(t, initialInstance);
+      else this.schedule(t);
     } catch (error) {
       if (error.code === 'TASK_EXPIRED' && t.operation?.stage === 'intent') {
         this.store.patch(t, { operation: null, state: 'expired' });
@@ -280,7 +290,7 @@ export class Engine {
         }
       } else if (t.operation) {
         const op = t.operation, unclear = op.stage === 'click_started' && !op.receipt?.instanceId;
-        const session = ['LOGIN_REQUIRED','HUMAN_REQUIRED','LOGIN_CHECK_REQUIRED','BROWSER_NETWORK_DENIED'].includes(error.code);
+        const session = ['LOGIN_REQUIRED','HUMAN_REQUIRED','LOGIN_CHECK_REQUIRED','BROWSER_NETWORK_DENIED','INSTANCE_LIST_UNAVAILABLE'].includes(error.code);
         const failures = phase === 'check' ? (op.recheckFailures || 0) + 1 : 0;
         if (unclear && !stopped(t) && !session && failures < 3) {
           // 点击结果不明：保留提交记录，约2分钟后自动读取完整实例列表核对，不再次创建，也不需要手动点“重新核对”。
@@ -363,22 +373,34 @@ export class Engine {
     const instance = status.instance;
     if (!targetId || instance?.id !== targetId || (boundId && targetId !== boundId))
       throw new AppError('VERIFY', '没有得到与提交记录一致的目标实例');
-    if (status.receipt) this.store.patch(t, { operation: { ...t.operation, receipt: status.receipt, stage: 'accepted' }, unclearStreak: 0 });
-    if (t.manualDataVerifiedAt) instance.copyComplete = true;
-    const assessed = assessInstance(instance, t.config.mode, t.config.copyDataDisk !== false);
-    this.store.patch(t, { state: assessed.state, result: instance });
-    if (t.lastProgress !== (instance.progress || assessed.reason)) {
-      this.store.log(t, 'info', instance.progress || assessed.reason);
-      this.store.patch(t, { lastProgress: instance.progress || assessed.reason });
+    if (status.receipt) {
+      this.store.patch(t, { operation: { ...t.operation, receipt: status.receipt, stage: 'accepted' }, unclearStreak: 0 });
+      if (!boundId) this.store.log(t, 'info', `已找到并绑定目标实例 ${targetId}，后续只核对这个实例`);
     }
-    if (assessed.state === 'completed') {
-      this.store.log(t, 'info', assessed.reason);
-      this.alert(t, 'completed', `${assessed.reason}。实例 ID：${instance.id}。请及时使用，GPU 运行和扩容磁盘按平台规则计费`);
-    } else if (assessed.state === 'attention') this.alert(t, 'copy-or-start-failure', assessed.reason);
-    else if (this.clock() - verifySince(t) > VERIFY_TIMEOUT) {
-      this.store.patch(t, { state: 'attention' });
-      this.alert(t, 'verify-timeout', '实例已提交，但30分钟内未确认 GPU 运行及数据复制完成；请检查目标实例。任务不会重复创建');
-    } else this.schedule(t);
+    this.#recordInstanceProgress(t, instance);
+  }
+  #recordInstanceProgress(t, observed) {
+    // 平台完成提示可能不再展示。同一个目标上已经确认的复制证据可以沿用；复制中/失败会撤销它。
+    const reuseCopy = t.result?.id === observed.id && t.result.copyEvidence === 'platform';
+    const instance = reuseCopy ? { ...observed, copyComplete: true } : observed;
+    const { state, reason, gpuRunning, dataCopied } = assessInstance(instance, t.config.mode, t.config.copyDataDisk !== false,
+      { manualDataVerified: !!t.manualDataVerifiedAt });
+    const result = dataCopied ? { ...instance, copyComplete: true, copyEvidence: instance.copyComplete === true ? 'platform' : 'manual' } : observed;
+    const changed = t.lastProgress !== reason;
+    this.store.patch(t, { state, result, lastProgress: reason });
+    if (changed) this.store.log(t, state === 'attention' ? 'warn' : 'info', reason);
+    if (state === 'completed') {
+      this.alert(t, 'completed', `${reason}。实例 ID：${instance.id}。请及时使用，GPU 运行和扩容磁盘按平台规则计费`);
+    } else if (state === 'attention') this.alert(t, 'copy-or-start-failure', reason);
+    else {
+      // 克隆的两种进度谁先确认就先提醒。两项同时确认只发完成通知；同一任务暂停恢复不重复提醒。
+      if (gpuRunning) this.alert(t, 'gpu-running', `${reason}。实例 ID：${instance.id}。数据盘复制完成前不要写入目标盘`, { oncePerTask: true });
+      if (dataCopied) this.alert(t, 'data-copied', `${reason}。实例 ID：${instance.id}`, { oncePerTask: true });
+      if (this.clock() - verifySince(t) > VERIFY_TIMEOUT) {
+        this.store.patch(t, { state: 'attention' });
+        this.alert(t, 'verify-timeout', `${reason}；核对超过 30 分钟，请检查目标实例。任务不会重复创建`);
+      } else this.schedule(t);
+    }
   }
   control(t, action, value = {}) {
     if (this.stopping) fail('BUSY', '后台正在停止，未开始新的任务操作', { status: 409 });
@@ -404,6 +426,19 @@ export class Engine {
     } else if (action === 'cancel') {
       if (['completed','cancelled'].includes(t.state)) fail('STATE', '任务已经结束');
       applyControl({ state: 'cancelled' }); this.store.log(t, 'warn', '本地任务已停止；云端实例和磁盘会保留，已发生的费用需到 AutoDL 管理');
+    } else if (action === 'confirm-clone-release') {
+      const instanceId = stoppedCloneTargetId(t);
+      if (!instanceId) fail('STATE', '仅可在克隆任务已停止、且有明确的目标实例回执时确认释放', { status: 409 });
+      if (value.confirmed !== true || value.instanceId !== instanceId)
+        fail('CONFIRM', '请核对已绑定的目标实例 ID，并明确确认该实例已在 AutoDL 释放');
+      if (this.claimedIds(t).has(instanceId)) fail('INSTANCE_CLAIMED', CLAIM_CONFLICT, { status: 409 });
+      if (hasConfirmedCloneRelease(t)) return;
+      const confirmedAt = this.clock();
+      // 收尾确认和日志一起落盘，保留原提交记录及结束状态。
+      applyControl({
+        cloneRelease: { instanceId, confirmedAt },
+        logs: [...t.logs.slice(-199), { at: confirmedAt, level: 'info', message: '用户已确认目标实例 ' + instanceId + ' 在 AutoDL 释放，提交回执已保留' }],
+      });
     } else if (action === 'verify-data') {
       if (!t.operation?.receipt?.instanceId || (t.config.mode !== 'clone' || t.config.copyDataDisk === false) || !['attention','verifying','paused'].includes(t.state) || value.confirmed !== true) fail('STATE', '仅可在绑定目标实例后，明确核验数据盘再确认');
       if (this.claimedIds(t).has(t.operation.receipt.instanceId)) fail('INSTANCE_CLAIMED', CLAIM_CONFLICT, { status: 409 });

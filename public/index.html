@@ -6,7 +6,7 @@
   <title>GPU 候机室 · AutoDL 监测台</title>
   <script src="/background.js"></script>
   <link rel="icon" type="image/svg+xml" href="/favicon.svg?v=2"><link rel="stylesheet" href="/style.css">
-  <script src="/app.js" defer></script><script src="/account.js" defer></script><script src="/images.js" defer></script><script src="/ai.js" defer></script><script src="/plan.js" type="module"></script>
+  <script src="/app.js" defer></script><script src="/account.js" defer></script><script src="/images.js" defer></script><script src="/ai.js" defer></script><script src="/support.js" type="module"></script><script src="/plan.js" type="module"></script>
 </head>
 <body>
   <aside class="sidebar">
@@ -19,9 +19,10 @@
     <button class="nav-item" data-view="notifications"><span><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 8a6 6 0 0 0-12 0c0 7-3 7-3 9h18c0-2-3-2-3-9M10 21h4"/></svg></span>消息中心 <b id="unread" class="count">0</b></button>
     <button class="nav-item" data-view="ai"><span><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m12 3 2.6 6.4L21 12l-6.4 2.6L12 21l-2.6-6.4L3 12l6.4-2.6L12 3Z"/><path d="M20 2v4m-2-2h4"/></svg></span>AI 选卡 <small>可选</small></button>
     <button class="nav-item" data-view="settings"><span><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9.5 3-.7 2.3-2 .9L4.5 6l-2 3.5L4 11.2v2L2.5 15l2 3.5 2.3-.2 2 .9.7 2.3h5l.7-2.3 2-.9 2.3.2 2-3.5-1.5-1.8v-2l1.5-1.7-2-3.5-2.3.2-2-.9-.7-2.3h-5Z"/><circle cx="12" cy="12" r="3"/></svg></span>通知设置</button>
+    <button type="button" class="nav-item" data-view="support"><span><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 4h14a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2h-7l-5 3v-3H5a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2Z"/><path d="M7.5 9h9M7.5 12.5h6"/></svg></span>AI 客服</button>
     <div class="sidebar-bottom">
       <span class="online-dot"></span>本地服务 <span id="connection">连接中</span>
-      <span class="version">v0.4.0</span>
+      <span class="version">v0.5.0</span>
     </div>
   </aside>
   <main>
@@ -68,9 +69,11 @@
             <label>发现空卡后<select name="action"><option value="execute" selected>自动创建并开机</option><option value="observe">只通知，停在提交之前</option></select></label>
           </div>
           <div id="live-note" class="notice">请在右上角「AutoDL 账户」中打开专用浏览器，完成登录并检查状态。显示「会话可用」后即可建立监测任务。</div>
-          <fieldset class="region-field"><legend id="region-label">监测地区 <small>可多选</small></legend><div id="regions" class="region-options"></div></fieldset>
+          <fieldset class="region-field"><legend id="region-label">监测地区 <small>可多选</small></legend><div id="regions" class="region-options"></div><p id="region-specialty-hint" class="hint" hidden>摩尔线程专区使用 MUSA 镜像，请单独建立任务。</p></fieldset>
           <label><span id="gpu-model-title">GPU 精确型号</span><select name="gpuModel" required aria-describedby="gpu-model-hint"><option value="" disabled selected>请先点“同步 AutoDL 型号”</option><option value="__custom__">其他型号（精确填写）</option></select></label>
           <label id="custom-gpu-field" class="hidden">其他 GPU 精确型号<input name="customGpuModel" maxlength="80" placeholder="按 AutoDL 完整名称填写，如 A100 80GB" aria-describedby="gpu-model-hint" disabled></label>
+          <div id="extra-gpu-models"></div>
+          <div class="gpu-alternatives"><button id="add-gpu-model" type="button" class="button small" disabled>添加候选型号</button><span class="hint" id="gpu-alternatives-hint" hidden>任一所选地区有任一候选型号符合条件即可；同一任务只完成一次。</span></div>
           <div class="model-sync"><p id="gpu-model-hint" class="hint" role="status">型号从 AutoDL 创建页按地区读取。登录后点“同步 AutoDL 型号”。</p><button id="sync-gpus" type="button" class="button small">同步 AutoDL 型号</button></div>
           <div class="field-grid">
             <label>GPU 数量<select name="gpuCount"><option>1</option><option>2</option><option>3</option><option>4</option><option>5</option><option>6</option><option>7</option><option>8</option><option>10</option><option>12</option></select></label>
@@ -79,17 +82,17 @@
               <p id="extra-disk-hint" class="hint">扩容数据盘在关机后仍可能计费。</p>
             </div>
           </div>
-          <input name="cuda" type="hidden" value="">
+          <input name="cuda" type="hidden" value=""><input name="musa" type="hidden" value="">
           <div id="create-fields" class="image-picker">
             <fieldset class="image-source"><legend>镜像来源</legend><div class="image-source-options">
               <label><input type="radio" name="imageSource" value="official" checked>官方基础镜像</label>
-              <label><input type="radio" name="imageSource" value="private">我的镜像</label>
-              <label><input type="radio" name="imageSource" value="community">社区镜像</label>
+              <label id="source-option-private"><input type="radio" name="imageSource" value="private">我的镜像</label>
+              <label id="source-option-community"><input type="radio" name="imageSource" value="community">社区镜像</label>
             </div></fieldset>
             <div id="official-image-fields">
             <div class="image-picker-heading"><strong>AutoDL 官方基础镜像</strong><button id="sync-images" type="button" class="button small">同步官方镜像</button></div>
             <p id="image-status" class="hint" role="status" aria-live="polite">优先恢复上次选择和已读菜单；缺少选项时手动补读，需要更新时再刷新。</p>
-            <div class="field-grid"><label>框架名称<select id="image-framework" aria-label="镜像框架" disabled><option value="">请先同步官方镜像</option></select></label><label>框架版本<select id="image-version" aria-label="镜像框架版本" disabled><option value="">请先选择框架</option></select></label><label>Python 版本（系统）<select id="image-python" aria-label="镜像 Python 版本" disabled><option value="">请先选择框架版本</option></select></label><label>CUDA 版本<select id="image-cuda" aria-label="镜像 CUDA 版本" disabled><option value="">请先选择 Python</option></select></label></div>
+            <div class="field-grid"><label>框架名称<select id="image-framework" aria-label="镜像框架" disabled><option value="">请先同步官方镜像</option></select></label><label>框架版本<select id="image-version" aria-label="镜像框架版本" disabled><option value="">请先选择框架</option></select></label><label>Python 版本（系统）<select id="image-python" aria-label="镜像 Python 版本" disabled><option value="">请先选择框架版本</option></select></label><label><span id="image-runtime-label">CUDA 版本</span><select id="image-cuda" aria-label="镜像 CUDA 版本" disabled><option value="">请先选择 Python</option></select></label></div>
             <label>已选镜像完整路径<input name="imagePath" value="" placeholder="完成上方四级选择后自动生成" readonly aria-describedby="image-status"></label>
             </div>
             <div id="private-image-fields" class="hidden">
@@ -154,12 +157,18 @@
     <section id="notifications" class="view hidden"><div class="page-heading"><div><h1>消息中心</h1><p>查看任务进展和结果。处理任务请前往「任务队列」。</p></div><button id="read-notifications" class="button">全部标为已读</button></div><section class="panel" id="notification-list"></section></section>
     <section id="settings" class="view hidden"><div class="page-heading"><div><h1>通知设置</h1><p>站内消息始终开启。可同时发送到自己的 Webhook 和 AutoDL 微信。</p></div></div><section class="panel settings-panel"><form id="settings-form"><h2>Webhook</h2><label class="check-label"><input type="checkbox" name="webhookEnabled">启用 HTTPS Webhook</label><label>接收地址<input name="webhookUrl" type="text" placeholder="https://你的服务/notify" autocomplete="off"></label><label>Bearer Token（可选）<input name="webhookToken" type="password" autocomplete="new-password"></label><p class="hint">使用通用 JSON 格式，字段见 README。含签名或特殊消息格式的机器人需要你自己的转发服务。</p><div class="form-divider"><span>AutoDL 官方微信</span></div><label class="check-label"><input type="checkbox" name="wechatEnabled">启用 AutoDL 微信通知</label><label>开发者 Token<input name="wechatToken" type="password" autocomplete="new-password"></label><p class="hint">需先在 AutoDL 绑定微信，再在账号页面获取 Token。程序不会代你创建 Token 或绑定账号。</p><label class="check-label"><input type="checkbox" name="rememberCredentials" checked>在本机加密记住通知凭据</label><div id="notification-storage-hint" class="notice">未勾选时凭据仅在本次服务中使用。记住时由当前 Windows 用户保护；请勿分享 .runtime 目录。</div><button class="button primary" type="submit">保存通知设置</button></form></section></section>
     <section id="ai" class="view hidden">
-      <div class="page-heading"><div><h1>AI 环境与选卡</h1><p>填写运行目标，让 DeepSeek 推荐 GPU、卡数和运行环境，确认后可填入新建任务。</p></div><span id="ai-status" class="badge neutral">未启用</span></div>
+      <div class="page-heading"><div><h1>AI 环境与选卡</h1><p>填写运行目标，让 DeepSeek 推荐 GPU、卡数和运行环境，确认后可填入新建任务。</p></div><div class="ai-page-actions"><span id="ai-status" class="badge neutral">未启用</span><button type="button" class="button" data-ai-settings aria-haspopup="dialog" aria-controls="ai-settings-dialog">配置 DeepSeek</button></div></div>
       <section class="panel ai-panel plan-panel" aria-labelledby="plan-title"><form id="plan-form">
         <div class="panel-heading"><div><h2 id="plan-title">AI 选卡</h2></div></div>
-        <p id="plan-setup" class="notice hidden">还没有可用的 API Key：在下方“DeepSeek 设置”填写你自己的 Key 并启用。没有 Key 时也可以点“按规则估算”，结果只作参考。</p>
+        <p id="plan-setup" class="notice hidden">打开「配置 DeepSeek」填写你的 Key 并启用 AI 选卡，或先使用「按规则估算」。</p>
         <label>你要做什么<input name="request" maxlength="1200" placeholder="例如：推理 Qwen2.5-14B；LoRA 微调 7B 模型；跑 Stable Diffusion WebUI 出图"></label>
-        <label class="ai-file-label">选择项目文件夹<span class="file-control"><input id="plan-folder" type="file" webkitdirectory multiple aria-describedby="plan-folder-hint plan-folder-status"></span></label>
+        <div class="project-folder-picker">
+          <label for="plan-folder-button">选择项目文件夹</label>
+          <button id="plan-folder-button" type="button" class="file-control" aria-describedby="plan-folder-selection plan-folder-hint">
+            <span class="file-control-action">选择文件夹</span><span id="plan-folder-selection" class="file-control-selection">未选择文件夹</span>
+          </button>
+          <input id="plan-folder" type="file" webkitdirectory multiple hidden>
+        </div>
         <p id="plan-folder-hint" class="hint">先在本机整理依赖、配置、启动代码和相关说明，再由你检查后发送。跳过运行资料、密钥文件、数据和缓存；权重只取名称与大小。重新选择会替换下方资料，也可以直接粘贴文本。</p>
         <div id="plan-project-summary" hidden><p id="plan-folder-status" class="hint" role="status" aria-live="polite"></p><details id="plan-project-files"><summary>查看已整理的文件与行号</summary><ul class="plan-file-list"></ul></details><button id="plan-folder-clear" type="button" class="button small">清除项目资料</button></div>
         <label>项目资料预览（可检查与删改）<textarea name="projectText" rows="9" maxlength="24000" placeholder="选择文件夹后，这里显示准备发送的资料；也可以直接粘贴配置、启动代码或检查输出。没有 README 或 requirements 也能从代码整理；材料不足时 AI 会追问。"></textarea></label>
@@ -170,24 +179,85 @@
       </form></section>
       <section class="panel ai-panel plan-questions" id="plan-questions" hidden aria-live="polite"><form id="plan-answers"></form></section>
       <section class="panel ai-panel ai-results" id="plan-results" hidden aria-live="polite"></section>
-      <section class="panel ai-panel ai-settings-panel"><form id="ai-settings-form">
-        <h2>DeepSeek 设置</h2>
-        <label class="check-label"><input type="checkbox" name="enabled">启用 AI 选卡</label>
+    </section>
+    <section id="support" class="view hidden">
+      <div class="page-heading">
+        <div><h1>AI 客服</h1><p>了解候机室用法，排查登录、任务和实例问题。</p></div>
+        <button type="button" class="button" data-ai-settings aria-haspopup="dialog" aria-controls="ai-settings-dialog">配置 DeepSeek</button>
+      </div>
+      <section class="panel support-panel" aria-label="客服对话">
+        <div class="support-toolbar">
+          <p id="support-status" class="hint" role="status">正在连接本机服务…</p>
+          <div class="support-toolbar-actions">
+            <button id="support-history-open" class="button small" type="button" aria-haspopup="dialog" aria-controls="support-history-dialog">历史记录</button>
+            <button id="support-new" class="button small" type="button" hidden>新对话</button>
+            <button id="support-feedback-open" class="button small" type="button" aria-haspopup="dialog" aria-controls="support-feedback-dialog">反馈问题</button>
+          </div>
+        </div>
+        <div id="support-thread" class="support-thread" tabindex="0" aria-label="对话记录">
+          <div id="support-empty" class="support-empty">
+            <h2>有什么可以帮你？</h2>
+            <div class="support-examples">
+              <button type="button" class="button small" data-support-example>子账号登录后，为什么看不到实例？</button>
+              <button type="button" class="button small" data-support-example>创建并开机后结果不明，怎么处理？</button>
+              <button type="button" class="button small" data-support-example>怎么同步我的镜像？</button>
+            </div>
+          </div>
+          <div id="support-messages" role="log" aria-label="对话消息"></div>
+        </div>
+        <form id="support-form" class="support-composer">
+          <label for="support-question">你的问题</label>
+          <textarea id="support-question" name="question" rows="2" maxlength="2000" placeholder="描述问题，或粘贴报错截图。" aria-describedby="support-privacy"></textarea>
+          <input id="support-file" type="file" accept="image/png,image/jpeg,image/webp" multiple hidden>
+          <div id="support-attachment" class="support-attachment" hidden>
+            <p id="support-image-count" class="hint" role="status"></p>
+            <ul id="support-image-list" class="support-image-list" aria-label="待发送截图" role="list"></ul>
+          </div>
+          <div class="support-form-footer">
+            <p id="support-privacy" class="hint">发送前请遮住账号、密钥和个人信息。当前问题、截图、本对话最近三轮文字及相关资料会发给 DeepSeek，可能计费。对话文字会留在此浏览器。</p>
+            <button id="support-attach" class="button" type="button" disabled>添加截图</button>
+            <button id="support-cancel" class="button" type="button" hidden>停止等待</button>
+            <button id="support-send" class="button primary" type="submit" disabled>发送</button>
+          </div>
+          <p id="support-image-model" class="hint support-composer-note" hidden>截图需要 deepseek-flash，可在「配置 DeepSeek」里切换模型。</p>
+          <p id="support-error" class="hint error support-composer-note" role="status" hidden></p>
+          <p id="support-history-notice" class="hint support-composer-note" role="status" hidden></p>
+        </form>
+      </section>
+    </section>
+    </div>
+    <footer>GPU 候机室 <span>·</span> 本地工具，与 AutoDL 官方无隶属关系 <span>·</span> <span id="last-updated">等待首次连接</span></footer>
+  </main>
+  <div id="toast" role="status" aria-live="polite" class="toast hidden"></div>
+  <dialog id="support-history-dialog" aria-labelledby="support-history-title" aria-describedby="support-history-info">
+    <div class="dialog-top"><h2 id="support-history-title">客服历史记录</h2><form method="dialog"><button type="submit" class="icon-button" aria-label="关闭历史记录" autofocus>×</button></form></div>
+    <p id="support-history-info" class="hint">仅保存在此浏览器，最多 20 段，每段保留最近 20 轮。截图只记张数，不存图片。</p>
+    <p id="support-history-dialog-notice" class="hint" role="status" hidden></p>
+    <p id="support-history-empty" class="hint" hidden>还没有保存的对话。</p>
+    <ul id="support-history-list" class="support-history-list" aria-label="已保存的客服对话" role="list"></ul>
+  </dialog>
+  <dialog id="support-feedback-dialog" aria-labelledby="support-feedback-title" aria-describedby="support-feedback-info">
+    <div class="dialog-top"><h2 id="support-feedback-title">反馈问题</h2><form method="dialog"><button type="submit" class="icon-button" aria-label="关闭反馈提示" autofocus>×</button></form></div>
+    <p id="support-feedback-info" class="hint">GitHub Issues 是公开的。候机室不会自动附带对话、日志或截图，请勿填写账号、密钥或个人信息。</p>
+    <p class="hint">将在新标签页打开 GitHub。登录后，选择「报错反馈」或「功能建议」。</p>
+    <div class="support-feedback-actions"><a class="button primary" href="https://github.com/cc2025cheng/Stop-Manually-Refreshing-AutoDL-GPU/issues/new/choose" target="_blank" rel="noopener noreferrer">前往 GitHub 反馈</a></div>
+  </dialog>
+  <dialog id="ai-settings-dialog" aria-labelledby="ai-settings-title">
+    <div class="dialog-top"><h2 id="ai-settings-title">配置 DeepSeek</h2><form method="dialog"><button type="submit" class="icon-button" aria-label="关闭 DeepSeek 设置">×</button></form></div>
+    <p class="hint ai-shared-hint">AI 选卡和 AI 客服共用此处配置。保存时只更新本机设置。</p>
+    <form id="ai-settings-form">
         <input type="hidden" name="provider" value="deepseek">
-        <div class="field-grid"><label>DeepSeek 接口<input name="baseUrl" type="text" value="https://api.deepseek.com" readonly></label><label>模型 ID<input name="model" placeholder="deepseek-flash" maxlength="150" autocomplete="off"></label></div>
+        <div class="field-grid"><label>DeepSeek 接口<input name="baseUrl" type="text" value="https://api.deepseek.com" readonly></label><label>模型 ID<input name="model" value="deepseek-flash" maxlength="150" autocomplete="off" required></label></div>
         <p class="hint" id="ai-provider-hint"></p>
         <label>API Key<input name="apiKey" type="password" placeholder="填写自己的 DeepSeek API Key；留空可保留当前已有的 Key" maxlength="2048" autocomplete="new-password" spellcheck="false"></label>
         <p class="hint" id="ai-key-status">尚未配置 API Key。</p>
         <label class="check-label"><input type="checkbox" name="rememberKey">记住 API Key 到本机</label>
         <p id="ai-storage-hint" class="hint">勾选记住后由当前 Windows 用户加密保护，下次自动恢复为已配置；真实 Key 不回填页面。不勾选时仅在本次服务中使用。</p>
         <div class="field-grid"><label>超时（秒）<input name="timeoutSeconds" type="number" min="5" max="180" value="90" required></label><label>输出 Token 上限<input name="maxTokens" type="number" min="256" max="8192" value="4096" required></label></div>
-        <div class="ai-actions"><button class="button primary" type="submit">保存设置</button><button class="button small" id="ai-clear-key" type="button">清除 Key 并停用</button></div>
-      </form></section>
-    </section>
-    </div>
-    <footer>GPU 候机室 <span>·</span> 本地工具，与 AutoDL 官方无隶属关系 <span>·</span> <span id="last-updated">等待首次连接</span></footer>
-  </main>
-  <div id="toast" role="status" aria-live="polite" class="toast hidden"></div>
+        <label class="check-label"><input type="checkbox" name="enabled">启用 AI 选卡</label>
+        <div class="ai-actions"><button class="button primary" type="submit">保存设置</button><button class="button small" id="ai-clear-key" type="button">清除 Key</button></div>
+    </form>
+  </dialog>
   <dialog id="background-dialog" aria-labelledby="background-title">
     <div class="dialog-top">
       <h2 id="background-title">主题背景</h2>

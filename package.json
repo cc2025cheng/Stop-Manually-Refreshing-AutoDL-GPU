@@ -1,6 +1,6 @@
 {
   "name": "autodl-gpu-watch",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "private": true,
   "license": "MIT",
   "type": "module",
@@ -24,6 +24,7 @@
     "test:images-ui": "node scripts/images-ui-smoke.mjs",
     "test:submit-ui": "node scripts/submit-ui-smoke.mjs",
     "test:plan-ui": "node scripts/plan-ui-smoke.mjs",
+    "test:support-ui": "node scripts/support-ui-smoke.mjs",
     "eval:plan": "node scripts/eval-plan.mjs"
   },
   "dependencies": {

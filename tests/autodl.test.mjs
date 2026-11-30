@@ -45,9 +45,10 @@ test('手工绑定同样排除源、既有基线实例和不匹配配置',async(
 function listPage(pages) {
   let index = 0;
   return {
+    url: () => 'https://www.autodl.com/console/instance/list',
+    evaluate: async () => ({ consoleReady: !!pages[index].empty, instanceListEmpty: !!pages[index].empty, ...pages[index].signals }),
     locator(selector) {
       if (selector === 'table tbody tr:visible') return { evaluateAll: async () => pages[index].rows || [] };
-      if (selector === '.el-table__empty-text:visible') return { allInnerTexts: async () => pages[index].empty || [] };
       if (selector === '.el-pagination .btn-next:visible') return {
         count: async () => pages.length > 1 ? 1 : 0,
         isEnabled: async () => index < pages.length - 1,
@@ -64,8 +65,12 @@ test('空表但没有明确空态时不能保存空实例基线', async () => {
   await assert.rejects(() => a.readInstancePage(), error => error.code === 'LIST_LOADING' && error.retryable === true);
 });
 test('可见的明确暂无数据空态才允许空实例列表', async () => {
-  const a = adapter(); a.page = listPage([{rows:[],empty:[' 暂无数据 ']}]);
+  const a = adapter(); a.page = listPage([{ rows: [], empty: true }]);
   assert.deepEqual((await a.readInstancePage()).instances, []);
+  for (const signals of [{ loading: true }, { listUnavailable: true }]) {
+    a.page = listPage([{ rows: [], empty: true, signals }]);
+    await assert.rejects(() => a.readInstancePage(), error => error.code === 'LIST_LOADING');
+  }
 });
 test('部分列表行无法解析时停止，不漏掉已有实例基线', async () => {
   const a = adapter(); a.page = listPage([{rows:[listRow('synthetic-first01'),instanceRow({ 备注: '页面更新后的未知实例行' })]}]);

@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { AutoDLBrowserAdapter } from '../src/adapters/autodl.mjs';
 import { normalizeConfig } from '../src/config.mjs';
-import { fakeCheckbox, fakeLabels } from './fixtures/fake-checkbox.mjs';
+import { fakeResourceForm, rawResourceRow, syntheticFormIdentity } from './fixtures/resource-form.mjs';
 
 // 用于验证提交前的守卫与点击边界，所有页面/按钮均为内存替身，无浏览器或网络。
 function submission({mode = 'create', extraDiskGB = 0, gpuModel = 'RTX 4090', copyDataDisk = true} = {}) {
@@ -23,42 +23,44 @@ function submission({mode = 'create', extraDiskGB = 0, gpuModel = 'RTX 4090', co
   adapter.clickOutcomeMs = 300; adapter.clickLoadingMs = 600; adapter.clickPollMs = 10; adapter.rejectGraceMs = 30; adapter.rejectRecheckMs = 10;
   adapter.checkPage = async () => {};
   adapter.revalidateSource = async () => ({id:config.sourceId,region:config.regions[0],gpuModel,gpuCount:1,stopped:true});
-  adapter.radioLabel = name => ({count:async () => 1,locator:() => ({isChecked:async () => view.checked.get(name) ?? true, isEnabled:async () => true, evaluateAll:async () => view.checked.get(name) ?? true})});
-  adapter.readHosts = async () => [host];
+  view.rows = [{ ...host }];
   adapter.scanInstances = async () => [{id:'synthetic-newtarget',region:'北京B区',gpuModel,gpuCount:1,hostNumber:'922机'}];
   // 平台拒绝后的二次核对只读合成实例列表。
   adapter.instances = async () => { view.events.push('list'); return view.instances; };
+  adapter.startBaseline = async () => ({ collect: () => adapter.instances(), close: async () => {} });
+  view.click = async options => {
+    view.clickTimeout = options?.timeout;
+    view.events.push('click');
+    if (view.failAfterClick) throw Error('synthetic connection interrupted after click');
+    if (view.afterClick === 'accept') view.url = 'https://www.autodl.com/console/instance/list';
+    if (view.afterClick === 'toast') view.signals = {toasts:[view.toast || 'GPU资源不足，请稍后再试'],dialogs:[]};
+    if (view.afterClick === 'dialog') view.signals = {toasts:[],dialogs:['合成确认弹窗 确定 取消']};
+  };
+  const handle = { click: options => view.click(options), dispose: async () => {} };
   adapter.page = {
     url: () => view.url,
-    // 合成提示：点击前 mark 记下已有提示，点击后只返回新出现的（按条目标记，同文字的新提示也算新）。
-    evaluate: async (fn, [mode] = []) => {
+    // 内存替身：标记已有提示、绑定同一个按钮，只有实际点击后才返回本次提示。
+    evaluate: async (fn, [mode, , , , , , attemptId, button, url] = []) => {
       const all = [...view.signals.toasts.map(text => 'toast:' + text), ...view.signals.dialogs.map(text => 'dialog:' + text)];
-      if (mode === 'mark') { all.forEach(item => view.seen.add(item)); return null; }
+      if (mode === 'mark') { view.attemptId = attemptId; all.forEach(item => view.seen.add(item)); return null; }
+      if (mode === 'bind') return view.attemptId === attemptId && button === handle && url === view.url;
+      if (mode === 'clear') { view.attemptId = null; return null; }
       const fresh = all.filter(item => !view.seen.has(item));
       return { toasts: fresh.filter(i => i.startsWith('toast:')).map(i => i.slice(6)), dialogs: fresh.filter(i => i.startsWith('dialog:')).map(i => i.slice(7)), others: [], path: new URL(view.url).pathname,
+        ...syntheticFormIdentity(view.url), attemptId: view.events.includes('click') ? view.attemptId : null,
         button: view.buttonMissing ? null : { disabled: !view.submitEnabled, loading: false } };
     },
-    locator(selector) {
-      if (selector === 'body') return {innerText:async () => `配置费用：￥${view.hourly}/时\n日常费用：￥${view.storageDaily}/日`};
-      if (selector === '.el-cascader:visible input') return {inputValue:async () => view.image};
-      if (selector === 'label.el-checkbox') return {filter:() => fakeLabels([fakeCheckbox('需要扩容',{checked:view.expand,styled:view.expandStyled})])};
-      throw Error(`unexpected synthetic locator: ${selector}`);
-    },
+
     getByRole(role) {
       if (role === 'spinbutton') return {inputValue:async () => String(view.extraDiskGB)};
-      if (role === 'button') return {count:async () => view.buttons ?? 1,isEnabled:async () => view.submitEnabled,click:async options => {
-        view.clickTimeout = options?.timeout;
-        view.events.push('click');
-        if (view.failAfterClick) throw Error('synthetic connection interrupted after click');
-        // 合成点击结果：跳回实例列表、出现报错提示、出现弹窗，或无变化。
-        if (view.afterClick === 'accept') view.url = 'https://www.autodl.com/console/instance/list';
-        if (view.afterClick === 'toast') view.signals = {toasts:[view.toast || 'GPU资源不足，请稍后再试'],dialogs:[]};
-        if (view.afterClick === 'dialog') view.signals = {toasts:[],dialogs:['合成确认弹窗 确定 取消']};
-      }};
+      if (role === 'button') return { count: async () => view.buttons ?? 1, isEnabled: async () => view.submitEnabled,
+        evaluate: async () => false, elementHandles: async () => Array(view.buttons ?? 1).fill(handle) };
       throw Error(`unexpected synthetic role: ${role}`);
     },
   };
-  adapter.prepared = {taskId:task.id,quote,source:mode==='clone'?{id:config.sourceId,region:config.regions[0],gpuModel,gpuCount:1,stopped:true,extraDiskGB:0,sourceCuda:'12.1'}:null};
+  fakeResourceForm(adapter.page, () => ({ config, ...view, rows: view.rows.map(rawResourceRow), checked: name => view.checked.get(name) ?? true,
+    enabled: view.submitEnabled, buttonCount: view.buttons }));
+  adapter.prepared = {taskId:task.id,quote,form:{page:adapter.page,...syntheticFormIdentity(view.url)},source:mode==='clone'?{id:config.sourceId,region:config.regions[0],gpuModel,gpuCount:1,stopped:true,extraDiskGB:0,sourceCuda:'12.1'}:null};
   const submit = () => adapter.submit(task,quote,() => {view.events.push('mark');task.operation.stage='click_started';});
   return {adapter,task,host,quote,view,submit};
 }
@@ -69,8 +71,8 @@ test('最终报价变化阻断提交，不能到达点击边界', async () => {
 });
 test('GPU数量或基础镜像被修改时阻断点击', async () => {
   const count=submission();count.view.checked.set('1',false);
-  // 选中主机后 GPU 数量被平台改掉（例如“2卡起租”）：不点击，按竞争失败换主机。
-  await assert.rejects(count.submit,error=>error.code==='GPU_COUNT'&&error.race===true&&error.hostProblem===true);assert.deepEqual(count.view.events,[]);
+  // 最终核验时只知道卡数被改掉，没有库存或起租要求证据，不当作竞争。
+  await assert.rejects(count.submit,error=>error.code==='GPU_COUNT'&&error.race!==true);assert.deepEqual(count.view.events,[]);
   const image=submission();image.view.image='unexpected image';
   await assert.rejects(image.submit,error=>error.code==='IMAGE_CHANGED');assert.deepEqual(image.view.events,[]);
 });
@@ -104,7 +106,7 @@ test('费用授权、报价时效和禁用按钮均在点击前拒绝', async ()
   const stale=submission();stale.quote.preparedAt-=61000;
   await assert.rejects(stale.submit,error=>error.code==='QUOTE_STALE'&&error.retryable);assert.deepEqual(stale.view.events,[]);
   const disabled=submission();disabled.view.submitEnabled=false;
-  await assert.rejects(disabled.submit,error=>error.code==='RESOURCE_GONE'&&error.retryable);assert.deepEqual(disabled.view.events,[]);
+  await assert.rejects(disabled.submit,error=>error.code==='SUBMIT_DISABLED'&&error.race!==true);assert.deepEqual(disabled.view.events,[]);
 });
 test('合成正常提交先持久化mark再点击，并绑定唯一新增目标', async () => {
   const s=submission();const receipt=await s.submit();
@@ -118,16 +120,16 @@ test('点击之后断线保留已进入点击状态，交由引擎对账', async
 test('非 RTX 和自定义型号的最终提交仍先核验型号并仅点击一次（合成页面）', async () => {
   for (const mode of ['create','clone']) for (const gpuModel of ['L20','A100 80GB','ExampleGPU [Mk2] (48GB)']) {
     const s=submission({mode,gpuModel});
-    const read=s.adapter.readHosts,scan=s.adapter.scanInstances;
-    s.adapter.readHosts=async(region,model)=>{assert.equal(model,gpuModel);return read(region,model);};
-    s.adapter.scanInstances=async(model)=>{assert.equal(model,gpuModel);return scan(model);};
+    const scan=s.adapter.scanInstances;
+    s.adapter.scanInstances=async(model)=>{assert.deepEqual(model,[gpuModel]);return scan(model);};
     const receipt=await s.submit();
     assert.equal(receipt.instanceId,'synthetic-newtarget');assert.deepEqual(s.view.events,['mark','click']);
   }
 });
 test('点击前显存变体改变时不提交，也不会回退基础型号（合成页面）', async () => {
-  const s=submission({gpuModel:'A100 80GB'});s.host.gpuModel='A100 40GB';
-  await assert.rejects(s.submit,error=>error.code==='QUOTE_CHANGED');assert.deepEqual(s.view.events,[]);
+  const s=submission({gpuModel:'A100 80GB'});
+  s.view.rows[0].gpuModel = 'A100 40GB';
+  await assert.rejects(s.submit,error=>error.code==='HOST_UNVERIFIED'&&error.race!==true);assert.deepEqual(s.view.events,[]);
 });
 
 test('不复制数据盘时（AutoDL 克隆页的 copy_data_disk 为空）正常只提交一次，反向变化阻断',async()=>{
@@ -199,8 +201,8 @@ test('点击后按钮仍在加载：平台可能还在处理，保留提交记�
 });
 test('按钮加载一段时间后出现失败提示：按平台拒绝处理，两次核对后继续监测，不走2分钟核对',async()=>{
  const s=submission();s.view.afterClick='none';const read=s.adapter.page.evaluate;let clickedAt=0;
- const click=s.adapter.page.getByRole('button').click;
- s.adapter.page.getByRole=role=>role==='spinbutton'?{inputValue:async()=>String(s.view.extraDiskGB)}:{count:async()=>1,isEnabled:async()=>true,click:async()=>{await click();clickedAt=Date.now();}};
+ const click=s.view.click;
+ s.view.click=async()=>{await click();clickedAt=Date.now();};
  // 超过 clickOutcomeMs（300ms）后仍在加载，450ms 时 AutoDL 给出“实例创建失败”。
  s.adapter.page.evaluate=async(fn,args=[])=>{
    if(args[0]==='read'&&clickedAt&&Date.now()-clickedAt>=450&&!s.view.signals.toasts.length)s.view.signals={toasts:['实例创建失败，请重试或联系客服处理。'],dialogs:[]};
@@ -210,27 +212,25 @@ test('按钮加载一段时间后出现失败提示：按平台拒绝处理，�
  assert.deepEqual(s.view.events,['mark','click','list','list']);
 });
 test('点击后出现 AutoDL 的架构/CUDA 提示弹窗：确认未创建后停止，不当作竞争失败反复点击',async()=>{
- const s=submission();s.view.afterClick='none';const click=s.adapter.page.getByRole('button').click;
- s.adapter.page.getByRole=role=>role==='spinbutton'?{inputValue:async()=>String(s.view.extraDiskGB)}:{count:async()=>1,isEnabled:async()=>true,
-   click:async()=>{await click();s.view.signals={toasts:[],dialogs:['您当前选择的为Blackwell架构的GPU（如50系列等）, 该架构的GPU需使用CUDA12.8及以上版本的CUDA 重新选择 继续']};}};
+ const s=submission();s.view.afterClick='none';const click=s.view.click;
+ s.view.click=async()=>{await click();s.view.signals={toasts:[],dialogs:['您当前选择的为Blackwell架构的GPU（如50系列等）, 该架构的GPU需使用CUDA12.8及以上版本的CUDA 重新选择 继续']};};
  await assert.rejects(s.submit,e=>e.code==='CUDA_ARCH'&&e.notCreated===true&&e.race!==true&&e.retryable!==true&&/Blackwell/.test(e.message));
  assert.deepEqual(s.view.events,['mark','click','list','list']);
  // 余额不足等明确失败的弹窗按已识别的拒绝处理，不计入“没有识别出结果”。
- const money=submission();money.view.afterClick='none';const pay=money.adapter.page.getByRole('button').click;
- money.adapter.page.getByRole=role=>role==='spinbutton'?{inputValue:async()=>String(money.view.extraDiskGB)}:{count:async()=>1,isEnabled:async()=>true,
-   click:async()=>{await pay();money.view.signals={toasts:[],dialogs:['余额不足 账户余额: ￥3.61 需支付: ￥4.00 去充值']};}};
+ const money=submission();money.view.afterClick='none';const pay=money.view.click;
+ money.view.click=async()=>{await pay();money.view.signals={toasts:[],dialogs:['余额不足 账户余额: ￥3.61 需支付: ￥4.00 去充值']};};
  await assert.rejects(money.submit,e=>e.code==='SUBMIT_REJECTED'&&e.notCreated===true&&e.unrecognized!==true&&e.race!==true);
 });
 test('点击前已存在的同一报错不算本次结果；报错后很快跳回实例列表按已受理处理',async()=>{
  const old=submission();old.view.signals={toasts:['GPU资源不足，请稍后再试'],dialogs:[]};old.view.afterClick='toast';
  await assert.rejects(old.submit,e=>e.code==='SUBMIT_UNCLEAR'&&!/GPU资源不足/.test(e.message));
  const late=submission();late.view.afterClick='toast';late.adapter.rejectGraceMs=2000;// 留足等待：10ms 后的跳转在整套测试并行时也能落在观察窗口内
- late.adapter.page.getByRole=role=>role==='spinbutton'?{inputValue:async()=>String(late.view.extraDiskGB)}:{count:async()=>1,isEnabled:async()=>true,click:async()=>{late.view.events.push('click');late.view.signals={toasts:['合成网络提示'],dialogs:[]};setTimeout(()=>{late.view.url='https://www.autodl.com/console/instance/list';},10);}};
+ late.view.click=async()=>{late.view.events.push('click');late.view.signals={toasts:['合成网络提示'],dialogs:[]};setTimeout(()=>{late.view.url='https://www.autodl.com/console/instance/list';},10);};
  const receipt=await late.submit();assert.equal(receipt.instanceId,'synthetic-newtarget');
 });
 test('创建按钮缺失时在点击前停止，不进入点击边界',async()=>{
  const s=submission();s.view.buttons=0;
- await assert.rejects(s.submit,e=>e.code==='RESOURCE_GONE'&&e.race===true);assert.deepEqual(s.view.events,[]);
+ await assert.rejects(s.submit,e=>e.code==='SUBMIT_DOM'&&e.race!==true);assert.deepEqual(s.view.events,[]);
 });
 test('克隆：准备阶段刚复核过源实例时提交前不再另开页面复核；超过15秒才复核',async()=>{
  const fresh=submission({mode:'clone'});let calls=0;fresh.adapter.revalidateSource=async()=>{calls++;};fresh.adapter.prepared.sourceCheckedAt=Date.now();
@@ -314,7 +314,8 @@ test('报价在标记页面提示期间过期时不标记点击', async t => {
   const s = submission();
   let now = s.quote.preparedAt + 59900;
   t.mock.method(Date, 'now', () => now);
-  s.adapter.markClickSignals = async () => { now += 101; };
+  const markSignals = s.adapter.markClickSignals.bind(s.adapter);
+  s.adapter.markClickSignals = async () => { const id = await markSignals(); now += 101; return id; };
   await assert.rejects(s.submit, { code: 'QUOTE_STALE' });
   assert.deepEqual(s.view.events, []);
 });

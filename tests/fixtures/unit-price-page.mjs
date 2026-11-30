@@ -19,13 +19,16 @@ export function unitPricePageHtml({ delayedRegion = '' } = {}) {
     '内蒙B区': [host('m1', 'A100 80GB', '￥4.20/时')],
     '北京A区': [host('a1', 'RTX 3090', '￥1.20/时')],
     '佛山区': [host('f1', 'RTX 4090', '￥3.70/时')],
+    'V100专区': [host('v1', 'V100', '￥1.50/时')],
+    'A800专区': [host('a8', 'A800 80GB', '￥4.80/时')],
+    '摩尔线程专区': [host('mt1', 'MTT S4000', '￥1.35/时')],
   };
   return `<!doctype html><meta charset="utf-8">
     <style>.old-price { text-decoration: line-through; }</style>
     <label role="radio"><input type="radio" checked>按量计费</label>
     ${REGIONS.map((region, i) => `<label role="radio"><input type="radio" name="region" value="${region}"${i === 0 ? ' checked' : ''}>${region}</label>`).join('')}
     <label class="el-checkbox"><input type="checkbox" id="all">全部</label>
-    ${['RTX 4090', 'RTX 4090D', 'L20', 'A100 80GB', 'RTX 3090'].map(model => `<label class="el-checkbox"><input type="checkbox">${model}(0/8)</label>`).join('')}
+    ${['RTX 4090', 'RTX 4090D', 'L20', 'A100 80GB', 'RTX 3090', 'V100', 'A800 80GB', 'MTT S4000'].map(model => `<label class="el-checkbox"><input type="checkbox">${model}(0/8)</label>`).join('')}
     <div class="el-table">
       <div class="el-table__header-wrapper"><table><thead><tr><th>选择</th><th>GPU</th><th>空闲</th><th>额外费用</th><th class="el-table_1_column_5"><div>价格（单卡）</div></th></tr></thead></table></div>
       <div class="el-table__body-wrapper"><table><tbody></tbody></table></div>

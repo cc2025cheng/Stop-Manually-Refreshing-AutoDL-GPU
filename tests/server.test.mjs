@@ -5,23 +5,44 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import http from 'node:http';
+import { once } from 'node:events';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { createApplication, ROOT, resolveRuntimeDir, inspectRunningBackend, describeRunningBackend, stopRunningBackend, lockReleased } from '../src/server.mjs';
 import { normalizeConfig, REGIONS } from '../src/config.mjs';
+import { Store } from '../src/store.mjs';
+import { blocksTask } from '../src/task-conflicts.mjs';
 import { SyntheticAdapter } from './fixtures/synthetic-adapter.mjs';
 import { seedGpuCatalog } from './fixtures/gpu-catalog.mjs';
 import { gate } from './helpers.mjs';
 import { testSecretProtector } from './fixtures/secret-protector.mjs';
+import { SUPPORT_IMAGE_LIMIT, SUPPORT_IMAGE_URL_LIMIT, SUPPORT_MAX_IMAGES } from '../public/support-image.js';
+// Keep the port ephemeral and on loopback, but retry if Fetch rejects it before any request.
+async function listenForFetch(server) {
+  for (let tries = 0; tries < 8; tries++) {
+    const ready = once(server, 'listening');
+    server.listen(0, '127.0.0.1');
+    await ready;
+    try {
+      const response = await fetch(`http://127.0.0.1:${server.address().port}/api/health`);
+      await response.arrayBuffer();
+      return;
+    } catch (error) {
+      if (error.cause?.message !== 'bad port') throw error;
+      await new Promise((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
+    }
+  }
+  throw Error('Could not allocate a Fetch-compatible loopback port');
+}
 async function localApp(t, aiOptions = {}, options = {}) {
   const dir=fs.mkdtempSync(path.join(os.tmpdir(),'autodl-http-isolated-'));
   // 真实账号适配器也是内存合成会话，不能连接平台或产生费用。
-  const autodl=Object.assign(new SyntheticAdapter(),{imageOptions:syntheticImageOptions,instances:async(model)=>[{id:'synthetic-source',region:'北京B区',gpuModel:model||'RTX 4090',gpuCount:1,stopped:true,running:false}],sessionStatus:()=>({state:'ready',label:'合成会话，仅测试',message:'未连接真实账号',browserOpen:true,checkedAt:1})});
+  const autodl=Object.assign(new SyntheticAdapter(),{imageOptions:syntheticImageOptions,instances:async()=>[{id:'synthetic-source',region:'北京B区',gpuModel:'RTX 4090',gpuCount:1,stopped:true,running:false}],sessionStatus:()=>({state:'ready',label:'合成会话，仅测试',message:'未连接真实账号',browserOpen:true,checkedAt:1})});
   const app=createApplication({runtimeDir:dir,adapters:{autodl},startEngine:false,aiOptions,secretProtector:testSecretProtector(),...options});
-  await new Promise((resolve,reject)=>{app.server.once('error',reject);app.server.listen(0,'127.0.0.1',resolve);});
-  const base=`http://127.0.0.1:${app.server.address().port}`;
   t.after(async()=>{await app.close();const resolved=path.resolve(dir);if(!resolved.startsWith(path.resolve(os.tmpdir())+path.sep)||!path.basename(resolved).startsWith('autodl-http-isolated-'))throw Error('invalid test cleanup target');fs.rmSync(resolved,{recursive:true,force:true});});
+  await listenForFetch(app.server);
+  const base=`http://127.0.0.1:${app.server.address().port}`;
   return {app,dir,base,request:(url,data)=>fetch(base+url,{method:data===undefined?'GET':'POST',headers:{'X-Local-Token':app.token,...(data===undefined?{}:{'Content-Type':'application/json'})},...(data===undefined?{}:{body:JSON.stringify(url==='/api/tasks'?configInput(data):data)})})};
 }
 test('Windows 与 macOS 的默认运行目录分开，且优先使用明确指定的目录', () => {
@@ -80,6 +101,258 @@ test('单进程运行锁拒绝第二实例，关闭后移除且可再次启动',
 
 const AI_TEST_KEY = 'sk-http-synthetic-not-real-123456789';
 const AI_TEST_INPUT = { consent: true, request: '推理 Qwen2.5-7B', projectText: 'pip install torch==2.1.0+cu121', gpuCount: 1 };
+
+const SUPPORT_INPUT = { question: '子账号登录后看不到实例，怎么处理？', consent: true };
+const SUPPORT_PNG = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAACklEQVR4nGNgAAIAAAUAAQ9zNd0AAAAASUVORK5CYII=';
+function supportResponse(answer, references) {
+  return Response.json({ choices: [{ finish_reason: 'stop', message: { content: JSON.stringify({ answer, references }) } }] });
+}
+
+test('客服复用 DeepSeek Key，选卡停用时仍能答疑，请求只包含脱敏文本与相关资料', async t => {
+  const sent = [];
+  const f = await localApp(t, { fetchImpl: async (url, options) => {
+    sent.push({ url, ...options });
+    return supportResponse('请在专用浏览器打开普通容器实例。电话是 13912345678\n' + AI_TEST_KEY,
+      ['subaccount', 'subaccount', 'submission', 'https://made-up.example.test']);
+  } });
+  const ask = input => f.request('/api/support/chat', input);
+  assert.equal((await (await ask(SUPPORT_INPUT)).json()).error, 'AI_KEY');
+  const saved = await f.request('/api/ai/settings', { enabled: false, apiKey: AI_TEST_KEY });
+  assert.equal(saved.status, 200);
+  const state = (await saved.json()).ai;
+  assert.equal(state.ready, false);
+  assert.equal(state.supportReady, true);
+  assert.equal(state.hasKey, true);
+  assert.ok(!JSON.stringify(state).includes(AI_TEST_KEY));
+  assert.equal((await (await f.request('/api/plan/advise', AI_TEST_INPUT)).json()).error, 'AI_DISABLED');
+  const headers = { 'Content-Type': 'application/json' };
+  for (const unauthorized of [headers, { ...headers, 'X-Local-Token': f.app.token, Origin: 'https://untrusted.example.test' }]) {
+    const response = await fetch(f.base + '/api/support/chat', { method: 'POST', headers: unauthorized, body: JSON.stringify(SUPPORT_INPUT) });
+    assert.equal(response.status, 403);
+  }
+  for (const input of [
+    { ...SUPPORT_INPUT, consent: false },
+    { ...SUPPORT_INPUT, question: ' ' },
+    { ...SUPPORT_INPUT, question: 'x'.repeat(2001) },
+    { ...SUPPORT_INPUT, history: Array(4).fill({ question: '之前的问题', answer: '之前的答复' }) },
+    { ...SUPPORT_INPUT, history: [{ question: '之前的问题' }] },
+  ]) assert.equal((await ask(input)).status, 400);
+  assert.equal(sent.length, 0);
+
+  const sensitive = ['13812345678', 'support-person@example.test', 'synthetic-cookie-never-send', 'synthetic-password-never-send', 'synthetic-private-instance', 'synthetic-url.example.test', AI_TEST_KEY];
+  const taskName = '不向客服提供的合成任务';
+  const task = await f.request('/api/tasks', { name: taskName, provider: 'autodl', gpuModel: 'RTX 4090', action: 'observe' });
+  assert.equal(task.status, 201);
+  const before = fs.readFileSync(path.join(f.dir, 'state.json'), 'utf8');
+  const response = await ask({
+    ...SUPPORT_INPUT,
+    question: SUPPORT_INPUT.question + '\n手机号：' + sensitive[0] + '\n邮箱 ' + sensitive[1]
+      + '\nCookie: ' + sensitive[2] + '\n密码是 ' + sensitive[3] + '\n实例 ID: ' + sensitive[4],
+    history: [{ question: '之前问了登录', answer: '没有可见实例 https://' + sensitive[5] + '/case\n' + AI_TEST_KEY }],
+  });
+  assert.equal(response.status, 200);
+  assert.equal(response.headers.get('cache-control'), 'no-store');
+  const reply = await response.json();
+  assert.match(reply.answer, /普通容器实例/);
+  assert.doesNotMatch(reply.answer, /13912345678/);
+  assert.ok(!reply.answer.includes(AI_TEST_KEY));
+  assert.equal(reply.citations.length, 1);
+  assert.match(reply.citations[0].title, /子账号/);
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].url, 'https://api.deepseek.com/chat/completions');
+  assert.equal(sent[0].headers.Authorization, 'Bearer ' + AI_TEST_KEY);
+  assert.equal(sent[0].redirect, 'error');
+  const payload = JSON.parse(sent[0].body);
+  const context = JSON.parse(payload.messages[0].content.split('\n本次检索资料：').at(-1));
+  assert.equal(context[0].id, 'subaccount');
+  assert.ok(context.length <= 3);
+  assert.equal(payload.messages.length, 2);
+  const input = JSON.parse(payload.messages[1].content);
+  assert.equal(input.history.length, 1);
+  assert.equal(reply.question, input.question);
+  assert.match(reply.question, /手机号：[ \t]*\[已隐藏\]/u);
+  for (const value of sensitive) assert.ok(!reply.question.includes(value));
+  assert.equal(payload.response_format.type, 'json_object');
+  for (const value of [...sensitive, taskName]) assert.ok(!sent[0].body.includes(value));
+  assert.equal(fs.readFileSync(path.join(f.dir, 'state.json'), 'utf8'), before);
+  assert.equal((await f.request('/api/ai/clear-key', {})).status, 200);
+  assert.equal((await (await ask(SUPPORT_INPUT)).json()).error, 'AI_KEY');
+  assert.equal(sent.length, 1);
+});
+
+test('客服截图只进入本轮的模型请求，同轮用知识库答疑，追问复用文字', async t => {
+  const sent = [];
+  const f = await localApp(t, { fetchImpl: async (url, options) => {
+    assert.equal(url, 'https://api.deepseek.com/chat/completions');
+    assert.equal(options.headers.Authorization, 'Bearer ' + AI_TEST_KEY);
+    sent.push(JSON.parse(options.body));
+    return supportResponse('截图提示 INSTANCE_LIST_UNAVAILABLE。请先核对普通容器实例列表权限。', ['subaccount']);
+  } });
+  const configured = await (await f.request('/api/ai/settings', { apiKey: AI_TEST_KEY })).json();
+  assert.equal(configured.ai.supportImages, true);
+  const before = fs.readFileSync(f.app.store.file, 'utf8');
+  const files = fs.readdirSync(f.dir).sort();
+  const first = await f.request('/api/support/chat', { image: SUPPORT_PNG, consent: true });
+  assert.equal(first.status, 200);
+  const { answer, citations } = await first.json();
+  assert.match(citations[0].title, /子账号/);
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].model, 'deepseek-flash');
+  assert.equal(sent[0].response_format.type, 'json_object');
+  const [{ content: prompt }, { content }] = sent[0].messages;
+  assert.deepEqual(content, [
+    { type: 'text', text: JSON.stringify({ history: [], question: '请帮我看这张截图。' }) },
+    { type: 'image_url', image_url: { url: SUPPORT_PNG } },
+  ]);
+  const context = value => JSON.parse(value.split('\n本次检索资料：').at(-1));
+  assert.ok(context(prompt).find(entry => entry.id === 'subaccount').codes.includes('INSTANCE_LIST_UNAVAILABLE'));
+
+  const followUp = await f.request('/api/support/chat', { question: '那怎么处理？', consent: true,
+    history: [{ question: '请帮我看这张截图。', answer, hadImage: true, image: SUPPORT_PNG }] });
+  assert.equal(followUp.status, 200);
+  assert.equal(context(sent[1].messages[0].content)[0].id, 'subaccount');
+  assert.equal(JSON.stringify(sent[1]).includes(SUPPORT_PNG), false);
+  assert.deepEqual(JSON.parse(sent[1].messages[1].content).history, [{ question: '请帮我看这张截图。', answer, hadImage: true }]);
+  assert.equal(fs.readFileSync(f.app.store.file, 'utf8'), before);
+  assert.deepEqual(fs.readdirSync(f.dir).sort(), files);
+});
+
+test('客服多图按附件顺序随本轮发送，支持只发图和文字追问', async t => {
+  const sent = [];
+  const f = await localApp(t, { fetchImpl: async (_url, options) => {
+    sent.push(JSON.parse(options.body));
+    return supportResponse('第 2 张提示 INSTANCE_LIST_UNAVAILABLE。', ['subaccount']);
+  } });
+  const configured = await (await f.request('/api/ai/settings', { apiKey: AI_TEST_KEY })).json();
+  assert.equal(configured.ai.supportMaxImages, SUPPORT_MAX_IMAGES);
+  const storeBefore = fs.readFileSync(f.app.store.file, 'utf8');
+  const filesBefore = fs.readdirSync(f.dir).sort();
+  const images = [SUPPORT_PNG,
+    'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGO4x8kJAAK5APHWTqVAAAAAAElFTkSuQmCC',
+    'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGPgvMcJAAHkAPHIEKK4AAAAAElFTkSuQmCC',
+    'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGPg5LwHAAEPAPE/AZArAAAAAElFTkSuQmCC',
+  ];
+  const question = '请帮我看这几张截图。';
+  const response = await f.request('/api/support/chat', { images, consent: true });
+  assert.equal(response.status, 200);
+  const { answer, citations } = await response.json();
+  assert.match(citations[0].title, /子账号/);
+  assert.equal(sent.length, 1);
+  const [{ content: prompt }, { content }] = sent[0].messages;
+  assert.match(prompt, /按附加顺序识别多张截图/);
+  assert.deepEqual(content, [
+    { type: 'text', text: JSON.stringify({ history: [], question }) },
+    ...images.map(url => ({ type: 'image_url', image_url: { url } })),
+  ]);
+
+  const followUp = await f.request('/api/support/chat', { question: '那怎么处理？', images: [], consent: true,
+    history: [{ question, answer, hadImage: true, images }] });
+  assert.equal(followUp.status, 200);
+  assert.equal(sent.length, 2);
+  const followUpContent = sent[1].messages[1].content;
+  assert.deepEqual(JSON.parse(followUpContent).history, [{ question, answer, hadImage: true }]);
+  assert.ok(images.every(image => !JSON.stringify(sent[1]).includes(image)));
+  assert.match(sent[1].messages[0].content, /子账号登录与实例列表权限/);
+  assert.equal(fs.readFileSync(f.app.store.file, 'utf8'), storeBefore);
+  assert.deepEqual(fs.readdirSync(f.dir).sort(), filesBefore);
+});
+
+test('客服在上游请求前拒绝不受支持的截图和模型，保留其余接口的请求上限', async t => {
+  let calls = 0;
+  const f = await localApp(t, { fetchImpl: async () => { calls++; return supportResponse('合成回复', []); } });
+  const ask = data => f.request('/api/support/chat', data);
+  await f.request('/api/ai/settings', { apiKey: AI_TEST_KEY });
+  for (const malformed of ['https://example.test/test.jpg', [SUPPORT_PNG], SUPPORT_PNG + '\n',
+    SUPPORT_PNG.replace('image/png', 'image/jpeg'), SUPPORT_PNG.slice(0, 72),
+    'data:image/png;base64,' + Buffer.alloc(SUPPORT_IMAGE_LIMIT + 1).toString('base64')]) {
+    const result = await ask({ ...SUPPORT_INPUT, image: malformed });
+    assert.equal(result.status, 400);
+    assert.equal((await result.json()).error, 'SUPPORT_IMAGE');
+  }
+  for (const malformed of [{ images: SUPPORT_PNG }, { images: null }, { images: [null] },
+    { images: [SUPPORT_PNG, 'https://example.test/test.jpg'] }, { images: Array(SUPPORT_MAX_IMAGES + 1).fill(SUPPORT_PNG) },
+    { images: [SUPPORT_PNG], image: SUPPORT_PNG }]) {
+    const response = await ask({ ...SUPPORT_INPUT, ...malformed });
+    assert.equal(response.status, 400);
+    assert.equal((await response.json()).error, 'SUPPORT_IMAGE');
+  }
+  assert.equal((await (await ask({ image: SUPPORT_PNG })).json()).error, 'SUPPORT_CONSENT');
+  assert.equal((await (await ask({ images: [SUPPORT_PNG] })).json()).error, 'SUPPORT_CONSENT');
+  assert.equal((await (await ask({ consent: true })).json()).error, 'SUPPORT_INPUT');
+  assert.equal((await (await ask({ consent: true, images: [] })).json()).error, 'SUPPORT_INPUT');
+  assert.equal((await ask({ ...SUPPORT_INPUT, images: ['A'.repeat(SUPPORT_MAX_IMAGES * SUPPORT_IMAGE_URL_LIMIT + 98_304)] })).status, 413);
+  assert.equal((await f.request('/api/ai/settings', { model: 'X'.repeat(100_000) })).status, 413);
+  const stream = new ReadableStream({ start(controller) {
+    controller.enqueue(new Uint8Array(100_000));
+    controller.close();
+  } });
+  const oversized = await fetch(f.base + '/api/ai/settings', { method: 'POST', duplex: 'half', body: stream,
+    headers: { 'Content-Type': 'application/json', 'X-Local-Token': f.app.token } });
+  assert.equal(oversized.status, 413);
+  assert.equal((await oversized.json()).error, 'SIZE');
+
+  const configured = await (await f.request('/api/ai/settings', { model: 'deepseek-v4-pro' })).json();
+  assert.equal(configured.ai.supportImages, false);
+  const unsupported = await ask({ ...SUPPORT_INPUT, images: [SUPPORT_PNG, SUPPORT_PNG] });
+  assert.equal(unsupported.status, 409);
+  assert.equal((await unsupported.json()).error, 'SUPPORT_IMAGE_MODEL');
+  assert.equal(calls, 0);
+  assert.equal((await ask(SUPPORT_INPUT)).status, 200);
+  assert.equal(calls, 1);
+});
+
+test('停止客服等待随浏览器请求取消，客服与同时进行的选卡互不取消', { timeout: 10000 }, async t => {
+  const supportStarted = gate(), supportAborted = gate(), planStarted = gate();
+  const f = await localApp(t, { fetchImpl: async (_url, options) => new Promise((_resolve, reject) => {
+    const support = JSON.parse(options.body).messages[0].content.includes('本次检索资料：');
+    options.signal.addEventListener('abort', () => {
+      if (support) supportAborted.resolve();
+      reject(Error('synthetic abort'));
+    }, { once: true });
+    (support ? supportStarted : planStarted).resolve();
+  }) });
+  seedGpuCatalog(f.app.store);
+  assert.equal((await f.request('/api/ai/settings', { enabled: true, apiKey: AI_TEST_KEY })).status, 200);
+  const plan = f.request('/api/plan/advise', AI_TEST_INPUT);
+  await planStarted.promise;
+  const controller = new AbortController();
+  const pending = fetch(f.base + '/api/support/chat', { method: 'POST', signal: controller.signal,
+    headers: { 'Content-Type': 'application/json', 'X-Local-Token': f.app.token }, body: JSON.stringify(SUPPORT_INPUT) });
+  await supportStarted.promise;
+  const blocked = await f.request('/api/support/chat', SUPPORT_INPUT);
+  assert.equal(blocked.status, 409);
+  assert.equal((await blocked.json()).error, 'AI_BUSY');
+  controller.abort();
+  await assert.rejects(pending, { name: 'AbortError' });
+  await supportAborted.promise;
+  const state = (await (await f.request('/api/state')).json()).ai;
+  assert.equal(state.supportBusy, false);
+  assert.equal(state.busy, true);
+  await f.request('/api/ai/cancel', {});
+  assert.equal((await (await plan).json()).error, 'AI_CANCELLED');
+});
+
+test('客服模型报错和无效回复可手动再问，不回显上游正文也不自动重试', async t => {
+  const replies = [new Response('private upstream diagnostic ' + AI_TEST_KEY, { status: 401 }),
+    supportResponse('', []),
+    Response.json({ choices: [{ finish_reason: 'length', message: { content: '' } }] }),
+    supportResponse('请核对实例列表。', ['subaccount'])];
+  let calls = 0;
+  const f = await localApp(t, { fetchImpl: async () => replies[calls++] });
+  await f.request('/api/ai/settings', { apiKey: AI_TEST_KEY });
+  for (const expected of ['AI_AUTH', 'AI_RESULT', 'AI_TRUNCATED']) {
+    const data = await (await f.request('/api/support/chat', SUPPORT_INPUT)).json();
+    assert.equal(data.error, expected);
+    assert.ok(!JSON.stringify(data).includes('private upstream diagnostic'));
+    assert.ok(!JSON.stringify(data).includes(AI_TEST_KEY));
+    assert.equal(f.app.ai.publicState().supportBusy, false);
+    if (expected === 'AI_TRUNCATED') assert.match(data.message, /请把问题拆开再问/);
+  }
+  assert.equal(calls, 3);
+  assert.equal((await f.request('/api/support/chat', SUPPORT_INPUT)).status, 200);
+  assert.equal(calls, 4);
+});
+
 const AI_TEST_RESULT = { status: 'ok', summary: '7B 推理，24GB 的卡即可', understanding: { model: 'Qwen2.5-7B', paramsB: 7, task: 'infer', precision: 'BF16', torch: '==2.1.0', vramBasis: 'estimated',
   evidence: [{ field: 'torch', quote: 'torch==2.1.0+cu121' }] }, gpus: [{ model: 'RTX 4090', verdict: 'ok', reason: '24GB 够用' }, { model: 'L20', verdict: 'ok', reason: '48GB' }],
   recommendation: { model: 'RTX 4090', why: '有空闲' }, paidConsent: true, action: 'execute' };
@@ -323,6 +596,66 @@ test('活动任务或已有提交的任务不能被重建，停止也不能绕�
     }
   }
 });
+test('确认已停止的 5090 目标已释放后，同源 4090 可入队且先校验源实例', async t => {
+  const f = await localApp(t), oldInput = { mode: 'clone', gpuModel: 'RTX 5090' };
+  const original = await f.request('/api/tasks', oldInput);
+  assert.equal(original.status, 201);
+  const old = f.app.store.get((await original.json()).task.id);
+  const instanceId = 'synthetic-released-5090', now = Date.now();
+  const operation = { stage: 'accepted', at: now, receipt: { instanceId, acceptedAt: now } };
+  f.app.store.patch(old, { operation, state: 'verifying' });
+  const action = '/api/tasks/' + old.id;
+  assert.equal((await f.request(action + '/cancel', {})).status, 200);
+  const oldLogs = structuredClone(old.logs);
+  const nextInput = { mode: 'clone', gpuModel: 'RTX 4090', action: 'execute', paidConsent: true };
+  const pendingCount = async () => (await (await f.request('/api/server/status')).json()).pendingSubmissions;
+  const duplicate = await f.request('/api/tasks', nextInput);
+  assert.equal(duplicate.status, 409);
+  const { conflict } = await duplicate.json();
+  assert.equal(conflict.id, old.id);
+  assert.equal(conflict.gpuModel, 'RTX 5090');
+  assert.equal(conflict.targetInstanceId, instanceId);
+  assert.equal(conflict.replaceable, false);
+  assert.equal(await pendingCount(), 1);
+
+  const endpoint = action + '/confirm-clone-release';
+  for (const data of [{ confirmed: true, instanceId: old.config.sourceId }, { confirmed: false, instanceId }]) {
+    const rejected = await f.request(endpoint, data);
+    assert.equal(rejected.status, 400);
+    assert.equal((await rejected.json()).error, 'CONFIRM');
+    assert.equal(old.cloneRelease, undefined);
+    assert.equal((await f.request('/api/tasks', nextInput)).status, 409);
+  }
+  const confirmations = await Promise.all([1, 2].map(() => f.request(endpoint, { confirmed: true, instanceId })));
+  for (const confirmed of confirmations) {
+    assert.equal(confirmed.status, 200);
+    assert.deepEqual((await confirmed.json()).task.cloneRelease, old.cloneRelease);
+  }
+  assert.equal(f.app.store.tasks().length, 1);
+  assert.equal(await pendingCount(), 0);
+  const restored = new Store(f.dir, { secretProtector: testSecretProtector() }).get(old.id);
+  assert.equal(restored.state, 'cancelled');
+  assert.deepEqual(restored.operation, operation);
+  assert.equal(restored.cloneRelease.instanceId, instanceId);
+  assert.ok(Number.isFinite(restored.cloneRelease.confirmedAt));
+  assert.deepEqual(restored.logs.slice(0, -1), oldLogs);
+  assert.match(restored.logs.at(-1).message, /已确认目标实例 synthetic-released-5090/);
+  assert.equal(blocksTask(restored, normalizeConfig(configInput(nextInput))), false);
+
+  const autodl = f.app.adapters.autodl, readInstances = autodl.instances;
+  autodl.instances = async () => [];
+  const invalidSource = await f.request('/api/tasks', nextInput);
+  assert.equal(invalidSource.status, 409);
+  assert.equal((await invalidSource.json()).error, 'SOURCE_UNAVAILABLE');
+  autodl.instances = readInstances;
+  const next = await f.request('/api/tasks', nextInput);
+  assert.equal(next.status, 201);
+  const { task } = await next.json();
+  assert.equal(task.config.sourceId, old.config.sourceId);
+  assert.equal(task.config.gpuModel, 'RTX 4090');
+  assert.equal(task.state, 'queued');
+  assert.equal(task.operation, null);
+});
 test('无提交但已有目标结果的旧任务不能被替换；已完成任务允许主动新建下一份资源',async t=>{
   const f=await localApp(t),{task}=await(await f.request('/api/tasks',{})).json(),old=f.app.store.get(task.id);
   f.app.store.patch(old,{state:'attention',result:{id:'synthetic-target'}});
@@ -358,9 +691,9 @@ async function serverApp(t, options) {
   const dir=fs.mkdtempSync(path.join(os.tmpdir(),'autodl-http-isolated-'));
   const autodl=Object.assign(new SyntheticAdapter(),{sessionStatus:()=>({state:'ready',browserOpen:true})});
   const app=createApplication({runtimeDir:dir,adapters:{autodl},startEngine:false,...options});
-  await new Promise((resolve,reject)=>{app.server.once('error',reject);app.server.listen(0,'127.0.0.1',resolve);});
-  const base=`http://127.0.0.1:${app.server.address().port}`;
   t.after(async()=>{await app.close();const resolved=path.resolve(dir);if(!resolved.startsWith(path.resolve(os.tmpdir())+path.sep)||!path.basename(resolved).startsWith('autodl-http-isolated-'))throw Error('invalid test cleanup target');fs.rmSync(resolved,{recursive:true,force:true});});
+  await listenForFetch(app.server);
+  const base=`http://127.0.0.1:${app.server.address().port}`;
   const request=(url,data,token=app.token)=>fetch(base+url,{method:data===undefined?'GET':'POST',headers:{'X-Local-Token':token,...(data===undefined?{}:{'Content-Type':'application/json'})},...(data===undefined?{}:{body:JSON.stringify(data)})});
   return {app,dir,request};
 }
@@ -697,7 +1030,7 @@ test('GPU 单价按首选地区先同步，分区落盘，部分失败保留旧�
   await f.app.close();
   const reopened = createApplication({ runtimeDir: f.dir, adapters: { autodl }, startEngine: false, secretProtector: testSecretProtector() });
   try {
-    await new Promise((resolve, reject) => { reopened.server.once('error', reject); reopened.server.listen(0, '127.0.0.1', resolve); });
+    await listenForFetch(reopened.server);
     const base = `http://127.0.0.1:${reopened.server.address().port}`;
     const snapshot = await (await fetch(base + '/api/state', { headers: { 'X-Local-Token': reopened.token } })).json();
     assert.deepEqual(snapshot.gpuUnitPrices, data.cache);

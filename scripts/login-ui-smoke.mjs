@@ -9,7 +9,7 @@ import { createApplication } from '../src/server.mjs';
 import { SyntheticAdapter } from '../tests/fixtures/synthetic-adapter.mjs';
 import { seedGpuCatalog } from '../tests/fixtures/gpu-catalog.mjs';
 import { AutoDLBrowserAdapter } from '../src/adapters/autodl.mjs';
-import { SESSION_DETAILS, readSessionSnapshot, classifySessionSnapshot } from '../src/adapters/autodl-session.mjs';
+import { SESSION_DETAILS, readSessionSnapshot, classifySessionSnapshot, hasSubAccountSession } from '../src/adapters/autodl-session.mjs';
 
 // 隔离的 UI/文档夹具：所有会话都是合成数据，浏览器禁止请求非本地地址。
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -98,6 +98,17 @@ try {
   }
   await checkState('login_required', '未登录');
   assert.equal(await page.locator('#open-browser').textContent(), '重新登录');
+  assert.match(await page.locator('#browser-status').textContent(), /专用浏览器.*子账号登录/);
+  await checkState('instance_list_unavailable', '已登录 · 实例列表不可用');
+  assert.match(await page.locator('#browser-status').textContent(), /普通「容器实例」.*主账号检查子账号设置/);
+  assert.match(await page.locator('#browser-session-badge').getAttribute('class'), /warning/);
+  assert.equal(await page.locator('#open-browser').textContent(), '打开专用浏览器');
+  await page.locator('#close-account').click();
+  await page.getByRole('button', { name: '启动自动创建并开机', exact: true }).click();
+  await page.waitForFunction(() => document.querySelector('#toast').textContent.includes('主账号检查子账号设置'));
+  assert.equal(await drawer.locator('#toast').isVisible(), true);
+  assert.equal(app.store.tasks().length, 0);
+  assert.equal(await page.evaluate(() => document.activeElement.id), 'check-browser');
   await checkState('human_required', '待人工验证');
   assert.equal(await page.locator('#open-browser').textContent(), '处理人工验证');
   await checkState('network_blocked', '网络访问受限');
@@ -157,11 +168,19 @@ try {
 
   // 真实 Chromium DOM 检测也只读取本地合成 HTML，不访问官方页面或登录账号。
   const documentPage = await context.newPage();
-  const table = '<h1>容器实例</h1><div class="el-table"><table><thead><tr><th>实例名称</th><th>配置</th><th>状态</th><th>操作</th></tr></thead><tbody></tbody></table><span class="el-table__empty-text">暂无数据</span></div>';
-  async function snapshot(html) {
+  const listUrl = 'https://www.autodl.com/console/instance/list';
+  const subLoginUrl = 'https://www.autodl.com/subAccountLogin';
+  const subHomeUrl = 'https://www.autodl.com/console/subHome';
+  const documentView = url => ({
+    isClosed: () => documentPage.isClosed(), url: () => url,
+    evaluate: (fn, arg) => documentPage.evaluate(fn, arg),
+    bringToFront: () => documentPage.bringToFront(),
+  });
+  const headers = '<table><thead><tr><th>实例ID /名称</th><th>配置</th><th>状态</th><th>操作</th></tr></thead></table>';
+  const table = '<div class="el-table">' + headers + '<table><tbody></tbody></table><span class="el-table__empty-text">暂无数据</span></div>';
+  async function snapshot(html, url = listUrl) {
     await documentPage.setContent('<!doctype html><html lang="zh-CN"><body><p>仅供隔离合成测试，未连接真实账号</p>' + html + '</body></html>');
-    const result = await readSessionSnapshot(documentPage);
-    return { ...result, url: 'https://www.autodl.com/console/instance/list' };
+    return readSessionSnapshot(documentView(url));
   }
   assert.equal(classifySessionSnapshot(await snapshot(table)), 'ready');
   assert.equal(classifySessionSnapshot(await snapshot(table + '<div style="display:none"><input type="password"><button>登录</button></div>')), 'ready');
@@ -175,17 +194,75 @@ try {
   assert.equal(classifySessionSnapshot(await snapshot(table + '<p>历史记录：图片验证失败</p>')), 'ready');
   assert.equal(classifySessionSnapshot(await snapshot(table + '<div class="el-loading-mask" style="position:fixed;inset:0">加载中</div>')), 'unknown');
   assert.equal(classifySessionSnapshot(await snapshot('<h1>容器实例</h1>')), 'unknown');
+  const splitTable = '<div class="el-table">' + headers + '<table><tbody><tr><td>合成实例</td><td>RTX 4090</td><td>关机</td><td>操作</td></tr></tbody></table></div>';
+  assert.equal(classifySessionSnapshot(await snapshot(splitTable)), 'ready');
+  assert.equal(classifySessionSnapshot(await snapshot(headers + '<p role="status">暂无数据</p>')), 'unknown');
+  assert.equal(classifySessionSnapshot(await snapshot(table + '<div class="not-found">页面不存在</div>')), 'unknown');
+  const subLogin = await snapshot('<h1>子账号登录</h1><input type="password"><button>子账号登录</button>', subLoginUrl);
+  assert.equal(subLogin.loginForm, true);
+  assert.equal(classifySessionSnapshot(subLogin), 'login_required');
+  assert.equal(classifySessionSnapshot(subLogin, { previouslyReady: true }), 'expired');
+  const accountInfo = name => `<div class="title">账号信息</div><div><span class="label">昵称：</span><span></span></div><div><span class="label">登录用户名：</span><span>${name}</span></div>`;
+  const accountSnapshot = await snapshot(accountInfo('synthetic-subaccount-name'), subHomeUrl);
+  assert.equal(hasSubAccountSession(accountSnapshot), true);
+  assert.equal(classifySessionSnapshot(accountSnapshot), 'unknown');
+  assert.doesNotMatch(JSON.stringify(accountSnapshot), /synthetic-subaccount-name/);
+  assert.equal(hasSubAccountSession(await snapshot(accountInfo(''), subHomeUrl)), false);
+  assert.equal(hasSubAccountSession(await snapshot(accountInfo('synthetic-subaccount-name'), listUrl)), false);
+  // 在拦截的网页中走子账号登录、跳转、空列表加载及权限变化，直接使用真实适配器。
+  const subContext = await browser.newContext({ serviceWorkers: 'block' });
+  try {
+    let listAllowed = true;
+    await subContext.route('**/*', route => {
+      const url = route.request().url();
+      const html = (body, status = 200) => route.fulfill({ status, contentType: 'text/html; charset=utf-8', body: '<!doctype html><meta charset="utf-8">' + body });
+      if (url === subLoginUrl) return html('<form action="/console/subHome"><h1>子账号登录</h1><button>子账号登录</button></form>');
+      if (new URL(url).pathname === '/console/subHome' && new URL(url).origin === new URL(subHomeUrl).origin)
+        return html(accountInfo('synthetic-subaccount-name'));
+      if (url === listUrl) {
+        if (!listAllowed) return html('<h2>无访问权限</h2>', 403);
+        return html('<main aria-busy="true">加载中</main><template>' + table + '</template>'
+          + '<script>setTimeout(() => { const main = document.querySelector("main"); main.replaceChildren(document.querySelector("template").content.cloneNode(true)); main.removeAttribute("aria-busy"); }, 750)</script>');
+      }
+      if (url === 'https://www.autodl.com/favicon.ico') return route.fulfill({ status: 204, body: '' });
+      blocked.push(url);
+      return route.abort();
+    });
+    const subPage = await subContext.newPage();
+    await subPage.goto(subLoginUrl);
+    const subAdapter = new AutoDLBrowserAdapter(path.join(dir, 'unused-subaccount-profile'));
+    Object.assign(subAdapter, { context: subContext, page: subPage });
+    assert.equal((await subAdapter.checkLogin()).session.state, 'login_required');
+    assert.equal(subContext.pages().length, 1);
+    await subPage.getByRole('button', { name: '子账号登录' }).click();
+    await subPage.waitForURL('**/console/subHome*');
+    assert.equal((await subAdapter.checkLogin()).session.state, 'ready');
+    assert.ok((await readSessionSnapshot(subAdapter.sessionPage)).instanceListEmpty);
+    const checkTab = subAdapter.sessionPage;
+    listAllowed = false;
+    assert.equal((await subAdapter.checkLogin()).session.state, 'instance_list_unavailable');
+    listAllowed = true;
+    assert.equal((await subAdapter.checkLogin()).session.state, 'ready');
+    assert.equal(subAdapter.sessionPage, checkTab);
+    assert.equal(subContext.pages().length, 2);
+    assert.equal(new URL(subPage.url()).pathname, '/console/subHome');
+  } finally {
+    await subContext.close();
+  }
+
   // 真实DOM中的人工验证和已填合成输入必须跨多次检查保留。
   await snapshot('<h1>登录</h1><input type="password"><input placeholder="验证码"><button>登录</button><p id="synthetic-challenge">图片验证失败</p>');
   await documentPage.locator('input[type=password]').fill('synthetic-local-password');
   await documentPage.locator('input[placeholder=验证码]').fill('123456');
   const manualAdapter = new AutoDLBrowserAdapter(path.join(dir, 'unused-manual-profile'));
   manualAdapter.page = {
-    isClosed: () => documentPage.isClosed(), url: () => 'https://www.autodl.com/',
-    evaluate: fn => documentPage.evaluate(fn), bringToFront: () => documentPage.bringToFront(),
+    ...documentView('https://www.autodl.com/'),
     goto: async () => { throw Error('manual page must not reload'); },
   };
-  manualAdapter.context = { newPage: async () => { throw Error('manual verification must not open another login page'); } };
+  manualAdapter.context = {
+    pages: () => [manualAdapter.page],
+    newPage: async () => { throw Error('manual verification must not open another login page'); },
+  };
   for (let i = 0; i < 3; i++) {
     const result = await manualAdapter.checkLogin();
     assert.equal(result.session.state, 'human_required');
@@ -238,7 +315,7 @@ try {
   await phone.locator('#dashboard').waitFor({ state: 'hidden' });
   await mobile.close();
   assert.deepEqual(errors, []); assert.deepEqual(blocked, []);
-  console.log('登录页面回归通过：未打开/待检查/未登录/人工验证/无法确认/网络错误/可用/失效、重复点击防护、真实任务前置检查、空实例列表与隐藏登录DOM、人工验证与合成输入保留、账户面板键盘和触屏操作、45组响应式布局。所有会话及任务为合成数据，无AutoDL、模型或外部通知请求。');
+  console.log('登录页面回归通过：未打开/待检查/未登录/人工验证/无法确认/网络错误/可用/失效、子账号已登录但列表不可用、重复点击防护、真实任务前置检查、子账号登录跳转、列表加载及权限变化、人工验证与合成输入保留、账户面板键盘和触屏操作、45组响应式布局。所有会话及任务为合成数据，无AutoDL、模型或外部通知请求。');
 } finally {
   releaseCheck?.resolve?.();
   await browser?.close(); await app?.close();

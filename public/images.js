@@ -1,8 +1,17 @@
 'use strict';
 const imageSelects=['#image-framework','#image-version','#image-python','#image-cuda'].map(id=>$(id));
 const imageNames=['框架','框架版本','Python（系统）','CUDA'];
-const IMAGE_CACHE_KEY='autodl.official-images.v1', IMAGE_CACHE_LIMIT=64;
-const imageMenus=new Map();
+const IMAGE_CACHE_KEY='autodl.official-images.v1', MUSA_CACHE_KEY='autodl.musa-images.v1', IMAGE_CACHE_LIMIT=64;
+const imageMenus=new Map(), memoryImageCaches=new Map();
+let imageScope=null, cudaSource='official';
+const usesMusa=()=>imageScope?.runtime==='musa';
+const musaVersion=label=>String(label||'').match(/^(?:MUSA\s*)?([1-9]\d?\.\d{1,2}\.\d{1,2})$/i)?.[1]||'';
+function formImageScope(){
+  if(currentMode!=='create'||!musaSelected())return {key:'cuda',runtime:'cuda',cache:IMAGE_CACHE_KEY};
+  const gpuModels=selectedGpuModels(),gpuCount=$('#task-form').elements.gpuCount.value;
+  const body=gpuChoicesComplete()?{region:MUSA_REGION,gpuModels,gpuCount}:null;
+  return {key:JSON.stringify(['musa',gpuModels.map(gpuIdentity),gpuCount]),runtime:'musa',cache:MUSA_CACHE_KEY,body};
+}
 let imageRevision=0,imageLoading=false,imageMode=null,imageCheckedAt=null,imageMessage='',imageWasReady=false,imageCacheStored=true;
 function imagePrefix(level){return imageSelects.slice(0,level).map(select=>select.value);}
 function imageSelectionValues(){
@@ -12,12 +21,15 @@ function imageSelectionValues(){
 function imageSourceMode(){return $('#task-form input[name=imageSource]:checked')?.value||'official';}
 function imageSelectionReady(){
   const source=imageSourceMode();
+  if(usesMusa()&&(!imageScope.body||source!=='official'))return false;
   if(source==='private')return !privateImages.loading&&!!selectedPrivateImage();
   if(source==='community')return !communityImages.loading&&!!selectedCommunityVersion();
   return !imageLoading&&imageSelectionValues().length===4&&!!$('#task-form').elements.imagePath.value;
 }
 function imageSelectionHint(){
   const source=imageSourceMode();
+  if(usesMusa()&&!imageScope.body)return '先选好摩尔线程 GPU 型号和卡数，再同步官方 MUSA 镜像';
+  if(usesMusa())return '请同步官方 MUSA 镜像，并完成四级选择';
   return source==='private'?'请同步我的镜像，并选择一个就绪且 CUDA 明确的镜像':source==='community'?'请按完整名称搜索社区镜像，并选择一个写明 CUDA 的版本':'请同步官方镜像，并完成框架、版本、Python 和 CUDA 的四级选择';
 }
 function imageMenuKey(prefix){return JSON.stringify(prefix);}
@@ -32,17 +44,25 @@ function checkedImageMenu(result,prefix){
     if(!item||!validImageParts([item.label],1)||labels.has(item.label))throw Error('官方镜像菜单含无效或重名选项，请核对页面');
     labels.add(item.label);options.push({label:item.label,disabled:!!item.disabled});
   }
-  return {prefix:[...prefix],level:prefix.length,options,checkedAt:result.checkedAt};
+  if(usesMusa()){
+    if(result.runtime!=='musa'||!musaVersion(result.musaVersion)||musaVersion(result.musaVersion)!==result.musaVersion
+      ||(prefix.length===3&&options.some(item=>!item.disabled&&musaVersion(item.label)!==result.musaVersion)))throw Error('菜单没有可核实的 MUSA 版本，请重新同步');
+  }else if(result.runtime&&result.runtime!=='cuda')throw Error('收到的不是 CUDA 镜像菜单，请重新同步');
+  return {prefix:[...prefix],level:prefix.length,options,checkedAt:result.checkedAt,...(usesMusa()?{runtime:'musa',musaVersion:result.musaVersion}:{})};
 }
 function readImageCache(){
-  let raw;
-  try{raw=localStorage.getItem(IMAGE_CACHE_KEY);}catch{imageCacheStored=false;return [];}
+  let raw=memoryImageCaches.get(imageScope.cache);
+  if(!raw)try{raw=localStorage.getItem(imageScope.cache);}catch{imageCacheStored=false;return [];}
   if(!raw||raw.length>1024*1024)return [];
   try{
     const saved=JSON.parse(raw);
-    if(saved?.version!==1||!Array.isArray(saved.menus)||saved.menus.length>IMAGE_CACHE_LIMIT||!validImageParts(saved.selection,4))return [];
+    if(saved?.version!==1||(usesMusa()&&saved.scope!==imageScope.key)||!Array.isArray(saved.menus)||saved.menus.length>IMAGE_CACHE_LIMIT||!validImageParts(saved.selection,4))return [];
     for(const entry of saved.menus){
       try{const menu=checkedImageMenu(entry,entry.prefix);imageMenus.set(imageMenuKey(menu.prefix),menu);}catch{/* 忽略损坏的分支，其他已读菜单仍可使用。 */}
+    }
+    if(usesMusa()){
+      const expected=imageMenus.get(imageMenuKey([]))?.musaVersion;
+      for(const [key,menu] of imageMenus)if(menu.musaVersion!==expected)imageMenus.delete(key);
     }
     return saved.selection;
   }catch{return [];}
@@ -53,11 +73,18 @@ function saveImageCache(){
     const key=[...imageMenus.keys()].find(key=>!pinned.has(key));
     imageMenus.delete(key);
   }
-  try{
-    localStorage.setItem(IMAGE_CACHE_KEY,JSON.stringify({version:1,selection,menus:[...imageMenus.values()]}));imageCacheStored=true;
-  }catch{imageCacheStored=false;}
+  const raw=JSON.stringify({version:1,selection,menus:[...imageMenus.values()],...(usesMusa()?{scope:imageScope.key}:{})});
+  memoryImageCaches.set(imageScope.cache,raw);
+  try{localStorage.setItem(imageScope.cache,raw);imageCacheStored=true;}catch{imageCacheStored=false;}
 }
 function rememberImageMenu(menu){
+  if(usesMusa()){
+    const rootVersion=imageMenus.get(imageMenuKey([]))?.musaVersion;
+    if(rootVersion!==menu.musaVersion){
+      imageMenus.clear();
+      if(menu.prefix.length){restoreImageMenus([]);saveImageCache();throw Error('可用主机的 MUSA 版本已变化，请从第一级重新同步');}
+    }
+  }
   const allowed=new Set(menu.options.filter(option=>!option.disabled).map(option=>option.label));
   // 上级菜单已确认移除或禁用的分支不能再从旧缓存中恢复。
   for(const [key,child] of imageMenus){
@@ -67,7 +94,7 @@ function rememberImageMenu(menu){
 }
 function invalidateImagePath(){
   const form=$('#task-form');form.elements.imagePath.value='';
-  if(currentMode==='create')form.elements.cuda.value='';
+  form.elements.cuda.value='';form.elements.musa.value='';
 }
 function resetImageLevels(from){
   for(let i=from;i<4;i++){
@@ -77,8 +104,10 @@ function resetImageLevels(from){
   invalidateImagePath();
 }
 function writeImageSelection(){
-  const parts=imageSelectionValues(),cuda=parts.length===4?parts[3].match(/^(?:CUDA\s*)?(1\d\.\d{1,2})$/i)?.[1]:'';
-  const form=$('#task-form');form.elements.imagePath.value=cuda?parts.join(' / '):'';
+  const parts=imageSelectionValues(),complete=parts.length===4;
+  const cuda=!usesMusa()&&complete?parts[3].match(/^(?:CUDA\s*)?(1\d\.\d{1,2})$/i)?.[1]:'',musa=usesMusa()&&complete?musaVersion(parts[3]):'';
+  const form=$('#task-form');form.elements.imagePath.value=cuda||musa?parts.join(' / '):'';
+  form.elements.musa.value=currentMode==='create'&&imageSourceMode()==='official'?musa:'';
   // CUDA 随当前镜像来源：官方取第四级，我的镜像取原基础镜像信息，社区镜像取所选版本。
   form.elements.cuda.value=currentMode!=='create'?'':imageSourceMode()==='official'?(cuda||''):customImageCuda();
 }
@@ -107,7 +136,9 @@ function missingImageLevel(){
 }
 function imageSelectionMessage(){
   const selected=imageSelectionValues(),missing=missingImageLevel(),stamp=imageCheckedAt?' 菜单读取于 '+time(imageCheckedAt,true)+'。':'';
-  if(selected.length===4)return $('#task-form').elements.imagePath.value?'已选择完整官方镜像，CUDA 已自动带入；使用本机缓存，可手动刷新。'+stamp+' 实际创建前会再次核对。':'当前镜像 CUDA 无法识别，请选择其他官方选项。';
+  if(usesMusa()&&!imageScope.body)return '先选好摩尔线程 GPU 型号和卡数，再同步官方 MUSA 镜像。';
+  if(usesMusa()&&missing===0)return '请同步官方 MUSA 镜像。首次读取需要官网有可选的对应主机，读过后可使用本机缓存。';
+  if(selected.length===4)return $('#task-form').elements.imagePath.value?'已选择完整官方镜像，'+imageNames[3]+'已自动带入；使用本机缓存，可手动刷新。'+stamp+' 实际创建前会再次核对。':'当前镜像的'+imageNames[3]+'无法识别，请选择其他官方选项。';
   if(missing!==null)return missing===0?'请点击“同步官方镜像”读取框架菜单；之后优先使用本机缓存。':'尚未缓存该分支的'+imageNames[missing]+'选项，请点击“补读'+imageNames[missing]+'”。'+stamp;
   const menu=imageMenus.get(imageMenuKey(selected));
   return menu&&!menu.options.some(item=>!item.disabled)?'当前分支暂无可用的'+imageNames[selected.length]+'选项，请改选上级或手动刷新。'+stamp:'已显示本机缓存菜单，请选择'+imageNames[selected.length]+'；需要更新时再手动刷新。'+stamp;
@@ -116,7 +147,7 @@ function renderImages(){
   // 只有手动同步才读取官方页面；后台会等当前一轮监测结束再读菜单。
   const ready=accountReady(),busy=!!browserAction||!!accountBusy,missing=missingImageLevel(),official=imageSourceMode()==='official';
   $('#official-image-fields').classList.toggle('hidden',!official);
-  const button=$('#sync-images');button.disabled=imageLoading||busy||!ready||currentMode!=='create'||!official;
+  const button=$('#sync-images');button.disabled=imageLoading||busy||!ready||currentMode!=='create'||!official||(usesMusa()&&!imageScope.body);
   button.textContent=imageLoading?'正在同步…':missing===0?'同步官方镜像':missing!==null?'补读'+imageNames[missing]:'刷新镜像菜单';
   for(let i=0;i<4;i++){
     const select=imageSelects[i];select.required=currentMode==='create'&&official;
@@ -129,10 +160,24 @@ function renderImages(){
 }
 function updateImageForm(){
   const form=$('#task-form'),create=currentMode==='create';
-  if(imageMode!==currentMode){
-    imageRevision++;
-    if(imageLoading)imageMessage='上次同步因切换模式已取消，已保留缓存选择。';
-    imageLoading=false;writeImageSelection();imageMode=currentMode;
+  const next=formImageScope();
+  if(imageScope?.key!==next.key||imageMode!==currentMode){
+    const changed=imageScope?.key!==next.key;
+    imageRevision++;imageLoading=false;imageMode=currentMode;
+    if(changed){
+      if(usesMusa()!== (next.runtime==='musa')){
+        if(next.runtime==='musa')cudaSource=imageSourceMode();
+        form.querySelector('[name=imageSource][value="'+(next.runtime==='musa'?'official':cudaSource)+'"]').checked=true;
+      }
+      imageScope=next;imageNames[3]=usesMusa()?'MUSA 版本':'CUDA';
+      $('#image-runtime-label').textContent=usesMusa()?'MUSA 版本':'CUDA 版本';
+      $('#image-cuda').setAttribute('aria-label','镜像 '+(usesMusa()?'MUSA':'CUDA')+' 版本');
+      imageMenus.clear();const saved=readImageCache();restoreImageMenus(saved);
+      imageMessage=(saved.length?'已恢复上次选择。':'')+imageSelectionMessage();
+    }else writeImageSelection();
+  }
+  for(const type of ['private','community']){
+    const option=$('#source-option-'+type);option.classList.toggle('hidden',usesMusa());option.querySelector('input').disabled=usesMusa();
   }
   // CUDA 不单独显示：新建由第四级镜像带入隐藏字段，克隆随源实例。
   form.elements.cuda.required=create;
@@ -140,15 +185,15 @@ function updateImageForm(){
   renderImages();
 }
 async function syncImageMenus(){
-  if(imageLoading||currentMode!=='create'||!accountReady())return;
-  const revision=++imageRevision,wanted=imageSelectionValues(),missing=missingImageLevel();
+  if(imageLoading||currentMode!=='create'||!accountReady()||(usesMusa()&&!imageScope.body))return;
+  const revision=++imageRevision,wanted=imageSelectionValues(),missing=missingImageLevel(),scope=imageScope,session=customSessionKey();
   imageLoading=true;
   imageMessage=missing===null?'正在刷新当前镜像路径的官方菜单…':'正在读取 AutoDL 官方'+imageNames[missing]+'选项…';renderImages();
   try{
     // 缺项只补读一级；已有菜单则刷新当前路径，并保留仍有效的选择。
     for(let level=missing??0;level<4;level++){
-      const prefix=wanted.slice(0,level),result=await api('/api/autodl/images',{prefix});
-      if(revision!==imageRevision||currentMode!=='create'||!accountReady())return;
+      const prefix=wanted.slice(0,level),result=await api('/api/autodl/images',{prefix,...scope.body});
+      if(revision!==imageRevision||currentMode!=='create'||scope!==imageScope||session!==customSessionKey())return;
       rememberImageMenu(checkedImageMenu(result,prefix));
       const selected=restoreImageMenus(wanted);saveImageCache();
       if(!wanted[level]||selected[level]!==wanted[level])break;
@@ -176,7 +221,7 @@ window.addEventListener('appstatechange',()=>{
 });
 // 手选、同步、切换模式和会话失效都会让之前的建议过期。
 // AI 只填官方基础镜像；用户选了我的镜像或社区镜像时不覆盖。
-window.getImagePlanRevision = () => currentMode === 'create' && accountReady() && !imageLoading && imageSourceMode() === 'official' ? imageRevision : null;
+window.getImagePlanRevision = () => currentMode === 'create' && accountReady() && !imageLoading && !usesMusa() && imageSourceMode() === 'official' ? imageRevision : null;
 window.applyImagePlan = (result, revision) => {
   if (revision === null || revision !== window.getImagePlanRevision() || result?.complete !== true || !Array.isArray(result.levels)) return false;
   try{
@@ -339,7 +384,4 @@ window.addEventListener('appstatechange',()=>{
   if(key===customSession)return;
   clearCustomImages();customSession=key;customSelectionChanged();
 });
-const restoredImageSelection=readImageCache();
-restoreImageMenus(restoredImageSelection);
-imageMessage=(restoredImageSelection.length?'已恢复上次选择。':'')+imageSelectionMessage();
 updateImageForm();

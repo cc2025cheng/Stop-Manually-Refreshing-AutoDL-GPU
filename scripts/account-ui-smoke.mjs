@@ -9,7 +9,7 @@ import { createApplication } from '../src/server.mjs';
 import { SyntheticAdapter } from '../tests/fixtures/synthetic-adapter.mjs';
 import { seedGpuCatalog } from '../tests/fixtures/gpu-catalog.mjs';
 import { AutoDLBrowserAdapter } from '../src/adapters/autodl.mjs';
-import { normalizeConfig } from '../src/config.mjs';
+import { normalizeConfig, REGIONS } from '../src/config.mjs';
 import { selectCandidate } from '../src/matching.mjs';
 import { cloneDialogHtml } from '../tests/fixtures/clone-dialog.mjs';
 import { unitPricePageHtml } from '../tests/fixtures/unit-price-page.mjs';
@@ -84,7 +84,7 @@ try {
  await page.goto(base);await page.waitForFunction(()=>document.querySelector('#connection').textContent==='已连接');
  const form=page.locator('#task-form'),field=name=>form.locator('[name='+name+']');
  assert.equal(await field('copyDataDisk').isChecked(),true);assert.equal(calls,0);assert.equal(walletCalls,0);
- // 六地区按优先顺序读到页尾，切换型号与地区直接使用已读价格。
+ // 各地区按优先顺序读到页尾，切换型号与地区直接使用已读价格。
  unitPriceScan = true;
  await field('gpuModel').selectOption('RTX 4090');
  const syncResponse = page.waitForResponse(base+'/api/pricing/unit-prices');
@@ -92,17 +92,29 @@ try {
  const response = await syncResponse;
  const synced = await response.json();
  assert.equal(response.status(), 200, JSON.stringify(synced));
- assert.equal(synced.updated.length, 6);
+ assert.deepEqual(synced.updated, REGIONS);
+ const specialtyPrices = [
+   ['V100专区', 'V100', 1.5],
+   ['A800专区', 'A800 80GB', 4.8],
+   ['摩尔线程专区', 'MTT S4000', 1.35],
+ ];
+ for (const [region, model, price] of specialtyPrices) {
+   const entry = synced.cache.regions.find(row => row.region === region);
+   assert.deepEqual(entry?.models, [{ model, min: price, max: price }]);
+   assert.deepEqual(app.store.data.gpuUnitPrices.regions.find(row => row.region === region), entry);
+ }
  assert.deepEqual(synced.failed, []);
  assert.equal(synced.interrupted, null);
- assert.deepEqual(priceClicks.slice(0, 8), [
+ assert.deepEqual(priceClicks, [
    'all', 'number:北京B区:1', 'next:北京B区:2', 'next:北京B区:3',
    'region:西北B区:2', 'number:西北B区:1', 'next:西北B区:2', 'region:重庆A区:1',
+   'region:内蒙B区:1', 'region:北京A区:1', 'region:佛山区:1',
+   'region:V100专区:1', 'region:A800专区:1', 'region:摩尔线程专区:1',
  ]);
  assert.equal(adapter.page, dom);
  assert.equal(adapter.priceTab, null);
  assert.equal(context.pages().length, 2);
- await page.waitForFunction(() => document.querySelector('#unit-price-sync').textContent.includes('已更新 6 个地区'));
+ await page.waitForFunction(count => document.querySelector('#unit-price-sync').textContent.includes('已更新 ' + count + ' 个地区'), REGIONS.length);
  assert.equal(await page.locator('#price-unit').textContent(), '¥1.600～¥2.000');
  assert.equal(await page.locator('#price-detail').isHidden(), true);
  assert.equal(await page.locator('#price-total').textContent(), '¥1.600～¥2.000');
@@ -140,7 +152,7 @@ try {
  assert.equal(await page.locator('#price-total').textContent(), '¥10.000～¥11.600');
  assert.equal(await page.locator('#sync-unit-prices').textContent(), '刷新 GPU 单价');
  assert.deepEqual(danger, []);
- console.log('合成 GPU 单价同步：6 个地区、9 页，用时 ' + (synced.elapsedMs / 1000).toFixed(1) + ' 秒。');
+ console.log('合成 GPU 单价同步：9 个地区、12 页，用时 ' + (synced.elapsedMs / 1000).toFixed(1) + ' 秒。');
  // 地区切换超时后，旧请求晚到会短暂覆盖新地区的表格。
  delayedPriceRegion = '西北B区';
  const priceRecovery = [], usualPriceWait = adapter.modelMenuWaitMs;

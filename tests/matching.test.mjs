@@ -101,7 +101,7 @@ test('未知扩容和未经核实的镜像不能通过最终报价',()=>{
 });
 test('真实新建镜像必须四级完整路径且CUDA一致',()=>{
   const c={gpuModel:'RTX 4090',provider:'autodl',action:'observe',maxGpuHourly:3,maxTotalHourly:4,maxStorageDaily:5};
-  assert.throws(()=>normalizeConfig({...c,imagePath:['PyTorch','12.1']}),/四级完整/);
+  assert.throws(()=>normalizeConfig({...c,imagePath:['PyTorch','12.1']}),/完整四级/);
   assert.throws(()=>normalizeConfig({...c,imagePath:['PyTorch','2.1.0','3.10(ubuntu22.04)','12.8']}),/CUDA.*一致/);
 });
 test('页面解析：只读取正式实例 ID、复制中优先于“复制完成后”、主机号与可扩容容量的多种写法；不需要扩容时不看容量；数字只接受数字或十进制字符串',async()=>{

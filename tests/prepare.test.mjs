@@ -1,8 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { AutoDLBrowserAdapter } from '../src/adapters/autodl.mjs';
+import { AppError } from '../src/errors.mjs';
 import { previewPricing } from '../src/pricing.mjs';
 import { testConfig } from './fixtures/config.mjs';
+import { fakeResourceForm, rawResourceRow, syntheticFormIdentity } from './fixtures/resource-form.mjs';
 // 提交前准备的编排：所有页面动作均为内存替身，只记录调用顺序，不启动浏览器、不访问 AutoDL。
 const host = { id: 'synthetic-host', number: '922机', region: '北京B区', gpuModel: 'RTX 4090', available: 2, total: 8,
   driver: '570.1', maxCuda: '12.8', price: 2.18, expandableGB: 500, disabled: false };
@@ -14,20 +16,23 @@ function prepareAdapter({ mode = 'create', baseline = [], sourceRow = null } = {
   const calls = [], page = { closed: false, url: () => mode === 'clone' ? cloneUrl : 'https://www.autodl.com/create', isClosed: () => false,
     locator: selector => { if (selector === 'body') return { innerText: async () => '配置费用：￥2.18/时\n日常费用：￥0/日' };
       if (selector === 'label.el-checkbox') return { filter: () => ({}) }; throw Error('unexpected synthetic locator: ' + selector); },
-    getByRole: () => ({ count: async () => 1, isEnabled: async () => true }) };
+    getByRole: () => ({ count: async () => 1, isEnabled: async () => true, evaluate: async () => false }) };
   const adapter = new AutoDLBrowserAdapter('unused-isolated-prepare-profile');
   adapter.page = page;
+  const view = { rows: [rawResourceRow(host)] };
+  fakeResourceForm(page, () => ({ config, ...view }));
   const record = name => async (...args) => { calls.push(name); return args; };
   Object.assign(adapter, { goto: record('goto'), openClone: async () => { calls.push('openClone'); return source; }, radio: record('radio'),
-    checkGpuCountKept: record('checkGpuCountKept'),
-    selectModel: record('selectModel'), readHosts: async () => [host], locateHost: record('locateHost'), checkbox: record('checkbox'), settle: record('settle'),
+    checkPage: async () => {},
+    selectModel: record('selectModel'),
+    locateHost: record('locateHost'), checkbox: record('checkbox'), settle: record('settle'),
     selectImage: async () => { calls.push('selectImage'); return config.imagePath.join(' / '); },
     scanHosts: async (region, { untilId }) => { calls.push('scanHosts'); return { hosts: untilId === host.id ? [host] : [], pages: 1, exhausted: true, stalled: false, found: true }; },
     startBaseline: async () => { calls.push('baseline:start'); return { navigatedAt: Date.now(), collect: async () => { calls.push('baseline:collect'); return [...baseline, ...(sourceRow ? [sourceRow] : [])]; }, close: async () => { calls.push('baseline:close'); } }; } });
   const source = mode === 'clone' ? { id: 'synthetic-source', region: '北京B区', gpuModel: 'RTX 4090', gpuCount: 1, extraDiskGB: 0, stopped: true, sourceCuda: '12.8' } : null;
-  return { adapter, task, calls, page, source };
+  return { adapter, task, calls, page, source, view };
 }
-const probed = (adapter, task, extra = {}) => { adapter.probed = { taskId: task.id, region: '北京B区', page: adapter.page, url: adapter.page.url(), at: Date.now(), ...extra }; };
+const probed = (adapter, task, extra = {}) => { adapter.probed = { taskId: task.id, region: '北京B区', model: host.gpuModel, page: adapter.page, ...syntheticFormIdentity(adapter.page.url()), at: Date.now(), ...extra }; };
 
 test('官网创建按钮禁用时可预览完整费用，实际准备仍被拦截', async () => {
   const { adapter, task, page } = prepareAdapter();
@@ -61,8 +66,8 @@ test('探测命中后同一轮复用当前表单：不重新打开页面，实�
   assert.equal(calls.at(-1), 'baseline:close'); assert.deepEqual(quote.baselineIds, ['synthetic-existing01']);
   assert.equal(adapter.prepared.quote, quote); assert.equal(adapter.probed, null);
 });
-test('探测记录不属于本任务、地区、页面或已过期时，重新打开创建页', async () => {
-  for (const extra of [{ taskId: 'other-task' }, { region: '西北B区' }, { url: 'https://www.autodl.com/console/instance/list' }, { at: Date.now() - 31000 }]) {
+test('探测记录不属于本任务、地区、命中型号、页面或已过期时，重新打开创建页', async () => {
+  for (const extra of [{ taskId: 'other-task' }, { region: '西北B区' }, { model: 'RTX 5090' }, { url: 'https://www.autodl.com/console/instance/list' }, { at: Date.now() - 31000 }]) {
     const { adapter, task, calls } = prepareAdapter();
     probed(adapter, task, extra);
     const quote = await adapter.prepare(task, host, null);
@@ -71,9 +76,17 @@ test('探测记录不属于本任务、地区、页面或已过期时，重新�
   const { adapter, task, calls } = prepareAdapter();
   await adapter.prepare(task, host, null); assert.equal(calls.filter(c => c === 'goto').length, 1);
 });
-test('候选在准备期间消失：按竞争失败返回，基线标签页仍关闭', async () => {
+test('准备时找不到原候选且没有同表证据：按主机不可核实处理，不记缺货', async () => {
   const { adapter, task, calls } = prepareAdapter(); probed(adapter, task);
-  await assert.rejects(() => adapter.prepare(task, { ...host, id: 'gone-host' }, null), error => error.code === 'RESOURCE_GONE' && error.race === true && error.retryable === true);
+  await assert.rejects(() => adapter.prepare(task, { ...host, id: 'gone-host' }, null), error => error.code === 'HOST_UNVERIFIED' && error.race !== true && error.retryable === true);
+  assert.equal(calls.at(-1), 'baseline:close'); assert.equal(adapter.prepared, null);
+});
+test('原候选从同一完整资源表消失，有同行见证：按缺货续扫并关闭基线页', async () => {
+  const { adapter, task, calls, view } = prepareAdapter(); probed(adapter, task);
+  const peer = rawResourceRow({ ...host, id: 'synthetic-peer', number: '923机', available: 0 });
+  view.rows.push(peer);
+  adapter.locateHost = async () => { view.rows = [peer]; };
+  await assert.rejects(() => adapter.prepare(task, host, null), error => error.code === 'RESOURCE_GONE' && error.race && error.hostProblem);
   assert.equal(calls.at(-1), 'baseline:close'); assert.equal(adapter.prepared, null);
 });
 test('克隆复用表单：用同一份实例基线复核源实例；源已开机时停止', async () => {
@@ -112,19 +125,52 @@ test('此前被拒绝的提交之后出现与任务相符的新实例（任意�
 });
 test('页面上找不到“创建并开机”时停止并列出可见按钮，不当作竞争失败', async () => {
   const { adapter, task, page } = prepareAdapter(); probed(adapter, task);
-  page.getByRole = () => ({ count: async () => 0 }); page.evaluate = async () => ['立即创建', '取消'];
+  page.getByRole = () => ({ count: async () => 0 });
+  const evaluate = page.evaluate;
+  page.evaluate = async (fn, args) => args?.resourceForm ? evaluate(fn, args) : ['立即创建', '取消'];
   await assert.rejects(() => adapter.prepare(task, host, null), error => error.code === 'SUBMIT_DOM' && error.message.includes('立即创建') && error.race !== true);
 });
-test('选中主机后 GPU 数量被平台改掉（如“2卡起租”）：不提交，按竞争失败换主机，并标明是这台主机的问题', async () => {
-  const { adapter, task, calls } = prepareAdapter(); probed(adapter, task);
-  // 真实检查：卡数选项未选中或不可选。
-  delete adapter.checkGpuCountKept;
-  adapter.radioLabel = name => ({ count: async () => 1, locator: () => ({ isChecked: async () => name !== '1', isEnabled: async () => true }) });
+test('刚选中原主机后卡数确实切到更大的唯一档位，才按可能有起租限制换主机', async () => {
+  const { adapter, task, calls, view } = prepareAdapter(); probed(adapter, task);
+  const radio = adapter.radio;
+  adapter.radio = async name => {
+    await radio(name);
+    if (name !== host.id) return;
+    view.countOption = 'missing';
+    view.otherCounts = [{ name: '2', selected: true, disabled: false }];
+    return true;
+  };
   await assert.rejects(() => adapter.prepare(task, host, null), error => error.code === 'GPU_COUNT' && error.race === true && error.hostProblem === true && /起租/.test(error.message));
   assert.equal(calls.at(-1), 'baseline:close'); assert.equal(adapter.prepared, null);
-  // 选项消失（倍数起租时只列出 2、4、6……）同样换主机。
-  adapter.radioLabel = () => ({ count: async () => 0, locator: () => ({ isChecked: async () => false, isEnabled: async () => false }) });
-  await assert.rejects(() => adapter.checkGpuCountKept(1), error => error.code === 'GPU_COUNT' && error.hostProblem === true);
+});
+test('选中主机后卡数无法核实，或者点了已选中的主机，不能凭空判断是起租限制', async () => {
+  for (const [countOption, otherCounts, changed] of [
+    ['missing', [], true],
+    ['invalid', [{ name: '2', selected: true, disabled: false }], true],
+    ['missing', [{ name: '2', selected: true, disabled: false }], false],
+  ]) {
+    const { adapter, task, calls, view } = prepareAdapter(); probed(adapter, task);
+    const radio = adapter.radio;
+    adapter.radio = async name => {
+      await radio(name);
+      if (name === host.id) { Object.assign(view, { countOption, otherCounts }); return changed; }
+    };
+    await assert.rejects(() => adapter.prepare(task, host, null), error => error.code === 'GPU_COUNT' && !error.race && !error.hostProblem);
+    assert.equal(calls.at(-1), 'baseline:close'); assert.equal(adapter.prepared, null);
+  }
+});
+test('扩容或选镜像时控件掉线：确证原候选掉库存才按缺货续扫，否则保留原诊断', async () => {
+  for (const [mode, step, code] of [['create', 'prepareDisk', 'DISK_DOM'], ['clone', 'prepareDisk', 'DISK_DOM'], ['create', 'selectImage', 'IMAGE_DOM']]) {
+    for (const available of [0, host.available]) {
+      const { adapter, task, calls, source, view } = prepareAdapter({ mode }); probed(adapter, task);
+      const controlError = new AppError(code, '合成：控件已消失');
+      adapter[step] = async () => { view.rows = [rawResourceRow({ ...host, available })]; throw controlError; };
+      await assert.rejects(() => adapter.prepare(task, host, source), error => available === 0
+        ? error.code === 'RESOURCE_GONE' && error.race === true && error.hostProblem === true
+        : error === controlError);
+      assert.equal(calls.at(-1), 'baseline:close'); assert.equal(adapter.prepared, null);
+    }
+  }
 });
 
 test('克隆源核验时效从实例列表开始导航计，与读取旧列表的时点无关', async () => {

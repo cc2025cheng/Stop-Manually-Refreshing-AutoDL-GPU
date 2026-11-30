@@ -1,5 +1,5 @@
 export class AppError extends Error {
-  constructor(code, message, { retryable = false, status = 400, conflict, maxRetries, race = false, notCreated = false, unrecognized = false, absent = false, lateIds, hostProblem = false, noAutoBind = false } = {}) {
+  constructor(code, message, { retryable = false, status = 400, conflict, maxRetries, race = false, notCreated = false, unrecognized = false, absent = false, optionMissing = false, lateIds, hostProblem = false, noAutoBind = false } = {}) {
     super(message); this.name = 'AppError'; this.code = code;
     // race：候选在提交前被他人抢走或库存/价格变化，属于正常竞争，立即重查、不计错误、不退避。
     this.retryable = retryable || race; this.status = status;
@@ -10,6 +10,8 @@ export class AppError extends Error {
     if (unrecognized) this.unrecognized = true;
     // absent：所选地区的页面筛选中没有该 GPU 型号。
     if (absent) this.absent = true;
+    // 与官方型号缺项分开：卡数控件消失时必须先复核可见库存。
+    if (optionMissing) this.optionMissing = true;
     // lateIds：延迟创建保护发现的新实例 ID。
     if (Array.isArray(lateIds)) this.lateIds = lateIds;
     // hostProblem：点击之前就发现这台主机满足不了任务（如起租卡数），换主机并暂时不选它。

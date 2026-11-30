@@ -1,6 +1,8 @@
 import { AppError, fail } from './errors.mjs';
 import { normalizeAdviseInput, advisorMessages, reviewAdvice } from './gpu-advisor.mjs';
 import { redactProjectText } from '../public/project-files.js';
+import { SUPPORT_MAX_IMAGES } from '../public/support-image.js';
+import { normalizeSupportInput, redactSupportDetails, retrieveSupportKnowledge, reviewSupportReply, supportMessages, supportsScreenshot } from './support.mjs';
 
 // 本版只接 DeepSeek（OpenAI 兼容的 Chat Completions，JSON 输出、关闭思考）。旧配置里的其他接口按无效处理并停用 AI。
 export const AI_PROVIDERS = [
@@ -86,9 +88,9 @@ async function errorDetail(response, apiKey) {
     return { code: clip(error?.code || error?.type), message: clip(error?.message) };
   } catch { return {}; }
 }
-async function upstreamError(response, apiKey) {
+async function upstreamError(response, apiKey, showDetail = true) {
   const status = response.status, detail = await errorDetail(response, apiKey), said = [detail.code, detail.message].filter(Boolean).join(' ');
-  const tail = said ? '（服务商返回：' + said + '）' : '';
+  const tail = showDetail && said ? '（服务商返回：' + said + '）' : '';
   if (status === 402 || /arrearage|insufficient[_\s-]?balance|欠费|余额不足/i.test(said))
     return new AppError('AI_BALANCE', '模型服务账户余额不足或已欠费，请到服务商控制台充值后再试' + tail, { status: 502 });
   if (/free[_\s-]?tier|免费额度/i.test(said))
@@ -117,7 +119,7 @@ function publicUsage(value) {
 export class AiAssistant {
   constructor(store, { fetchImpl = globalThis.fetch, clock = () => Date.now(), setTimer = setTimeout, clearTimer = clearTimeout } = {}) {
     this.store = store; this.fetch = fetchImpl; this.clock = clock; this.setTimer = setTimer; this.clearTimer = clearTimer;
-    this.settings = { ...DEFAULTS }; this.key = ''; this.active = null; this.closed = false; this.notice = '';
+    this.settings = { ...DEFAULTS }; this.key = ''; this.active = null; this.supportActive = null; this.closed = false; this.notice = '';
     if (store.data.aiSettings !== undefined) {
       try {
         this.settings = normalizeAiSettings(store.data.aiSettings);
@@ -130,7 +132,9 @@ export class AiAssistant {
   }
   publicState() {
     return { ...this.settings, hasKey: !!this.key, ready: this.settings.enabled && !!this.key,
-      busy: !!this.active, notice: this.notice };
+      busy: !!this.active, supportReady: !!(this.key && this.settings.model), supportBusy: !!this.supportActive,
+      supportImages: supportsScreenshot(this.settings.model), supportMaxImages: SUPPORT_MAX_IMAGES,
+      notice: this.notice };
   }
   saveSettings(input) {
     if (this.closed) fail('AI_CLOSED', '服务正在关闭', { status: 409 });
@@ -144,12 +148,41 @@ export class AiAssistant {
     this.store.data.aiSettings = { ...settings, ...(settings.rememberKey && key ? { apiKey: key } : {}) };
     try { this.store.save(); }
     catch (error) { this.store.data.aiSettings = previous; throw error; }
-    this.cancel(); this.settings = settings; this.key = key; this.notice = '';
+    this.cancel();
+    if (!sameConnection || key !== this.key || settings.model !== this.settings.model) this.#cancelOperation(this.supportActive);
+    this.settings = settings; this.key = key; this.notice = '';
     return this.publicState();
   }
   clearKey() { return this.saveSettings({ ...this.settings, enabled: false, clearKey: true }); }
-  cancel() { if (this.active) { this.active.cancelled = true; this.active.controller.abort(); } }
-  close() { this.closed = true; this.cancel(); this.key = ''; }
+  #cancelOperation(operation) {
+    if (!operation) return;
+    operation.cancelled = true;
+    operation.controller.abort();
+  }
+  cancel() { this.#cancelOperation(this.active); }
+  close() {
+    this.closed = true;
+    this.cancel();
+    this.#cancelOperation(this.supportActive);
+    this.key = '';
+  }
+  async support(input, { signal } = {}) {
+    this.#ready(true);
+    const key = this.key;
+    const clean = value => redactSupportDetails(redactAiText(value, key));
+    const sent = normalizeSupportInput(input, clean);
+    const hasImage = sent.images.length > 0;
+    if (hasImage && !supportsScreenshot(this.settings.model))
+      fail('SUPPORT_IMAGE_MODEL', '当前模型无法读取截图。请在「配置 DeepSeek」选择 deepseek-flash，或移除截图后发送文字。', { status: 409 });
+    const previousQuestions = sent.history.map(turn => turn.hadImage ? `${turn.question}\n${turn.answer}` : turn.question);
+    const knowledge = retrieveSupportKnowledge(sent.question, previousQuestions, { hasImage });
+    const { content } = await this.#run(supportMessages(sent, knowledge), { support: true, signal });
+    let data;
+    try { data = JSON.parse(jsonText(content)); }
+    catch { fail('AI_RESULT', 'DeepSeek 没有返回有效答复，请手动重试'); }
+    // 客服页只保存脱敏后的问题，不把原始输入写入浏览器历史。
+    return { ...reviewSupportReply(data, knowledge, clean), question: sent.question };
+  }
   // AI 选卡：资料、GPU 知识库与 AutoDL 型号目录一起发给模型；模型追问或给出结论，程序按知识库核验后返回。不创建任务。
   async advise(input, catalog) {
     this.#ready();
@@ -167,43 +200,62 @@ export class AiAssistant {
   }
   // 评测对照组用：同样的连接与限制，但不附知识库、不核验（scripts/eval-plan.mjs 的 bare 组）。
   async runRaw(messages) { this.#ready(); return this.#run(messages); }
-  #ready() {
+  #ready(support = false) {
     if (this.closed) fail('AI_CLOSED', '服务正在关闭', { status: 409 });
+    if (support) {
+      if (!this.key || !this.settings.model) fail('AI_KEY', '请先在「配置 DeepSeek」填写自己的 Key 和模型', { status: 409 });
+      if (this.supportActive) fail('AI_BUSY', '已有一条客服消息正在等待答复', { status: 409 });
+      return;
+    }
     if (!this.settings.enabled) fail('AI_DISABLED', 'AI助手未启用；不影响监测、新建、克隆和通知', { status: 409 });
     if (!this.key) fail('AI_KEY', '本次运行尚未填写API Key；请重新配置，核心功能仍可使用', { status: 409 });
     if (this.active) fail('AI_BUSY', '已有一次AI分析正在进行，请等待或取消', { status: 409 });
   }
-  async #run(messages) {
+  async #run(messages, { support = false, signal } = {}) {
     const key = this.key, settings = { ...this.settings };
+    const slot = support ? 'supportActive' : 'active';
     const operation = { controller: new AbortController(), timedOut: false, cancelled: false };
-    this.active = operation;
+    const onAbort = () => this.#cancelOperation(operation);
+    this[slot] = operation;
+    signal?.addEventListener('abort', onAbort, { once: true });
     const started = this.clock();
     const timer = this.setTimer(() => { operation.timedOut = true; operation.controller.abort(); }, settings.timeoutSeconds * 1000);
     try {
-      // DeepSeek 默认开启思考；选卡只要一个 JSON 结论，关闭以减少耗时和 Token。JSON 输出模式要求提示词里出现“json”并给出示例。
-      const payload = { model: settings.model, messages, max_tokens: settings.maxTokens, stream: false,
+      if (signal?.aborted) {
+        onAbort();
+        operation.controller.signal.throwIfAborted();
+      }
+      // 两种请求共用 JSON 输出和超时控制。客服答复单独限制输出长度。
+      const payload = { model: settings.model, messages, max_tokens: support ? Math.min(1024, settings.maxTokens) : settings.maxTokens, stream: false,
         response_format: { type: 'json_object' }, thinking: { type: 'disabled' } };
       const response = await this.fetch(settings.baseUrl + '/chat/completions', {
         method: 'POST', redirect: 'error', credentials: 'omit', signal: operation.controller.signal,
         headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + key }, body: JSON.stringify(payload),
       });
-      if (!response.ok) throw await upstreamError(response, key);
+      if (!response.ok) throw await upstreamError(response, key, !support);
       const data = await responseJson(response);
       if (operation.controller.signal.aborted) throw new Error('cancelled');
       if (!object(data)) fail('AI_RESULT', '模型服务返回的响应结构无效，请核对接口协议');
       const choice = data?.choices?.[0];
-      if (choice?.finish_reason === 'length') fail('AI_TRUNCATED', '模型输出达到Token上限，建议缩短输入或调整输出上限后手动重试');
+      if (choice?.finish_reason === 'length') fail('AI_TRUNCATED', support
+        ? '客服回复达到长度上限，请把问题拆开再问'
+        : '模型输出达到Token上限，建议缩短输入或调整输出上限后手动重试');
       if (choice?.message?.tool_calls?.length) fail('AI_RESULT', '模型返回了工具调用；此助手只接受建议，不执行工具');
       return { content: choice?.message?.content, key, meta: { provider: settings.provider, model: settings.model,
         elapsedMs: Math.max(0, this.clock() - started), usage: publicUsage(data.usage), advisoryOnly: true, automaticExecution: false } };
     } catch (error) {
-      if (operation.timedOut) throw new AppError('AI_TIMEOUT', 'AI分析超时，已停止等待；请求可能已计费，不会自动重试，核心任务不受影响', { status: 504 });
-      if (operation.cancelled) throw new AppError('AI_CANCELLED', 'AI分析已取消；已经发送的请求可能仍由服务商计费，核心任务不受影响', { status: 409 });
+      if (operation.timedOut) throw new AppError('AI_TIMEOUT', support
+        ? '客服等待已超时。请求可能已计费，可手动重试。'
+        : 'AI分析超时，已停止等待；请求可能已计费，不会自动重试，核心任务不受影响', { status: 504 });
+      if (operation.cancelled) throw new AppError('AI_CANCELLED', support
+        ? '已停止等待。DeepSeek 可能已对发送的请求计费。'
+        : 'AI分析已取消；已经发送的请求可能仍由服务商计费，核心任务不受影响', { status: 409 });
       if (error instanceof AppError) throw error;
       throw new AppError('AI_NETWORK', '无法连接模型服务，请检查网络和接口配置；未自动重试，核心任务不受影响', { status: 502 });
     } finally {
+      signal?.removeEventListener('abort', onAbort);
       this.clearTimer(timer);
-      if (this.active === operation) this.active = null;
+      if (this[slot] === operation) this[slot] = null;
     }
   }
 }

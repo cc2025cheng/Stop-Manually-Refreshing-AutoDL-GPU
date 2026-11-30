@@ -9,7 +9,7 @@ import { configInput } from './fixtures/config.mjs';
 import { instanceRow } from './fixtures/instance-row.mjs';
 import { AutoDLBrowserAdapter } from '../src/adapters/autodl.mjs';
 import { AppError } from '../src/errors.mjs';
-import { fakeCheckbox, fakeLabels } from './fixtures/fake-checkbox.mjs';
+import { fakeResourceForm, rawResourceRow, syntheticFormIdentity } from './fixtures/resource-form.mjs';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -129,12 +129,13 @@ function customPrepare(source, { check, picked } = {}) {
   const page = { url: () => 'https://www.autodl.com/create', isClosed: () => false,
     locator: selector => { if (selector === 'body') return { innerText: async () => '配置费用：￥2.18/时\n日常费用：￥0/日' };
       if (selector === 'label.el-checkbox') return { filter: () => ({}) }; throw Error('unexpected synthetic locator: ' + selector); },
-    getByRole: () => ({ count: async () => 1, isEnabled: async () => true }) };
+    getByRole: () => ({ count: async () => 1, isEnabled: async () => true, evaluate: async () => false }) };
   const adapter = new AutoDLBrowserAdapter('unused-isolated-custom-prepare-profile');
   adapter.page = page;
+  fakeResourceForm(page, () => ({ config, rows: [rawResourceRow(host)] }));
   const record = name => async () => { calls.push(name); };
-  Object.assign(adapter, { goto: record('goto'), radio: record('radio'), checkGpuCountKept: record('checkGpuCountKept'), selectModel: record('selectModel'),
-    readHosts: async () => [host], locateHost: record('locateHost'), checkbox: record('checkbox'), settle: record('settle'),
+  Object.assign(adapter, { goto: record('goto'), radio: record('radio'), selectModel: record('selectModel'),
+    checkPage: async () => {}, locateHost: record('locateHost'), checkbox: record('checkbox'), settle: record('settle'),
     selectImage: async () => { calls.push('selectOfficial'); return config.imagePath.join(' / '); },
     selectPrivateImage: async name => { calls.push('selectPrivate'); return name; },
     selectCommunityImage: async (ref, cuda) => { calls.push('selectCommunity'); return picked || { name: ref.name, version: ref.version, cuda, image: ref.name + ':' + ref.version }; },
@@ -183,24 +184,24 @@ function customSubmission(source) {
   const adapter = new AutoDLBrowserAdapter('unused-synthetic-custom-submit-profile');
   Object.assign(adapter, { clickOutcomeMs: 300, clickLoadingMs: 600, clickPollMs: 10, rejectGraceMs: 30, rejectRecheckMs: 10 });
   adapter.checkPage = async () => {};
-  adapter.radioLabel = () => ({ count: async () => 1, locator: () => ({ isChecked: async () => true, isEnabled: async () => true, evaluateAll: async () => true }) });
-  adapter.readHosts = async () => [quote.host];
+
   adapter.scanInstances = async () => [{ id: 'synthetic-newtarget', region: '北京B区', gpuModel: 'RTX 4090', gpuCount: 1, hostNumber: '922机' }];
   adapter.verifyCustomImage = async (c, q) => { view.checks++; if (view.imageProblem) throw view.imageProblem; assert.equal(q, quote); assert.equal(c, config); };
+  const button = { click: async () => { view.events.push('click'); view.url = 'https://www.autodl.com/console/instance/list'; }, dispose: async () => {} };
   adapter.page = {
     url: () => view.url,
-    evaluate: async (fn, [mode] = []) => mode === 'mark' ? null : { toasts: [], dialogs: [], others: [], path: new URL(view.url).pathname, button: { disabled: false, loading: false } },
-    locator(selector) {
-      if (selector === 'body') return { innerText: async () => '配置费用：￥1.98/时\n日常费用：￥0/日' };
-      if (selector === 'label.el-checkbox') return { filter: () => fakeLabels([fakeCheckbox('需要扩容')]) };
-      throw Error('unexpected synthetic locator: ' + selector);
+    evaluate: async (fn, [mode, , , , , , id, handle, url] = []) => {
+      if (mode === 'mark') view.attemptId = id;
+      if (mode === 'bind') return id === view.attemptId && handle === button && url === view.url;
+      return null;
     },
     getByRole(role) {
       if (role !== 'button') throw Error('unexpected synthetic role: ' + role);
-      return { count: async () => 1, isEnabled: async () => true, click: async () => { view.events.push('click'); view.url = 'https://www.autodl.com/console/instance/list'; } };
+      return { count: async () => 1, isEnabled: async () => true, evaluate: async () => false, elementHandles: async () => [button] };
     },
   };
-  adapter.prepared = { taskId: task.id, quote, source: null };
+  fakeResourceForm(adapter.page, () => ({ config, rows: [rawResourceRow(quote.host)], hourly: 1.98 }));
+  adapter.prepared = { taskId: task.id, quote, source: null, form: { page: adapter.page, ...syntheticFormIdentity(view.url) } };
   return { adapter, task, quote, view, submit: () => adapter.submit(task, quote, () => { view.events.push('mark'); task.operation.stage = 'click_started'; }) };
 }
 test('点击前两轮核验都复核我的镜像/社区镜像的来源与选择；变化时不落点击标记、不点击', async () => {

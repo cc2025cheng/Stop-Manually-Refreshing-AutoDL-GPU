@@ -7,13 +7,13 @@ import { randomBytes, createHash } from 'node:crypto';
 import { Store } from './store.mjs';
 import { Engine } from './engine.mjs';
 import { Notifier } from './notifications.mjs';
-import { normalizeConfig, normalizeNotifications, REGIONS } from './config.mjs';
+import { normalizeConfig, normalizeGpuModels, normalizeNotifications, parseGpuCount, REGIONS, MAX_TASK_GPU_MODELS } from './config.mjs';
 import { normalizeGpuCatalog, catalogModelCount } from './gpu-catalog.mjs';
-import { officialPricing } from './matching.mjs';
-import { blocksTask, sameTaskResource, canReplaceTask, conflictError } from './task-conflicts.mjs';
+import { gpuModelsOf, officialPricing } from './matching.mjs';
+import { blocksTask, sameTaskResource, canReplaceTask, conflictError, hasConfirmedCloneRelease } from './task-conflicts.mjs';
 import { previewPricing, pricingKey, QUOTE_MAX_AGE } from './pricing.mjs';
 import { normalizeGpuUnitPrices } from './gpu-unit-prices.mjs';
-import { normalizeImagePrefix, normalizeCustomImageRequest, createImageSource } from './images.mjs';
+import { MUSA_REGION, normalizeImagePrefix, normalizeCustomImageRequest, createImageSource } from './images.mjs';
 import { Wallet, minimumBudget, availableMilli } from './wallet.mjs';
 import { validateCloneSource, publicInstance } from './instances.mjs';
 import { AppError, redact, messageOf, fail } from './errors.mjs';
@@ -21,7 +21,10 @@ import { assertLocalRequest } from './local-access.mjs';
 import { AutoDLBrowserAdapter } from './adapters/autodl.mjs';
 import { AiAssistant, AI_PROVIDERS } from './ai.mjs';
 import { normalizePlanInput, extractConstraints, buildPlan, normalizeImageHint, findOfficialImagePath } from './env-plan.mjs';
+import { SUPPORT_IMAGE_URL_LIMIT, SUPPORT_MAX_IMAGES } from '../public/support-image.js';
 export const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const BODY_LIMIT = 98_304;
+const SUPPORT_BODY_LIMIT = BODY_LIMIT + SUPPORT_MAX_IMAGES * SUPPORT_IMAGE_URL_LIMIT;
 const backgroundFiles = new Map([
   ['/backgrounds/forest.webp', 'backgrounds/forest.webp'],
   ['/backgrounds/violet.webp', 'backgrounds/violet.webp'],
@@ -108,7 +111,8 @@ function taskCounts(tasks) {
   const current = tasks.filter(t => t.config.provider === 'autodl');
   return {
     active: current.filter(t => ['queued', 'watching', 'preparing', 'submitting', 'verifying', 'reconciling'].includes(t.state)).length,
-    pendingSubmissions: current.filter(t => t.state !== 'completed' && ['click_started', 'accepted'].includes(t.operation?.stage)).length,
+    pendingSubmissions: current.filter(t => t.state !== 'completed' && ['click_started', 'accepted'].includes(t.operation?.stage)
+      && !hasConfirmedCloneRelease(t)).length,
   };
 }
 const validCount = count => Number.isSafeInteger(count) && count >= 0 ? count : null;
@@ -253,6 +257,8 @@ function initializeApplication({ runtimeDir, adapters: suppliedAdapters, startEn
   }
   function requireSession() {
     const session = adapters.autodl.sessionStatus?.();
+    if (session?.state === 'instance_list_unavailable' && session.browserOpen)
+      fail('INSTANCE_LIST_UNAVAILABLE', session.message || '请在专用浏览器确认可以打开普通「容器实例」，然后重新检查登录状态', { status: 409 });
     if (session?.state !== 'ready' || !session.browserOpen)
       fail('LOGIN_CHECK_REQUIRED', '请先在“连接 AutoDL”中打开专用浏览器、完成登录并检查状态，显示“会话可用”后再操作', { status: 409 });
   }
@@ -344,9 +350,17 @@ function initializeApplication({ runtimeDir, adapters: suppliedAdapters, startEn
     return { pid: process.pid, runtimeId, startedAt, codeChanged: codeCheck.changed, canStop: typeof onStop === 'function' };
   }
   function json(res,status,body) { res.writeHead(status,{'Content-Type':'application/json; charset=utf-8','Cache-Control':'no-store'}); res.end(JSON.stringify(body)); }
-  async function body(req) {
+  async function body(req, limit = BODY_LIMIT) {
+    if (Number(req.headers['content-length']) > limit) fail('SIZE','请求过大',{status:413});
     let size=0, chunks=[];
-    for await (const part of req) { size+=part.length; if(size>98304) fail('SIZE','请求过大',{status:413}); chunks.push(part); }
+    for await (const part of req.iterator({ destroyOnReturn: false })) {
+      size += part.length;
+      if (size > limit) {
+        req.resume();
+        fail('SIZE','请求过大',{status:413});
+      }
+      chunks.push(part);
+    }
     let data;
     try { data=JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}'); } catch { fail('JSON','请求不是有效 JSON'); }
     if(!data || typeof data!=='object' || Array.isArray(data)) fail('JSON','请求正文必须是 JSON 对象');
@@ -362,7 +376,7 @@ function initializeApplication({ runtimeDir, adapters: suppliedAdapters, startEn
     try {
       const host = assertLocalRequest(req);
       const url = new URL(req.url,`http://${host}`);
-      if (url.pathname === '/api/health' && req.method === 'GET') return json(res,200,{ok:true,version:'0.4.0'});
+      if (url.pathname === '/api/health' && req.method === 'GET') return json(res,200,{ok:true,version:'0.5.0'});
       if(url.pathname.startsWith('/api/')) {
         if(req.headers['x-local-token'] !== token) fail('TOKEN','本地访问令牌无效，请重新加载页面',{status:403});
         if (req.method === 'GET' && url.pathname === '/api/server/status')
@@ -371,11 +385,12 @@ function initializeApplication({ runtimeDir, adapters: suppliedAdapters, startEn
           browser:{status:adapters.autodl.lastStatus || '会话不可用',busy:engine.busy,
             session:adapters.autodl.sessionStatus?.() || {state:'unavailable',label:'会话不可用',message:'请打开专用浏览器并核验登录',checkedAt:null,browserOpen:false}},
           autodlInstances: adapters.autodl.sessionStatus?.()?.state === 'ready' ? instanceSync : {instances:[],checkedAt:null,error:null},
-          wallet:wallet.publicState(),credentialStorage:store.secretStorage.publicState(),regions:REGIONS,gpuCatalog:normalizeGpuCatalog(store.data.gpuCatalog),
+          wallet:wallet.publicState(),credentialStorage:store.secretStorage.publicState(),regions:REGIONS,maxGpuModels:MAX_TASK_GPU_MODELS,gpuCatalog:normalizeGpuCatalog(store.data.gpuCatalog),
           gpuUnitPrices, gpuPriceSync, ai:ai.publicState(),aiProviders:AI_PROVIDERS,server:serverState(),now:Date.now()});
         if(req.method !== 'POST') fail('METHOD','不支持的请求方法',{status:405});
         if(!(req.headers['content-type'] || '').startsWith('application/json')) fail('CONTENT_TYPE','控制请求需使用 JSON',{status:415});
-        const data = await body(req);
+        const limit = url.pathname === '/api/support/chat' ? SUPPORT_BODY_LIMIT : BODY_LIMIT;
+        const data = await body(req, limit);
         // 正常停止本地后台：等待当前页面操作结束、保存状态、关闭专用浏览器。不关闭云端实例。
         if(url.pathname === '/api/server/stop') {
           if(data.confirm !== true) fail('CONFIRM','请明确确认停止本地后台',{status:400});
@@ -393,6 +408,21 @@ function initializeApplication({ runtimeDir, adapters: suppliedAdapters, startEn
         if(url.pathname === '/api/ai/settings') return json(res,200,{ok:true,ai:ai.saveSettings(data)});
         if(url.pathname === '/api/ai/clear-key') return json(res,200,{ok:true,ai:ai.clearKey()});
         if(url.pathname === '/api/ai/cancel') { ai.cancel(); return json(res,200,{ok:true}); }
+        if (url.pathname === '/api/support/chat') {
+          if (res.destroyed) return;
+          const controller = new AbortController();
+          const onClose = () => controller.abort();
+          res.once('close', onClose);
+          try {
+            const answer = await ai.support(data, { signal: controller.signal });
+            if (!res.destroyed) json(res, 200, answer);
+          } catch (error) {
+            if (!res.destroyed) throw error;
+          } finally {
+            res.off('close', onClose);
+          }
+          return;
+        }
         // AI 选卡：模型按项目资料、GPU 知识库与已同步的型号目录给出结论或追问，程序按知识库核验。不创建或修改任务。
         if(url.pathname === '/api/plan/advise') return json(res,200,{ ...await ai.advise(data, normalizeGpuCatalog(store.data.gpuCatalog)), advisoryOnly:true, automaticExecution:false });
         // 规则估算：没有 API Key 时的参考结果，只用本机规则、不调用模型。不创建或修改任务。
@@ -423,6 +453,9 @@ function initializeApplication({ runtimeDir, adapters: suppliedAdapters, startEn
           return json(res,200,{check:await wallet.check(config,officialPricing(config)?pricePreview.quote:null,{force:true}),wallet:wallet.publicState()});
         }
         if(url.pathname === '/api/autodl/images') {
+          if (data.region !== undefined && data.region !== MUSA_REGION) fail('IMAGE_REGION', '镜像同步地区无效');
+          if (data.region === MUSA_REGION && data.source !== undefined && data.source !== 'official')
+            fail('IMAGE_SOURCE', '摩尔线程专区请同步官方 MUSA 镜像');
           // 我的镜像目录、社区镜像搜索：在单独标签页只读读取，不选择、不提交。
           if (data.source !== undefined && data.source !== 'official') {
             const request = normalizeCustomImageRequest(data);
@@ -438,10 +471,12 @@ function initializeApplication({ runtimeDir, adapters: suppliedAdapters, startEn
             return json(res,200,result);
           }
           const prefix = normalizeImagePrefix(data.prefix);
+          const musa = data.region === MUSA_REGION ? { gpuModels: normalizeGpuModels(data), gpuCount: parseGpuCount(data.gpuCount) } : null;
+          if (musa && musa.gpuCount === null) fail('CONFIG', 'GPU 数量必须是 AutoDL 支持的 1–8、10 或 12 张');
           return json(res,200,await browserWork(async()=>{
             requireSession();
             if(typeof adapters.autodl.imageOptions !== 'function')fail('IMAGES','当前适配器不支持官方基础镜像同步，请更新后台');
-            return adapters.autodl.imageOptions(prefix);
+            return musa ? adapters.autodl.imageOptions(prefix, musa) : adapters.autodl.imageOptions(prefix);
           },{waitMs:imageBusyWaitMs}));
         }
         // 从 AutoDL 创建页按地区同步官方 GPU 型号；保存到本机状态，重启后仍可选择，需要时再同步。
@@ -460,7 +495,7 @@ function initializeApplication({ runtimeDir, adapters: suppliedAdapters, startEn
           if (!Array.isArray(data.regions) || data.regions.length !== 1)
             fail('CONFIG', '请选择源实例所在的单个地区');
           const config = normalizeConfig({ mode: 'clone', pricePolicy: 'official', sourceId: data.sourceId,
-            regions: data.regions, gpuModel: data.gpuModel, copyDataDisk: data.copyDataDisk });
+            regions: data.regions, gpuModel: data.gpuModel, gpuModels: data.gpuModels, copyDataDisk: data.copyDataDisk });
           return json(res, 200, await browserWork(async () => {
             requireSession();
             if (typeof adapters.autodl.checkCloneModel !== 'function')
@@ -509,7 +544,7 @@ function initializeApplication({ runtimeDir, adapters: suppliedAdapters, startEn
             checkTaskSlot(config, replaceTaskId);
             checkCustomImageChoice(config);
             if (config.provider === 'autodl' && config.mode === 'clone') {
-              const rows=await readInstances(config.gpuModel);
+              const rows=await readInstances(gpuModelsOf(config));
               validateCloneSource(config,rows.find(i=>i.id===config.sourceId));
             }
             let balanceCheck = null;
@@ -557,7 +592,7 @@ function initializeApplication({ runtimeDir, adapters: suppliedAdapters, startEn
             return json(res,200,await adapters.autodl[method]());
           } finally {engine.busy=false;}
         }
-        const matched = url.pathname.match(/^\/api\/tasks\/([\w-]+)\/(pause|resume|cancel|attach|verify-data|recheck)$/);
+        const matched = url.pathname.match(/^\/api\/tasks\/([\w-]+)\/(pause|resume|cancel|attach|verify-data|recheck|confirm-clone-release)$/);
         if(matched) {
           const task=store.get(matched[1]);
           if(matched[2] === 'attach') await engine.attach(task,data.instanceId);
@@ -584,7 +619,7 @@ function initializeApplication({ runtimeDir, adapters: suppliedAdapters, startEn
         res.writeHead(200, { 'Content-Type': 'image/webp', 'Cache-Control': 'no-cache' });
         return res.end(content);
       }
-      const assets = {'/':'index.html','/index.html':'index.html','/app.js':'app.js','/account.js':'account.js','/images.js':'images.js','/ai.js':'ai.js','/plan.js':'plan.js','/project-files.js':'project-files.js','/background.js':'background.js','/style.css':'style.css','/favicon.svg':'favicon.svg'};
+      const assets = {'/':'index.html','/index.html':'index.html','/app.js':'app.js','/account.js':'account.js','/images.js':'images.js','/ai.js':'ai.js','/support.js':'support.js','/support-image.js':'support-image.js','/plan.js':'plan.js','/project-files.js':'project-files.js','/background.js':'background.js','/style.css':'style.css','/favicon.svg':'favicon.svg'};
       const asset=assets[url.pathname];
       if(!asset) fail('NOT_FOUND','页面不存在',{status:404});
       const contentType=asset.endsWith('.css')?'text/css':asset.endsWith('.js')?'text/javascript':asset.endsWith('.svg')?'image/svg+xml':'text/html';

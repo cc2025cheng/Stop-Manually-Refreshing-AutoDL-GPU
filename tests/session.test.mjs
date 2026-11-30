@@ -2,22 +2,32 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import { AutoDLBrowserAdapter } from '../src/adapters/autodl.mjs';
-import { classifySessionSnapshot, readSessionSnapshot } from '../src/adapters/autodl-session.mjs';
+import { classifySessionSnapshot, hasSubAccountSession, readSessionSnapshot } from '../src/adapters/autodl-session.mjs';
 
 // 全部为隔离合成页面/会话信号，不打开真实浏览器、不访问 AutoDL、不读取本机登录。
 const LIST = 'https://www.autodl.com/console/instance/list';
+const SUB_LOGIN = 'https://www.autodl.com/subAccountLogin';
+const SUB_HOME = 'https://www.autodl.com/console/subHome';
 const readySnapshot = patch => ({ url: LIST, consoleReady: true, loginForm: false, humanRequired: false, loading: false, ...patch });
-function fixture({ url = LIST, signals = {}, status = 200, failure = false } = {}) {
+function fixture({ url = LIST, signals = {}, status = 200, failure = false, routes = {} } = {}) {
   const a = new AutoDLBrowserAdapter('unused-synthetic-session-profile');
   const events = [];
   const tab = new EventEmitter();
-  let tabUrl = url;
+  let tabUrl = url, tabSignals = signals;
   Object.assign(tab, {
     isClosed: () => false,
     url: () => tabUrl,
-    goto: async target => { events.push(['goto', target]); if (failure) throw Error('synthetic network failure cookie=not-a-real-cookie'); return { status: () => status }; },
+    goto: async target => {
+      events.push(['goto', target]);
+      if (failure) throw Error('synthetic network failure cookie=not-a-real-cookie');
+      const route = routes[target];
+      if (!route) return { status: () => status };
+      tabUrl = route.url ?? target;
+      tabSignals = route.signals ?? {};
+      return { status: () => route.status ?? 200 };
+    },
     waitForLoadState: async () => {},
-    evaluate: async () => ({ consoleReady: true, loginForm: false, humanRequired: false, loading: false, ...signals }),
+    evaluate: async () => ({ consoleReady: true, loginForm: false, humanRequired: false, loading: false, ...tabSignals }),
     bringToFront: async () => { events.push(['front']); },
     close: async () => { events.push(['close']); },
   });
@@ -34,7 +44,15 @@ function fixture({ url = LIST, signals = {}, status = 200, failure = false } = {
   a.page = main;
   a.context = { newPage: async () => { events.push(['new-page']); return tab; }, pages: () => [main] };
   a.setSession('unchecked');
+  a.sessionListWaitMs = 0;
   return { a, tab, main, events, setUrl: value => { tabUrl = value; }, closeMain: () => { mainClosed = true; } };
+}
+
+function signedInTab(f, signals = { subAccountReady: true }) {
+  const tab = { isClosed: () => false, url: () => SUB_HOME, evaluate: async () => signals,
+    bringToFront: async () => f.events.push(['subaccount-front']) };
+  f.a.context.pages = () => [f.main, tab];
+  return tab;
 }
 
 test('未打开浏览器时检查只返回指引，不自动启动浏览器或断言已登录', async () => {
@@ -60,6 +78,16 @@ test('首次登录、内嵌登录框与已确认会话失效分别展示', () =>
   assert.equal(classifySessionSnapshot(login, { previouslyReady: true }), 'expired');
   assert.equal(classifySessionSnapshot(readySnapshot({ loginForm: true })), 'login_required');
   assert.equal(classifySessionSnapshot(readySnapshot({ url: 'https://www.autodl.com/#/login' })), 'login_required');
+  assert.equal(classifySessionSnapshot({ url: SUB_LOGIN }), 'login_required');
+  assert.equal(classifySessionSnapshot({ url: SUB_LOGIN }, { previouslyReady: true }), 'expired');
+});
+
+test('仅官方子账号页上已渲染的账号信息可以证明登录，仍需单独核验列表', () => {
+  const snapshot = { url: SUB_HOME, subAccountReady: true };
+  assert.equal(hasSubAccountSession(snapshot), true);
+  assert.equal(classifySessionSnapshot(snapshot), 'unknown');
+  for (const patch of [{ url: LIST }, { url: 'not-a-url' }, { subAccountReady: false }, { loading: true }, { humanRequired: true }, { loginForm: true }])
+    assert.equal(hasSubAccountSession({ ...snapshot, ...patch }), false);
 });
 test('人工验证优先于登录或列表证据，不会被认作会话可用', () => {
   assert.equal(classifySessionSnapshot(readySnapshot({ humanRequired: true })), 'human_required');
@@ -112,6 +140,100 @@ test('HTTP错误和无法识别的页面都不能通过核验', async () => {
   assert.equal((await fixture({ status: 503 }).a.checkLogin()).session.state, 'error');
   assert.equal((await fixture({ signals: { consoleReady: false } }).a.checkLogin()).session.state, 'unknown');
 });
+test('专用浏览器的子账号已经登录时，旧登录页和内部读价标签不会挡住独立核验', async () => {
+  const f = fixture();
+  f.main.url = () => SUB_LOGIN;
+  f.main.evaluate = async () => ({ loginForm: true });
+  const account = signedInTab(f);
+  f.a.imageTab = { isClosed: () => false, url: () => SUB_LOGIN, evaluate: async () => { throw Error('must not inspect image tab'); } };
+  f.a.context.pages = () => [f.main, f.a.imageTab, account];
+  assert.equal((await f.a.checkLogin()).session.state, 'ready');
+  assert.deepEqual(f.events, [['new-page'], ['goto', LIST]]);
+  f.main.evaluate = async () => ({ loginForm: true, humanRequired: true });
+  assert.equal((await f.a.checkLogin()).session.state, 'human_required');
+  assert.deepEqual(f.events.at(-1), ['main-front']);
+});
+
+test('独立核验等待子账号普通实例列表加载完成后才返回可用', async () => {
+  const f = fixture();
+  f.a.sessionListWaitMs = 2000;
+  signedInTab(f);
+  let reads = 0;
+  f.tab.evaluate = async () => ++reads === 1 ? { loading: true } : { consoleReady: true, instanceListEmpty: true };
+  assert.equal((await f.a.checkLogin()).session.state, 'ready');
+  assert.equal(reads, 2);
+});
+
+test('列表访问受限单独提示，缺少子账号登录证据时不声称已登录', async () => {
+  for (const status of [403, 404]) {
+    const f = fixture({ status });
+    assert.equal((await f.a.checkLogin()).session.state, 'unknown');
+    signedInTab(f);
+    const result = await f.a.checkLogin();
+    assert.equal(result.session.state, 'instance_list_unavailable');
+    assert.equal(result.session.readySince, undefined);
+    assert.match(result.message, /主账号检查子账号设置/);
+    await f.a.login();
+    assert.deepEqual(f.events.at(-1), ['subaccount-front']);
+  }
+  const redirect = fixture({ url: SUB_HOME, signals: { subAccountReady: true } });
+  assert.equal((await redirect.a.checkLogin()).session.state, 'instance_list_unavailable');
+  const expired = fixture({ url: SUB_LOGIN });
+  signedInTab(expired); expired.a.setSession('ready');
+  assert.equal((await expired.a.checkLogin()).session.state, 'expired');
+});
+
+for (const { account, expected, wasReady } of [
+  { account: { signals: { subAccountReady: true } }, expected: 'instance_list_unavailable' },
+  { account: { signals: { loading: true } }, expected: 'unknown' },
+  { account: { url: SUB_LOGIN }, expected: 'expired', wasReady: true },
+  { account: { url: SUB_LOGIN }, expected: 'login_required' },
+  { account: { url: SUB_LOGIN, signals: { imageVerificationFailed: true } }, expected: 'human_required' },
+]) {
+  test(`实例列表拒绝后用同一核验页确认子账号会话：${expected}`, async () => {
+    const routes = { [LIST]: { status: 403, signals: { listUnavailable: true } }, [SUB_HOME]: account };
+    const f = fixture({ routes });
+    if (wasReady) f.a.setSession('ready');
+    const result = await f.a.checkLogin();
+    assert.equal(result.session.state, expected);
+    const needsInteraction = ['expired', 'login_required', 'human_required'].includes(expected);
+    assert.deepEqual(f.events, [['new-page'], ['goto', LIST], ['goto', SUB_HOME], ...(needsInteraction ? [['front']] : [])]);
+    assert.equal(f.a.sessionPage, f.tab);
+    if (needsInteraction) {
+      // 后续检查继续保留该登录或验证页。
+      assert.equal((await f.a.checkLogin()).session.state, expected);
+      assert.deepEqual(f.events.at(-1), ['front']);
+      assert.equal(f.events.filter(([event]) => event === 'goto').length, 2);
+    }
+  });
+}
+
+test('重新核验可复用子账号信息页，旧账号信息不作为本轮登录证据', async () => {
+  const routes = {
+    [LIST]: { signals: { listUnavailable: true } },
+    [SUB_HOME]: { signals: { subAccountReady: true } },
+  };
+  const f = fixture({ routes });
+  assert.equal((await f.a.checkLogin()).session.state, 'instance_list_unavailable');
+  routes[SUB_HOME] = { status: 403, signals: { subAccountReady: true, listUnavailable: true } };
+  assert.equal((await f.a.checkLogin()).session.state, 'unknown');
+  routes[LIST] = { signals: { consoleReady: true } };
+  assert.equal((await f.a.checkLogin()).session.state, 'ready');
+  assert.deepEqual(f.events, [['new-page'], ['goto', LIST], ['goto', SUB_HOME], ['goto', LIST], ['goto', SUB_HOME], ['goto', LIST]]);
+});
+
+test('读取任务实例列表时拦截权限受限和未加载表格，不能用作提交基线或对账', async () => {
+  const blocked = fixture({ url: SUB_HOME, signals: { subAccountReady: true } });
+  blocked.a.page = blocked.tab;
+  blocked.a.settle = async () => {};
+  await assert.rejects(() => blocked.a.scanInstances(undefined, { settled: false }), error => error.code === 'INSTANCE_LIST_UNAVAILABLE');
+  assert.equal(blocked.a.sessionStatus().state, 'instance_list_unavailable');
+  const loading = fixture({ signals: { consoleReady: false } });
+  loading.a.page = loading.tab;
+  loading.a.setSession('ready');
+  await assert.rejects(() => loading.a.checkPage({ expectInstanceList: true }), error => error.code === 'LIST_LOADING' && error.retryable);
+});
+
 test('检查期间关闭主窗口不会留下错误的会话可用状态', async () => {
   const f = fixture(); f.tab.evaluate = async () => { f.closeMain(); return { consoleReady: true }; };
   const result = await f.a.checkLogin(); assert.equal(result.session.state, 'closed'); assert.equal(result.session.browserOpen, false);

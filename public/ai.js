@@ -1,56 +1,102 @@
 'use strict';
-// DeepSeek 连接设置：Key 只发给本机后台，保存不调用模型。
-let aiSettingsLoaded = false, aiSettingsDirty = false;
+// 选卡和客服共用连接设置，保存只更新本机配置。
+const aiSettingsDialog = $('#ai-settings-dialog');
 const aiSettingsForm = $('#ai-settings-form');
-function aiHint() {
-  const preset = (appState.aiProviders || []).find(p => p.id === 'deepseek');
-  $('#ai-provider-hint').textContent = preset?.hint || '';
-}
+const aiSave = aiSettingsForm.querySelector('button[type="submit"]');
+const aiClear = $('#ai-clear-key');
+let aiSettingsLoaded = false;
+
 function aiShowSettings(settings) {
-  // 本版只接 DeepSeek：旧配置里是其他接口时按 DeepSeek 默认值显示，保存后改用 DeepSeek（需重新填写 Key）。
   const preset = (appState.aiProviders || []).find(p => p.id === 'deepseek') || {};
   const deepseek = settings.provider === 'deepseek';
   aiSettingsForm.elements.enabled.checked = deepseek && !!settings.enabled;
   aiSettingsForm.elements.baseUrl.value = deepseek ? settings.baseUrl || '' : preset.baseUrl || '';
-  aiSettingsForm.elements.model.value = deepseek ? settings.model || '' : preset.model || '';
+  aiSettingsForm.elements.model.value = (deepseek ? settings.model : preset.model) || preset.model || 'deepseek-flash';
   aiSettingsForm.elements.timeoutSeconds.value = settings.timeoutSeconds ?? 90;
   aiSettingsForm.elements.maxTokens.value = settings.maxTokens ?? 4096;
   aiSettingsForm.elements.rememberKey.checked = !!settings.rememberKey;
   aiSettingsForm.elements.apiKey.value = '';
-  aiHint();
+  $('#ai-provider-hint').textContent = preset.hint || '';
 }
+
 function aiRenderState(force = false) {
-  if (!appState.ai) return;
   const settings = appState.ai;
-  if (!aiSettingsLoaded || force) { aiShowSettings(settings); aiSettingsLoaded = true; aiSettingsDirty = false; }
-  const storage=appState.credentialStorage;
-  if(storage){aiSettingsForm.elements.rememberKey.disabled=!storage.available;if(!storage.available)aiSettingsForm.elements.rememberKey.checked=false;$('#ai-storage-hint').textContent=storage.available?'记住后由 '+storage.method+' 加密保护，下次自动恢复为已配置；真实 Key 不回填页面。不勾选则仅在本次服务中使用。':'此系统尚无可用的安全凭据存储，Key 仅在本次服务内存中使用。';}
-  const other = settings.provider !== 'deepseek';
-  $('#ai-status').textContent = settings.busy ? '分析中' : settings.ready && !other ? '已配置 · 按需调用' : other && settings.enabled ? '请改用 DeepSeek' : settings.enabled ? '等待 API Key' : '未启用 · 核心功能可用';
-  $('#ai-key-status').textContent = other && settings.hasKey ? '之前保存的是其他接口的 Key；本版只支持 DeepSeek，请填写 DeepSeek 的 Key 后保存。'
-    : settings.hasKey ? (settings.rememberKey ? '已记住本机 Key，接口不会回显原文。' : 'Key 仅在本次服务运行期间保存，重启后需重新填写。') : '尚未配置 API Key。';
+  if (!settings) return;
+  if (!aiSettingsLoaded || force) {
+    aiShowSettings(settings);
+    aiSettingsLoaded = true;
+  }
+  const storage = appState.credentialStorage;
+  if (storage) {
+    aiSettingsForm.elements.rememberKey.disabled = !storage.available;
+    if (!storage.available) aiSettingsForm.elements.rememberKey.checked = false;
+    $('#ai-storage-hint').textContent = storage.available
+      ? '勾选后由 ' + storage.method + ' 加密保存在本机，重启后可继续使用。'
+      : '此系统的 Key 仅在本次服务运行期间使用。';
+  }
+  $('#ai-status').textContent = settings.busy ? '分析中' : settings.ready ? '已配置' : '未启用';
+  $('#ai-key-status').textContent = settings.hasKey
+    ? (settings.rememberKey ? '本机已记住 Key。留空可保留现有 Key。' : '本次服务已配置 Key。留空可保留现有 Key。')
+    : '尚未配置 API Key。';
   if (settings.notice) $('#plan-status').textContent = settings.notice;
 }
+
+function aiApplySettings(settings) {
+  appState.ai = settings;
+  aiRenderState(true);
+  window.dispatchEvent(new Event('appstatechange'));
+}
+
+function aiLockSettings(locked) {
+  aiSave.disabled = locked;
+  aiClear.disabled = locked;
+}
+
 window.addEventListener('appstatechange', () => aiRenderState());
 window.aiRenderState = aiRenderState;
-aiSettingsForm.addEventListener('input', () => { aiSettingsDirty = true; });
+for (const button of $$('[data-ai-settings]')) {
+  button.addEventListener('click', () => {
+    aiRenderState(true);
+    aiSettingsDialog.showModal();
+  });
+}
+aiSettingsDialog.addEventListener('close', () => {
+  aiSettingsForm.elements.apiKey.value = '';
+  placeToast();
+});
+
 aiSettingsForm.addEventListener('submit', async event => {
   event.preventDefault();
-  const button = aiSettingsForm.querySelector('button[type="submit"]'); button.disabled = true;
+  if (aiSave.disabled) return;
   const data = Object.fromEntries(new FormData(aiSettingsForm));
-  data.provider = 'deepseek'; data.enabled = aiSettingsForm.elements.enabled.checked; data.rememberKey = aiSettingsForm.elements.rememberKey.checked;
+  data.provider = 'deepseek';
+  data.enabled = aiSettingsForm.elements.enabled.checked;
+  data.rememberKey = aiSettingsForm.elements.rememberKey.checked;
+  aiLockSettings(true);
   try {
-    const saved = await api('/api/ai/settings', data); appState.ai = saved.ai; aiRenderState(true);
-    window.dispatchEvent(new Event('appstatechange'));
-    toast(saved.ai.ready ? 'DeepSeek 设置已保存，未调用模型' : 'AI 已停用；核心功能仍可使用');
-  } catch (error) { toast(error.message, true); }
-  finally { aiSettingsForm.elements.apiKey.value = ''; button.disabled = false; }
+    const saved = await api('/api/ai/settings', data);
+    aiApplySettings(saved.ai);
+    aiSettingsDialog.close();
+    toast('DeepSeek 设置已保存');
+  } catch (error) {
+    toast(error.message, true);
+  } finally {
+    aiSettingsForm.elements.apiKey.value = '';
+    aiLockSettings(false);
+  }
 });
-$('#ai-clear-key').addEventListener('click', async () => {
+
+aiClear.addEventListener('click', async () => {
+  if (aiClear.disabled) return;
+  aiLockSettings(true);
   try {
-    const cleared = await api('/api/ai/clear-key', {}); appState.ai = cleared.ai; aiRenderState(true);
-    window.dispatchEvent(new Event('appstatechange'));
-    toast('API Key 已清除，AI 已停用；核心功能仍可使用');
-  } catch (error) { toast(error.message, true); }
+    const cleared = await api('/api/ai/clear-key', {});
+    aiApplySettings(cleared.ai);
+    toast('API Key 已清除');
+  } catch (error) {
+    toast(error.message, true);
+  } finally {
+    aiLockSettings(false);
+  }
 });
 aiRenderState();

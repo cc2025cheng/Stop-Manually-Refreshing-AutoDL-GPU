@@ -54,7 +54,9 @@ try {
   await page.locator('[data-view=ai]').click();
   assert.equal(await page.locator('#plan-submit').isDisabled(), true); assert.equal(await page.locator('#plan-setup').isVisible(), true);
   assert.equal(await page.locator('#ai-analysis-form').count(), 0);
+  const openSettings = () => page.locator('#ai [data-ai-settings]').click();
   const settings = page.locator('#ai-settings-form');
+  await openSettings();
   assert.equal(await settings.locator('[name=baseUrl]').inputValue(), 'https://api.deepseek.com'); assert.equal(await settings.locator('[name=model]').inputValue(), 'deepseek-flash');
   await settings.locator('[name=enabled]').check(); await settings.locator('[name=apiKey]').fill(secret);
   await settings.locator('button[type=submit]').click();
@@ -89,10 +91,15 @@ try {
   await page.locator('#plan-cancel').click(); await page.waitForFunction(() => document.querySelector('#plan-status').textContent.includes('取消'));
   await page.waitForFunction(() => !document.querySelector('#plan-submit').disabled);
   // 记住与清除 Key
+  await openSettings();
   await settings.locator('[name=apiKey]').fill(secret); await settings.locator('[name=rememberKey]').check();
-  await settings.locator('button[type=submit]').click(); await page.waitForFunction(() => document.querySelector('#ai-key-status').textContent.includes('已记住'));
+  await settings.locator('button[type=submit]').click();
+  await page.locator('#ai-settings-dialog').waitFor({ state: 'hidden' });
+  await openSettings();
+  assert.match(await page.locator('#ai-key-status').textContent(), /已记住/);
   assert.equal(fs.readFileSync(path.join(dir, 'state.json'), 'utf8').includes(secret), false);
   await page.locator('#ai-clear-key').click(); await page.waitForFunction(() => document.querySelector('#ai-status').textContent.includes('未启用'));
+  await page.locator('#ai-settings-dialog button[aria-label="关闭 DeepSeek 设置"]').click();
   assert.equal(fs.readFileSync(path.join(dir, 'state.json'), 'utf8').includes(secret), false); assert.equal(calls, 3);
   assert.equal(await page.locator('#plan-submit').isDisabled(), true);
   await page.setViewportSize({ width: 390, height: 844 });

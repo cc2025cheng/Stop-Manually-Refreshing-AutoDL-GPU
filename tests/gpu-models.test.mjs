@@ -192,7 +192,7 @@ test('源实例不在任务地区时在进入克隆控件前停止；源实例�
   const adapter=new AutoDLBrowserAdapter('unused-synthetic-model-profile');
   let clicks=0;
   adapter.findInstanceRow=async(id,model)=>{
-    assert.equal(id,'synthetic-source');assert.equal(model,'A100 80GB');
+    assert.equal(id,'synthetic-source');assert.deepEqual(model,['A100 80GB']);
     return {row:{getByRole:()=>({click:async()=>{clicks++;}})},info:{id:'synthetic-source',stopped:true,region:'重庆A区',gpuModel:'A100 40GB',gpuCount:1}};
   };
   const task={id:'synthetic-task',config:normalizeConfig({mode:'clone',sourceId:'synthetic-source',gpuModel:'A100 80GB'})};

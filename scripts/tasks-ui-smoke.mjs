@@ -14,12 +14,12 @@ import { seedGpuCatalog } from '../tests/fixtures/gpu-catalog.mjs';
 // 只使用临时目录和本地合成会话；引擎停用，不允许云端操作、模型调用或通知。
 const root=path.resolve(path.dirname(fileURLToPath(import.meta.url)),'..');
 const dir=fs.mkdtempSync(path.join(os.tmpdir(),'autodl-tasks-ui-isolated-'));
-const errors=[],blocked=[],posts=[];let app,browser,forbiddenCalls=0,legacyConflict=false;
+const errors=[],blocked=[],posts=[];let app,browser,forbiddenCalls=0,legacyConflict=false,fixtureInstances=null;
 const forbidden=async()=>{forbiddenCalls++;throw Error('任务界面测试禁止真实操作');};
 try {
   const autodl=Object.assign(new SyntheticAdapter(),{
     imageOptions:syntheticImageOptions,sessionStatus:()=>({state:'ready',browserOpen:true,label:'会话可用',checkedAt:1}),
-    login:forbidden,checkLogin:forbidden,instances:forbidden,probe:forbidden,prepare:forbidden,submit:forbidden,reconcile:forbidden,
+    login:forbidden,checkLogin:forbidden,instances:async()=>fixtureInstances ?? forbidden(),probe:forbidden,prepare:forbidden,submit:forbidden,reconcile:forbidden,
   });
   app=createApplication({runtimeDir:dir,startEngine:false,adapters:{autodl},aiOptions:{fetchImpl:forbidden},walletOptions:{fetchImpl:forbidden}});
   const old=app.store.create(normalizeConfig(configInput({name:'旧的 4090 任务',cuda:'13.0',imagePath:['PyTorch','2.1.0','3.10(ubuntu22.04)','13.0']})));
@@ -172,8 +172,100 @@ try {
   const after = await topKey();
   assert.equal(after.key,before.key,JSON.stringify({before,after}));assert.ok(after.scrollTop>=before.scrollTop,JSON.stringify({before,after}));
   await page.locator('#close-dialog').click();
+  // 已停止的 5090 任务与 4090 使用同一个源实例；人工确认仅记录释放，不提交新任务。
+  await page.setViewportSize({ width: 1440, height: 1080 });
+  const source = { id: 'synthetic-source', region: '北京B区', gpuModel: 'RTX 4090', gpuCount: 1, stopped: true, running: false };
+  fixtureInstances = [source];
+  const oldClone = app.store.create(normalizeConfig(configInput({
+    name: '旧的 5090 克隆', mode: 'clone', sourceId: source.id, gpuModel: 'RTX 5090', regions: [source.region],
+  })));
+  const acceptedAt = Date.now();
+  const operation = { stage: 'accepted', at: acceptedAt, receipt: { acceptedAt } };
+  app.store.patch(oldClone, { state: 'cancelled', operation });
+
+  await page.locator('[data-view=dashboard]').click();
+  await page.locator('#open-account').click();
+  await page.locator('#sync-instances').click();
+  await field('sourceId').locator(`option[value="${source.id}"]`).waitFor({ state: 'attached' });
+  await page.locator('#close-account').click();
+  await page.locator('[data-mode=clone]').click();
+  await field('sourceId').selectOption(source.id);
+  await field('gpuModel').selectOption('RTX 4090');
+  await field('balanceGuard').uncheck();
+  await field('name').fill('新的 4090 克隆');
+  const cloneStart = page.getByRole('button', { name: '启动自动克隆并开机', exact: true });
+  const releaseButton = page.getByRole('button', { name: '确认目标已释放', exact: true });
+  const taskCountBeforeRelease = app.store.tasks().length;
+  await cloneStart.click();
+  await dialog.waitFor({ state: 'visible' });
+  assert.match(await page.locator('#conflict-old').textContent(), /已停止.*RTX 5090/);
+  assert.match(await page.locator('#conflict-current').textContent(), /RTX 4090 × 1/);
+  assert.match(await page.locator('#conflict-help').textContent(), /待核对的提交/);
+  assert.equal(await page.locator('#replace-task').isHidden(), true);
+  await page.locator('#conflict-view').click();
+  await page.locator('#attach-form').waitFor({ state: 'visible' });
+  assert.equal(await releaseButton.count(), 0);
+  await page.locator('#close-dialog').click();
+
+  const targetId = 'synthetic-released-5090';
+  const boundOperation = { ...operation, receipt: { acceptedAt, instanceId: targetId } };
+  app.store.patch(oldClone, { operation: boundOperation });
+  const openCloneConflict = async () => {
+    await cloneStart.click();
+    await dialog.waitFor({ state: 'visible' });
+    assert.match(await page.locator('#conflict-help').textContent(), /synthetic-released-5090.*确认释放/);
+    await page.locator('#conflict-view').click();
+    await releaseButton.waitFor({ state: 'visible' });
+  };
+  const answerRelease = async accept => {
+    await Promise.all([
+      page.waitForEvent('dialog').then(async confirmation => {
+        const message = confirmation.message();
+        if (accept) await confirmation.accept();
+        else await confirmation.dismiss();
+        assert.ok(message.includes(targetId));
+      }),
+      releaseButton.click(),
+    ]);
+  };
+  await openCloneConflict();
+  await answerRelease(false);
+  assert.equal(oldClone.cloneRelease, undefined);
+  await page.locator('#close-dialog').click();
+  await openCloneConflict();
+  const postsBeforeRelease = posts.length;
+  await answerRelease(true);
+  await page.waitForFunction(() => {
+    const detail = document.querySelector('#detail-content');
+    return detail.textContent.includes('已确认目标释放') && !detail.querySelector('[data-command="confirm-clone-release"]');
+  });
+  assert.equal(app.store.tasks().length, taskCountBeforeRelease);
+  assert.equal(posts.length, postsBeforeRelease);
+  assert.equal(oldClone.state, 'cancelled');
+  assert.equal(oldClone.cloneRelease.instanceId, targetId);
+  assert.deepEqual(oldClone.operation, boundOperation);
+  await page.locator('#close-dialog').click();
+  assert.equal(await field('name').inputValue(), '新的 4090 克隆');
+  assert.equal(await field('sourceId').inputValue(), source.id);
+  assert.equal(await field('gpuModel').inputValue(), 'RTX 4090');
+
+  const [cloneResponse] = await Promise.all([
+    page.waitForResponse(response => new URL(response.url()).pathname === '/api/tasks' && response.request().method() === 'POST', { timeout: 10000 }),
+    cloneStart.click(),
+  ]);
+  const cloneResult = await cloneResponse.json();
+  assert.equal(cloneResponse.status(), 201, cloneResult.message);
+  await page.waitForFunction(count => Number(document.querySelector('#task-count').textContent) === count, taskCountBeforeRelease + 1);
+  assert.equal(posts.length, postsBeforeRelease + 1);
+  const newClone = app.store.tasks()[0];
+  assert.equal(newClone.config.mode, 'clone');
+  assert.equal(newClone.config.sourceId, source.id);
+  assert.equal(newClone.config.gpuModel, 'RTX 4090');
+  assert.deepEqual(newClone.config.regions, [source.region]);
+  assert.equal(newClone.operation, null);
+
   assert.equal(app.store.data.notifications.length,0);assert.equal(forbiddenCalls,0);assert.deepEqual(blocked,[]);assert.deepEqual(errors,[]);
-   console.log('任务界面回归通过，覆盖点击启动付费任务、启动前校验、字段回车和直接提交表单无授权、显式重建、不明提交重新核对后保留记录并阻止重复创建、旧后台提示、队列和日志的刷新恢复，以及 320～1440px 布局。使用隔离会话和合成任务。');
+   console.log('任务界面回归通过，覆盖点击启动付费任务、启动前校验、字段回车和直接提交表单无授权、显式重建、不明提交重新核对后保留记录并阻止重复创建、确认释放后手动启动同源克隆、旧后台提示、队列和日志的刷新恢复，以及 320～1440px 布局。使用隔离会话和合成任务。');
 } finally {
   await browser?.close();await app?.close();const target=path.resolve(dir);
   assert.equal(path.dirname(target),path.resolve(os.tmpdir()));assert.ok(path.basename(target).startsWith('autodl-tasks-ui-isolated-'));fs.rmSync(target,{recursive:true,force:true});

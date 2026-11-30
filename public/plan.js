@@ -2,6 +2,8 @@ import { collectProjectFiles } from './project-files.js';
 // AI 选卡：DeepSeek 结合 GPU 知识库与型号目录给出每张卡的结论，信息不够时先追问；程序核验后由用户确认，再填入新建任务。
 // 没有 Key 时可以用规则估算（旧版的确定性规则），结果只作参考。
 const planForm = $('#plan-form'), answersForm = $('#plan-answers');
+const planFolder = $('#plan-folder'), planFolderButton = $('#plan-folder-button');
+let selectedFolderLabel = '';
 let planBusy = false, projectLoading = false, lastPlan = null, pendingAsk = null, inputRevision = 0, fillRevision = 0;
 const PLAN_STATUS = { ok: ['可用', ''], warn: ['有风险', 'warning'], check: ['需核对', 'neutral'], excluded: ['不满足', 'error'] };
 const planSource = s => s === 'model' ? '<span class="badge warning">模型补充</span>' : s === 'estimate' ? '<span class="badge neutral">估算</span>' : '<span class="badge">规则</span>';
@@ -12,7 +14,7 @@ function renderPlanControls() {
   $('#plan-consent').classList.toggle('hidden', !ready);
   $('#plan-submit').disabled = planBusy || projectLoading || !ready;
   $('#plan-rules').disabled = planBusy || projectLoading;
-  $('#plan-folder').disabled = planBusy || projectLoading;
+  planFolder.disabled = planFolderButton.disabled = planBusy || projectLoading;
   $('#plan-folder-clear').disabled = planBusy || projectLoading;
   planForm.elements.projectText.disabled = projectLoading;
   $('#plan-cancel').disabled = !planBusy;
@@ -170,6 +172,7 @@ $('#plan-results').addEventListener('click', async event => {
   if (currentMode !== 'create') $('[data-mode="create"]').click();
   $('[data-view="dashboard"]').click();
   regions(selected);
+  setGpuCandidateValues();
   keepGpuModel(gpu.model, lastPlan.kind === 'ai' ? 'AI 选卡' : '规则估算');
   const form = $('#task-form');
   form.elements.gpuCount.value = count;
@@ -177,7 +180,7 @@ $('#plan-results').addEventListener('click', async event => {
   const imageRevision = window.getImagePlanRevision();
   if (!gpu.imageHint || imageRevision === null) { toast('已填入 ' + gpu.model + ' 与地区，请核对镜像选择'); return; }
   const current = () => revision === fillRevision && planRevision === inputRevision && window.getImagePlanRevision() === imageRevision
-    && selectedGpuModel() === gpu.model && form.elements.gpuCount.value === count && selected.every(region => checkedRegions().includes(region))
+    && selectedGpuModels().length === 1 && selectedGpuModel() === gpu.model && form.elements.gpuCount.value === count && selected.every(region => checkedRegions().includes(region))
     && selected.length === checkedRegions().length;
   toast('已填入 ' + gpu.model + '，正在读取官方镜像菜单……');
   try {
@@ -198,10 +201,17 @@ function invalidatePlan() {
   inputRevision++; planForm.elements.consent.checked = false; pendingAsk = null; lastPlan = null;
   $('#plan-questions').hidden = true; $('#plan-results').hidden = true;
 }
-$('#plan-folder').addEventListener('change', async event => {
-  const files = event.target.files;
+function showFolderSelection(label) {
+  const selection = $('#plan-folder-selection');
+  selection.textContent = selection.title = label;
+}
+planFolderButton.addEventListener('click', () => planFolder.click());
+planFolder.addEventListener('change', async () => {
+  const files = planFolder.files;
   if (!files?.length || planBusy || projectLoading) return;
+  const folderName = files[0].webkitRelativePath?.match(/^([^/]+)\//)?.[1];
   invalidatePlan(); projectLoading = true; renderPlanControls();
+  showFolderSelection(folderName ? '正在整理：' + folderName : '正在整理文件夹…');
   $('#plan-project-summary').hidden = false;
   $('#plan-folder-status').textContent = '正在本地整理文件，尚未发送……';
   try {
@@ -209,14 +219,22 @@ $('#plan-folder').addEventListener('change', async event => {
     planForm.elements.projectText.value = result.text;
     $('#plan-folder-status').textContent = '已从 ' + s.selected + ' 个文件整理 ' + s.used + ' 份文本' + (s.weightCount ? '、' + s.weightCount + ' 份权重元数据' : '') + '，共 ' + result.text.length + '/24000 字符；' + s.partial + ' 份只摘录部分内容，跳过 ' + s.skipped + ' 个文件、' + s.tooLarge + ' 个过大文件、' + s.unreadable + ' 个读取失败文件。请检查下方实际发送的资料。';
     $('#plan-project-files ul').innerHTML = result.files.map(f => '<li><code>' + esc(f.path) + '</code><span>' + esc(f.lines) + (f.partial ? '（节选）' : '') + '</span></li>').join('');
+    selectedFolderLabel = folderName ? '已选择：' + folderName : '已选择文件夹';
+    showFolderSelection(selectedFolderLabel);
     $('#plan-status').textContent = '项目资料已在本机整理，尚未发送或分析。';
     toast('资料已整理，请检查后再分析');
-  } catch (error) { $('#plan-folder-status').textContent = error.message + '；原有资料已保留。'; toast(error.message, true); }
-  finally { projectLoading = false; event.target.value = ''; renderPlanControls(); }
+  } catch (error) {
+    showFolderSelection(selectedFolderLabel || '文件夹未整理');
+    $('#plan-folder-status').textContent = error.message + '；原有资料已保留。'; toast(error.message, true);
+  } finally {
+    // 重置原生输入以允许重选同一目录，页面继续显示本机已整理的文件夹。
+    projectLoading = false; planFolder.value = ''; renderPlanControls();
+  }
 });
 $('#plan-folder-clear').addEventListener('click', () => {
   if (planBusy || projectLoading) return;
   planForm.elements.projectText.value = ''; invalidatePlan(); $('#plan-project-summary').hidden = true;
+  selectedFolderLabel = ''; showFolderSelection('未选择文件夹');
   $('#plan-project-files ul').innerHTML = ''; $('#plan-status').textContent = '项目资料已清除。';
 });
 for (const name of ['request', 'projectText', 'gpuCount']) planForm.elements[name].addEventListener('input', () => {

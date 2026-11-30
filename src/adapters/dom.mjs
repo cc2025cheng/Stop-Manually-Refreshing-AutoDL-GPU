@@ -2,8 +2,8 @@ import { REGIONS } from '../config.mjs';
 import { gpuKey } from '../matching.mjs';
 const number = value => value == null ? null : Number(value);
 // 保留完整型号及显存/接口后缀，不把 A100 80GB、4090D 等降级为基础型号。
-const knownGpuLine = /^(?:(?:NVIDIA|Tesla|GeForce|Quadro)\s+)*(?:(?:RTX|GTX)\s*(?:PRO\s*)?[A-Z]?\d{3,5}|TITAN(?:\s+[XVZ])?|vGPU(?:\s*[-_]?\s*\d+)?|[ABHVLTP]\d{1,4})[A-Z0-9 .+()（）/_-]*$/i;
-const sameModel = (actual, expected) => typeof expected === 'string' && !!expected && gpuKey(actual) === gpuKey(expected);
+const knownGpuLine = /^(?:(?:NVIDIA|Tesla|GeForce|Quadro)\s+)*(?:(?:RTX|GTX)\s*(?:PRO\s*)?[A-Z]?\d{3,5}|TITAN(?:\s+[XVZ])?|vGPU(?:\s*[-_]?\s*\d+)?|[ABHVLTP]\d{1,4}|(?:摩尔线程\s*)?MTT\s*[A-Z]\d{2,4})[A-Z0-9 .+()（）/_-]*$/i;
+const modelKeys = expected => new Set((Array.isArray(expected) ? expected : expected ? [expected] : []).map(gpuKey));
 function uniqueModel(models) {
   const unique = new Map(models.map(model => [gpuKey(model), model]));
   return unique.size === 1 ? [...unique.values()][0] : '';
@@ -19,7 +19,8 @@ export function parseHostRow(raw, region, expectedModel = '') {
   const lines = cells.filter(cell => !/(?:^|\n)\s*CPU[：:]/i.test(cell))
     .flatMap(cell => cell.split(/\r?\n/).map(line => line.trim()).filter(Boolean));
   // 自定义型号也必须在页面上有整行精确证据；绝不回填用户要求的型号。
-  const gpuModel = uniqueModel(lines.filter(line => knownGpuLine.test(line) || sameModel(line, expectedModel)));
+  const expected = modelKeys(expectedModel);
+  const gpuModel = uniqueModel(lines.filter(line => knownGpuLine.test(line) || expected.has(gpuKey(line))));
   const available = text.match(/(?:^|\n)\s*(\d+)\s*\/\s*(\d+)\s*(?:\n|$)/);
   // 可扩容容量：支持“1,024GB”“1.5TB”等写法；读不出时为 null（只在需要扩容时才因此排除主机）。
   const disk = text.match(/可扩容[：:]\s*(\d[\d,]*(?:\.\d+)?)\s*(GB|TB)/i);
@@ -53,7 +54,7 @@ const CUSTOM_COLUMN = /备注|名称|操作|标签|别名|描述/;
 // AutoDL 实例列表（2026-11-19 公开前端）把“实例ID /名称”放在同一列，依次是：“地区 / 主机”、可能的下架提示、实例 ID、用户填写的名称（或“设置名称”按钮）。
 // 名称排在 ID 之后，所以只取这一格里第一条形如实例 ID 的行；名称和提示不当作 ID、地区、状态或型号。
 const COMBINED_IDENTITY = /^实例ID[/／]名称$/i;
-// 合并列首行是“地区 / 主机”（地区不限于本项目支持的 6 个）；ID 之前可能还有下架提示（“租期截止 即将释放”“3日后下架”）。
+// 合并列首行是“地区 / 主机”（地区不限于本项目支持的选项）；ID 之前可能还有下架提示（“租期截止 即将释放”“3日后下架”）。
 const LOCATION_LINE = /^[\p{L}\p{N}]{1,16}区(?:\s*[/／·]\s*[\p{L}\p{N}_-]{1,24})?$/u;
 const DEADLINE_LINE = /^(?:租期截止\s*即将释放|.{1,20}后下架)$/;
 // 克隆后复制数据盘时，“状态”列显示“正在拷贝数据盘”。
@@ -86,10 +87,10 @@ export function parseInstanceRow({ cells = [] } = {}, expectedModel = '') {
     line => REGION_DETAILS.exec(line) || (HOST_NUMBER.test(line) ? [line, null, line] : null))
     // 合并列只看第一行的“地区 / 主机”。
     .concat(combined.flatMap(cell => { const match = REGION_DETAILS.exec(cellLines(cell)[0] || ''); return match ? [match] : []; }));
-  const gpuEvidence = new Map();
+  const gpuEvidence = new Map(), expected = modelKeys(expectedModel);
   for (const line of field(safe, /^(?:实例|实例信息|配置|实例配置|GPU(?:\s*配置|\s*型号)?|规格|规格详情|资源配置|硬件配置)$/i, value => value)) {
     const gpu = GPU_DETAILS.exec(line);
-    if (gpu && (sameModel(gpu[1], expectedModel) || knownGpuLine.test(gpu[1])))
+    if (gpu && (expected.has(gpuKey(gpu[1])) || knownGpuLine.test(gpu[1])))
       gpuEvidence.set(gpuKey(gpu[1]) + ':' + gpu[2], { model: gpu[1].trim(), count: Number(gpu[2]) });
   }
   const gpu = gpuEvidence.size === 1 ? gpuEvidence.values().next().value : null;
