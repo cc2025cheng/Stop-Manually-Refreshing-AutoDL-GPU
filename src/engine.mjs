@@ -489,4 +489,49 @@ export class Engine {
       return { cleared: false, extra: [] };
     } finally { this.busy = false; }
   }
+  // 用户已到 AutoDL 核对，确认这次点击没有创建实例（或实例已由用户自行释放）：只在用户明确确认后解除提交记录，程序不会因列表暂空自动解除。
+  // 解除前再只读读取一次实例列表：有提交前没有的实例时，用户须逐个确认它们不是这次点击创建的（knownIds），否则不解除。
+  // 解除后原提交记录存档；拒绝证据（含当时的型号、地区与卡数）保留 30 分钟，期间列表出现相符的新实例会停止自动提交（延迟创建保护）。
+  // 任务改为暂停（已停止的保持停止），由用户决定是否恢复，解除本身不会触发再次点击。
+  async releaseSubmission(t, value = {}) {
+    if (this.stopping) fail('BUSY', '后台正在停止，未解除提交记录', { status: 409 });
+    if(t.config.provider!=='autodl') fail('PROVIDER_REMOVED','旧版演练任务已停用',{status:410});
+    if (this.busy) fail('BUSY', '浏览器正在执行检查，请稍后再操作', { status: 409 });
+    const op = t.operation;
+    if (!op || op.receipt?.instanceId || !['click_started','accepted'].includes(op.stage) || !['reconciling','attention','paused','cancelled'].includes(t.state))
+      fail('STATE', '当前任务没有待核对且未绑定实例的提交记录');
+    if (value.confirmed !== true) fail('CONFIRM', '请先到 AutoDL 核对，并明确确认这次点击没有创建实例');
+    if (typeof value.operationId !== 'string' || value.operationId !== op.id) fail('TASK_CHANGED', '提交记录已变化，请刷新后重新核对', { status: 409 });
+    const knownIds = value.knownIds ?? [];
+    if (!Array.isArray(knownIds) || knownIds.length > 50 || knownIds.some(id => typeof id !== 'string' || !/^[\w-]{1,80}$/.test(id)))
+      fail('CONFIRM', '已核对的实例 ID 无效，请刷新后重新核对');
+    if (this.clock() - clickTime(op) < RECHECK_MIN_AGE) fail('TOO_EARLY', '点击后不足2分钟，平台可能仍在创建实例，请稍后再核对', { status: 409 });
+    this.busy = true;
+    try {
+      const result = await this.adapters[t.config.provider].recheckSubmission(t);
+      if (t.operation !== op) fail('TASK_CHANGED', '核对期间提交记录已变化，请刷新后查看', { status: 409 });
+      const c = t.config, extra = result.extra.map(i => ({ ...i,
+        matchesTask: c.regions.includes(i.region) && matchesGpu(i.gpuModel, c) && i.gpuCount === c.gpuCount && i.id !== c.sourceId }));
+      const unknown = extra.filter(i => !knownIds.includes(i.id));
+      if (unknown.length) {
+        this.store.log(t, 'warn', '解除提交记录前核对：实例列表有 ' + unknown.length + ' 个提交前没有的实例（' + unknown.slice(0, 3).map(i => i.id).join('、')
+          + '），需先确认它们不是这次点击创建的；提交记录保留');
+        return { released: false, extra };
+      }
+      const now = this.clock(), known = extra.map(i => i.id);
+      const identity = { regions: [...c.regions], gpuModel: c.gpuModel, gpuModels: [...gpuModelsOf(c)], gpuCount: c.gpuCount, ...(c.sourceId ? { sourceId: c.sourceId } : {}) };
+      const rejection = { at: now, message: '用户在 AutoDL 核对后确认此次点击未创建实例，提交记录已解除', operationId: op.id,
+        baselineIds: [...new Set([...(op.baselineIds || []), ...known])], hostNumber: op.quote?.host?.number || '', released: true, identity };
+      const message = '用户已在 AutoDL 核对并确认此次点击未创建实例，已解除提交记录（原记录已存档）'
+        + (known.length ? '；用户确认 ' + known.slice(0, 3).join('、') + ' 不是这次点击创建的' : '')
+        + '。30 分钟内实例列表出现相符的新实例时仍会停止自动提交' + (t.state === 'cancelled' ? '；任务保持停止，可新建任务' : '；任务已暂停，恢复后继续监测');
+      // 解除、存档与日志一起落盘；不发送通知（由用户本人操作）。
+      this.store.patch(t, { operation: null, state: t.state === 'cancelled' ? 'cancelled' : 'paused', lastError: null, lastProgress: null, verifySince: null,
+        submitRejections: [...(t.submitRejections || []), rejection].slice(-5),
+        releasedSubmissions: [...(t.releasedSubmissions || []), { ...op, releasedAt: now, knownIds: known }].slice(-5),
+        logs: [...t.logs.slice(-199), { at: now, level: 'warn', message }] });
+      this.#controlRevisions.set(t, (this.#controlRevisions.get(t) || 0) + 1);
+      return { released: true, extra: [] };
+    } finally { this.busy = false; }
+  }
 }

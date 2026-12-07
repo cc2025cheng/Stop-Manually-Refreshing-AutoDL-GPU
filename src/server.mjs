@@ -376,7 +376,7 @@ function initializeApplication({ runtimeDir, adapters: suppliedAdapters, startEn
     try {
       const host = assertLocalRequest(req);
       const url = new URL(req.url,`http://${host}`);
-      if (url.pathname === '/api/health' && req.method === 'GET') return json(res,200,{ok:true,version:'0.5.0'});
+      if (url.pathname === '/api/health' && req.method === 'GET') return json(res,200,{ok:true,version:'0.6.0'});
       if(url.pathname.startsWith('/api/')) {
         if(req.headers['x-local-token'] !== token) fail('TOKEN','本地访问令牌无效，请重新加载页面',{status:403});
         if (req.method === 'GET' && url.pathname === '/api/server/status')
@@ -592,7 +592,7 @@ function initializeApplication({ runtimeDir, adapters: suppliedAdapters, startEn
             return json(res,200,await adapters.autodl[method]());
           } finally {engine.busy=false;}
         }
-        const matched = url.pathname.match(/^\/api\/tasks\/([\w-]+)\/(pause|resume|cancel|attach|verify-data|recheck|confirm-clone-release)$/);
+        const matched = url.pathname.match(/^\/api\/tasks\/([\w-]+)\/(pause|resume|cancel|attach|verify-data|recheck|release-submission|confirm-clone-release)$/);
         if(matched) {
           const task=store.get(matched[1]);
           if(matched[2] === 'attach') await engine.attach(task,data.instanceId);
@@ -600,6 +600,12 @@ function initializeApplication({ runtimeDir, adapters: suppliedAdapters, startEn
             if(data.confirmed !== true) fail('CONFIRM','请确认重新读取实例列表。暂未看到新增实例时会保留提交记录',{status:400});
             requireSession();
             return json(res,200,{task,result:await engine.recheck(task)});
+          }
+          else if(matched[2] === 'release-submission') {
+            // 用户到 AutoDL 核对后明确确认未创建；解除前仍会只读读取一次实例列表。
+            if(data.confirmed !== true) fail('CONFIRM','请先到 AutoDL 核对，并明确确认这次点击没有创建实例',{status:400});
+            requireSession();
+            return json(res,200,{task,result:await engine.releaseSubmission(task,data)});
           }
           else {
             if (matched[2] === 'resume' && !task.operation) {

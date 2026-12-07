@@ -19,7 +19,8 @@ export function submitListHtml({ target = false, running = true, copying = false
 }
 
 export function submitFormHtml(mode, scenario, { target = submitTarget, image = submitImage,
-  regions = [target.region], alternate = '', driver = '550.54.15', hostId = submitHostId, staleHost = null, initialStock = target.gpuCount } = {}) {
+  regions = [target.region], alternate = '', driver = '550.54.15', hostId = submitHostId, staleHost = null, initialStock = target.gpuCount,
+  zoneMenu = false } = {}) {
   const musa = target.region === '摩尔线程专区', inStock = !scenario.startsWith('no-stock');
   const stock = inStock ? initialStock : 0;
   const sameModelRemainder = ['before-missing', 'before-submit-missing', 'guard-table-paged', 'guard-table-partial', 'no-stock-no-count', 'no-stock-reset-count'].includes(scenario);
@@ -31,8 +32,8 @@ export function submitFormHtml(mode, scenario, { target = submitTarget, image = 
     ${regionNames.map((region, index) => `<label role="radio"><input name="region" type="radio" value="${region}"${index ? '' : ' checked'}>${region}</label>`).join('')}
     <label role="radio"><input name="count" type="radio" value="1" checked>1</label>
     ${target.gpuCount === 1 || scenario === 'no-stock-no-count' ? '' : `<label role="radio"><input name="count" type="radio" value="${target.gpuCount}">${target.gpuCount}</label>`}
-    <label class="el-checkbox"><input name="model" type="checkbox" value="RTX 4090" checked>RTX 4090(3/8)</label>
-    ${alternate ? `<label class="el-checkbox"><input name="model" type="checkbox" value="${alternate}">${alternate}(0/8)</label>` : ''}
+    ${zoneMenu ? `<label class="el-checkbox"><input name="model-all" type="checkbox">全部</label>` : `<label class="el-checkbox"><input name="model" type="checkbox" value="RTX 4090" checked>RTX 4090(3/8)</label>
+    ${alternate ? `<label class="el-checkbox"><input name="model" type="checkbox" value="${alternate}">${alternate}(0/8)</label>` : ''}`}
     <label class="el-checkbox"><input name="model" type="checkbox" value="${target.gpuModel}">${target.gpuModel}(${stock}/8)</label>
     <table><tbody>
       <tr><td><label role="radio"><input name="host" type="radio" value="synthetic-other-host">synthetic-other-host</label></td>
@@ -65,6 +66,17 @@ export function submitFormHtml(mode, scenario, { target = submitTarget, image = 
     }
     document.querySelectorAll('input[name=region]').forEach(input => input.onchange = syncStock);
     syncStock();
+    // 专区型号菜单按 AutoDL 创建页的实际规则（其公开前端组件）：“全部”在列出的型号都勾选时显示勾选，
+    // 勾上即全选，取消即清空；切换地区时清空型号选择。专区只有一个型号时“全部”随它联动（Issue #2）。
+    const allModels = document.querySelector('input[name=model-all]');
+    if (allModels) {
+      const modelBoxes = () => [...document.querySelectorAll('input[name=model]')];
+      allModels.onchange = () => modelBoxes().forEach(box => { box.checked = allModels.checked; });
+      modelBoxes().forEach(box => box.addEventListener('change', () => { allModels.checked = modelBoxes().every(other => other.checked); }));
+      document.querySelectorAll('input[name=region]').forEach(input => input.addEventListener('change', () => {
+        modelBoxes().forEach(box => { box.checked = false; }); allModels.checked = false;
+      }));
+    }
     if (scenario === 'no-stock-reset-count') {
       el('stock').textContent = '1 / 8';
       document.querySelector('input[name=count][value="' + target.gpuCount + '"]').onchange = () => {
@@ -116,6 +128,7 @@ export function submitFormHtml(mode, scenario, { target = submitTarget, image = 
       await window.recordSyntheticSubmit({
         href: location.href, image: imageInput?.value ?? null, region: selected('region'), count: Number(selected('count')),
         models: [...document.querySelectorAll('input[name=model]:checked')].map(input => input.value),
+        allModels: document.querySelector('input[name=model-all]')?.checked ?? null,
         host: selected('host'), stock: el('stock')?.textContent.trim(), disk: el('expand').checked ? Number(el('disk').value) : 0,
       });
       if (scenario === 'accept' || scenario === 'accept-late') { location.href = '/console/instance/list'; return; }

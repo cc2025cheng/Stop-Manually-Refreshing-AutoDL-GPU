@@ -52,13 +52,24 @@ export class Store {
     if (replaces && (!this.data.tasks.includes(replaces) || !canReplaceTask(replaces) || !sameTaskResource(replaces, config)))
       fail('TASK_CHANGED', '旧任务状态已变化，请重新检查后再重建', { status: 409 });
     const now = this.clock(), previous = replaces ? { ...replaces } : null;
+    // 用户确认未创建而解除的提交（released）：同一资源的其他任务（例如已停止的旧克隆任务）30 分钟内的这类拒绝证据也沿用，
+    // 换型号或从已停止的任务另建后，延迟创建保护仍按当时的型号、地区与卡数生效。
+    const released = this.data.tasks.filter(o => o !== replaces && sameTaskResource(o, config))
+      .flatMap(o => carryRejections(o, now).filter(r => r.released === true));
+    const seen = new Set(), keyOf = r => r.operationId || r.at + ':' + (r.hostNumber || '');
+    const rejections = [...(replaces ? carryRejections(replaces, now) : []), ...released]
+      .filter(r => !seen.has(keyOf(r)) && seen.add(keyOf(r))).sort((a, b) => a.at - b.at).slice(-5);
+    const inherited = rejections.filter(r => r.released === true).length;
     const task = {
       id: randomUUID(), config, state: 'queued', createdAt: now, updatedAt: now,
       deadlineAt: now + config.timeoutMinutes * 60000, nextCheckAt: now,
-      attempts: 0, errors: 0, logs: [{ at: now, level: 'info', message: '任务已建立，等待首次检查' }], operation: null, result: null,
+      attempts: 0, errors: 0, logs: [{ at: now, level: 'info', message: '任务已建立，等待首次检查' },
+        ...(inherited ? [{ at: now, level: 'warn', message: '沿用 ' + inherited + ' 条同一资源中用户确认未创建的提交记录（点击后 30 分钟内）：期间实例列表出现与当时型号、地区和卡数相符的新实例时停止自动提交，避免多租' }] : [])],
+      operation: null, result: null,
       ...(balanceCheck ? { balanceCheck } : {}), ...(replaces ? { replacesTaskId: replaces.id } : {}),
       // 重建任务沿用旧任务未过期的拒绝证据与暂不选择的主机，延迟创建保护不会因重建而失效。
-      ...(replaces ? { submitRejections: carryRejections(replaces, now), hostCooldowns: activeCooldowns(replaces.hostCooldowns, now) } : {}),
+      ...(replaces || rejections.length ? { submitRejections: rejections } : {}),
+      ...(replaces ? { hostCooldowns: activeCooldowns(replaces.hostCooldowns, now) } : {}),
     };
     if (replaces) Object.assign(replaces, {
       state: 'cancelled', updatedAt: now, replacedBy: task.id,

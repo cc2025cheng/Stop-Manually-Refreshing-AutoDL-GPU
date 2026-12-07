@@ -16,8 +16,10 @@ export function parseGpuStockLabel(text) {
 }
 export function parseHostRow(raw, region, expectedModel = '') {
   const cells = raw.cells || [], text = cells.join('\n');
+  // 第一列单选框的文字就是主机 ID（如 b7329f1e0a）。以 a、b 加数字开头的 ID 会被误认作“B7329…”这类型号，
+  // 使整行出现两个型号而读不出型号；约 8% 的主机因此从未被选中。主机 ID 不能当作型号证据。
   const lines = cells.filter(cell => !/(?:^|\n)\s*CPU[：:]/i.test(cell))
-    .flatMap(cell => cell.split(/\r?\n/).map(line => line.trim()).filter(Boolean));
+    .flatMap(cell => cell.split(/\r?\n/).map(line => line.trim()).filter(Boolean)).filter(line => !raw.id || gpuKey(line) !== gpuKey(raw.id));
   // 自定义型号也必须在页面上有整行精确证据；绝不回填用户要求的型号。
   const expected = modelKeys(expectedModel);
   const gpuModel = uniqueModel(lines.filter(line => knownGpuLine.test(line) || expected.has(gpuKey(line))));

@@ -161,3 +161,125 @@ test('最近被平台拒绝的主机不算命中：第一页只有它合格时�
   const only = await listAdapter({ 北京B区: [[row('a1')], [oldCuda('a2')]] }).adapter.scanHosts('北京B区', { config: config(), skip });
   assert.equal(only.found, undefined); assert.equal(only.exhausted, true);
 });
+
+// 2026-11 真实测试中的三个报错：列表翻页途中被刷新、页数多时达到读取上限、检查中页面被关闭或跳转。
+// start：列表一开始停在第几页（从 0 计）；pages：自定义每页的行。
+function pagedAdapter(pageCount, { resetAt = null, slowReads = 0, pager = true, start = 0, pages = null } = {}) {
+  const adapter = new AutoDLBrowserAdapter('unused-isolated-scan-profile');
+  const view = { index: start, target: start, nextClicks: 0, firstClicks: 0, reads: 0, pending: 0, resets: 0 };
+  const rows = pages || Array.from({ length: pageCount }, (_, p) => [oldCuda('p' + p + 'a'), oldCuda('p' + p + 'b')]);
+  const turnTo = index => { if (slowReads) { view.pending = slowReads; view.target = index; } else view.index = index; };
+  adapter.settle = async () => {}; adapter.checkPage = async () => {}; adapter.goto = async () => {};
+  adapter.selectModel = async () => {}; adapter.radio = async () => {};
+  adapter.page = { url: () => 'https://www.autodl.com/create', isClosed: () => false, locator(selector) {
+    if (selector === 'table tbody tr') return { evaluateAll: async () => {
+      view.reads++;
+      // 慢加载：点击翻页后前几次读取仍是旧页。
+      if (view.pending > 0 && --view.pending === 0) { const old = view.index; view.index = view.target; return rows[old]; }
+      return rows[view.index]; } };
+    if (selector === '.el-pagination .btn-next:visible') return { count: async () => 1, isEnabled: async () => view.index < pageCount - 1,
+      click: async () => {
+        view.nextClicks++;
+        if (resetAt !== null && view.index + 1 === resetAt && !view.resets) { view.resets++; view.index = 0; return; }
+        turnTo(view.index + 1);
+      } };
+    if (selector === '.el-pagination:visible .el-pager li') return { filter: ({ hasText }) => {
+      const matched = Array.from({ length: pageCount }, (_, i) => i).filter(i => hasText.test(String(i + 1)));
+      return { count: async () => pager ? matched.length : 0, click: async () => { view.firstClicks++; turnTo(matched[0]); } }; } };
+    if (selector === '.el-pagination:visible') return { evaluateAll: async fn => pager ? fn([{ querySelectorAll: () =>
+      Array.from({ length: pageCount }, (_, i) => ({ innerText: String(i + 1), getClientRects: () => [1],
+        matches: () => i === view.index })) }]) : fn([]) };
+    if (selector === '.el-table__body-wrapper') return { evaluateAll: async () => false };
+    throw Error('unexpected synthetic locator: ' + selector);
+  } };
+  fakeResourceForm(adapter.page, () => ({ config: config(), region: '北京B区', rows: rows[view.index], countOption: 'selected' }));
+  return { adapter, view };
+}
+test('切换地区或型号后列表仍停在后面的页：先回到第 1 页再往后读，不漏读前面的页', async () => {
+  const { adapter, view } = pagedAdapter(5, { start: 3 });
+  const scan = await adapter.scanHosts('北京B区', { config: config() });
+  assert.equal(view.firstClicks, 1); assert.equal(scan.exhausted, true); assert.equal(scan.pages, 5); assert.equal(view.nextClicks, 4);
+  assert.deepEqual(scan.hosts.map(h => h.id).sort(), ['p0a', 'p0b', 'p1a', 'p1b', 'p2a', 'p2b', 'p3a', 'p3b', 'p4a', 'p4b']);
+  // 合格主机只在第 1 页：回翻后命中。
+  const good = pagedAdapter(4, { start: 2, pages: [[row('good')], [oldCuda('b')], [oldCuda('c')], [oldCuda('d')]] });
+  assert.equal((await good.adapter.scanHosts('北京B区', { config: config() })).found, true); assert.equal(good.view.nextClicks, 0);
+  // 回翻后内容加载慢：等内容变化后再读，不把旧页当成第 1 页，也不连点跳页。
+  const slow = pagedAdapter(5, { start: 3, slowReads: 2 });
+  const late = await slow.adapter.scanHosts('北京B区', { config: config() });
+  assert.equal(late.exhausted, true); assert.equal(late.pages, 5); assert.equal(slow.view.firstClicks, 1); assert.equal(slow.view.nextClicks, 4);
+  // 首页模式读的是真正的第 1 页。
+  const quick = pagedAdapter(5, { start: 3 });
+  const first = await quick.adapter.scanHosts('北京B区', { config: config(), firstPageOnly: true });
+  assert.deepEqual(first.hosts.map(h => h.id), ['p0a', 'p0b']); assert.equal(first.exhausted, false);
+});
+test('已在第 1 页、读不出页码或按候选 ID 找回时不回翻', async () => {
+  const atStart = pagedAdapter(3);
+  await atStart.adapter.scanHosts('北京B区', { config: config() }); assert.equal(atStart.view.firstClicks, 0);
+  const noPager = pagedAdapter(3, { start: 1, pager: false });
+  await noPager.adapter.scanHosts('北京B区', { config: config() }); assert.equal(noPager.view.firstClicks, 0);
+  const target = pagedAdapter(5, { start: 3 });
+  const scan = await target.adapter.scanHosts('北京B区', { config: config(), untilId: 'p3a' });
+  assert.equal(scan.found, true); assert.equal(target.view.firstClicks, 0); assert.equal(target.view.nextClicks, 0);
+});
+// 摩尔线程主机：驱动 2.7.0 对应官方 MUSA 3.1.0。
+const musaRow = (id, { driver = '2.7.0', free = 2 } = {}) => ({ id, cells: ['', id + '机', 'MTT S4000', free + ' / 8',
+  'CPU：合成', '数据盘：50GB\n可扩容：500GB', '驱动：' + driver, '￥1.35 /时'] });
+function musaAdapter(pages, { fails = [] } = {}) {
+  const { adapter, view } = pagedAdapter(pages.length, { pages });
+  adapter.captureResourceForm = async () => ({ synthetic: true });
+  view.tried = [];
+  adapter.selectHost = async host => { view.tried.push(host.id);
+    if (fails.includes(host.id)) throw new AppError('RESOURCE_GONE', '合成：主机已被选走', { retryable: true }); };
+  adapter.verifyMusaImageHost = async () => {};
+  return { adapter, view };
+}
+test('同步 MUSA 镜像：当前页的主机都失效时继续往后页找可核实的主机', async () => {
+  const { adapter, view } = musaAdapter([[musaRow('m1'), musaRow('m2', { driver: '9.9.9' })], [musaRow('m3', { free: 0 })], [musaRow('m4')]], { fails: ['m1'] });
+  const chosen = await adapter.selectMusaImageHost({ gpuModels: ['MTT S4000'], gpuCount: 1 });
+  assert.equal(chosen.host.id, 'm4'); assert.equal(chosen.config.musa, '3.1.0'); assert.deepEqual(view.tried, ['m1', 'm4']);
+  // 所有可核实的主机都失效：报告暂无可选主机，不改用驱动未知或无库存的主机。
+  const none = musaAdapter([[musaRow('m1')], [musaRow('m2', { driver: '9.9.9' })], [musaRow('m3')]], { fails: ['m1', 'm3'] });
+  await assert.rejects(none.adapter.selectMusaImageHost({ gpuModels: ['MTT S4000'], gpuCount: 1 }),
+    error => error.code === 'IMAGE_HOST' && /暂无可选且驱动能核实的主机/.test(error.message));
+  assert.deepEqual(none.view.tried, ['m1', 'm3']);
+});
+test('翻页途中列表回到第 1 页：本轮记为未读完，不报“扫描达到保护上限”，也不停止任务', async () => {
+  const { adapter, view } = pagedAdapter(6, { resetAt: 4 });
+  const scan = await adapter.scanHosts('北京B区', { config: config() });
+  assert.equal(scan.stalled, true); assert.equal(scan.reset, true); assert.equal(scan.exhausted, false);
+  assert.ok(view.nextClicks <= 4, 'clicks ' + view.nextClicks);
+  const again = pagedAdapter(6, { resetAt: 4 });
+  const probe = await again.adapter.probe({ config: config() }, { scope: 'full' });
+  assert.equal(probe.complete, false); assert.match(probe.summary, /回到前面的页.*下轮重新检查/); assert.doesNotMatch(probe.summary, /均已读到末页/);
+});
+test('页数多且每页加载慢：按分页器显示的页数放宽本轮上限，能读到末页', async () => {
+  // 40 页，每页点击后要多读 2 次才显示新内容：约 120 次读取，超过原来固定的 100 次。
+  const { adapter, view } = pagedAdapter(40, { slowReads: 2 });
+  const scan = await adapter.scanHosts('北京B区', { config: config() });
+  assert.equal(scan.exhausted, true); assert.equal(scan.pages, 40); assert.equal(view.nextClicks, 39);
+});
+test('没有分页器页码、列表一直还有下一页：达到上限时本轮记为未读完，不抛错', async () => {
+  const { adapter, view } = pagedAdapter(500, { pager: false });
+  const scan = await adapter.scanHosts('北京B区', { config: config() });
+  assert.equal(scan.stalled, true); assert.equal(scan.limit, true); assert.equal(scan.exhausted, false);
+  assert.ok(view.reads <= 100, 'reads ' + view.reads);
+});
+test('检查中页面被关闭、跳转或超时：转为可自动重试的错误；其他错误原样抛出', async () => {
+  const closed = pagedAdapter(3);
+  closed.adapter.readHosts = async () => { closed.adapter.page = null; return null.locator; };
+  await assert.rejects(closed.adapter.probe({ config: config() }, { scope: 'full' }),
+    error => error.code === 'BROWSER_CLOSED' && error.retryable === true && error.maxRetries === 3 && /本轮未提交/.test(error.message));
+  const navigated = pagedAdapter(3);
+  navigated.adapter.readHosts = async () => { throw Error('locator.evaluateAll: Execution context was destroyed, most likely because of a navigation'); };
+  await assert.rejects(navigated.adapter.probe({ config: config() }, { scope: 'full' }),
+    error => error.code === 'PAGE_NAVIGATED' && error.retryable === true && error.maxRetries === 3);
+  const slow = pagedAdapter(3);
+  slow.adapter.readHosts = async () => { const e = Error('locator.click: Timeout 12000ms exceeded'); e.name = 'TimeoutError'; throw e; };
+  await assert.rejects(slow.adapter.probe({ config: config() }, { scope: 'full' }), error => error.code === 'PAGE_TIMEOUT' && error.retryable === true);
+  const other = pagedAdapter(3);
+  other.adapter.readHosts = async () => { throw TypeError('合成：其他程序错误'); };
+  await assert.rejects(other.adapter.probe({ config: config() }, { scope: 'full' }), error => !(error instanceof AppError) && /其他程序错误/.test(error.message));
+  const prepared = pagedAdapter(3);
+  prepared.adapter.prepareRound = async () => { throw Error('Target page, context or browser has been closed'); };
+  await assert.rejects(prepared.adapter.prepare({ config: config() }, {}, null), error => error.code === 'BROWSER_CLOSED' && error.retryable === true);
+});

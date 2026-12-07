@@ -12,6 +12,17 @@ test('未知驱动CUDA占位保持未知；不伪造默认价格',()=>{
   const host=parseHostRow({id:'synthetic-host',cells:['RTX 4090\n24GB','0 / 8','可扩容：0GB','驱动：- CUDA：99']},'北京B区');
   assert.equal(host.driver,'-');assert.equal(host.maxCuda,'99');assert.equal(host.price,null);
 });
+test('第一列显示的主机 ID 不当作型号：a、b 加数字开头的 ID 也能读出型号', () => {
+  // 真实页面第一列是单选框，文字就是主机 ID；b7329f1e0a 这类 ID 符合“B 加数字”的型号写法。
+  const cells = id => [id, '327机', 'RTX 5090\n32GB', '0 / 8', 'CPU：25核\n内存：90GB', 'Xeon(R) Platinum 8470Q', '数据盘：50GB\n可扩容：220GB', '驱动：580.76.05\nCUDA：13.0', '￥3.08/时\n￥3.24/时'];
+  for (const id of ['b7329f1e0a', 'a5ffffff01', 'cace43bbf8']) {
+    assert.equal(parseHostRow({ id, cells: cells(id) }, '北京B区').gpuModel, 'RTX 5090', id);
+    assert.equal(parseHostRow({ id, cells: cells(id) }, '北京B区', 'RTX 5090').gpuModel, 'RTX 5090', id);
+  }
+  // 同一行真的出现第二个型号时仍读不出，不猜测。
+  const two = cells('cace43bbf8'); two[5] = 'B200';
+  assert.equal(parseHostRow({ id: 'cace43bbf8', cells: two }, '北京B区').gpuModel, '');
+});
 test('实例解析数量、停机、运行和释放倒计时',()=>{
   const i=parseInstanceRow(instanceRow({ 实例: '北京B区 / 999机 synthetic001-abcdef01', 状态: '已关机', 配置: 'RTX 4090 * 1卡', 释放时间: '14天01小时55分后释放' }));
   assert.equal(i.id,'synthetic001-abcdef01');assert.equal(i.gpuCount,1);assert.equal(i.stopped,true);assert.equal(i.running,false);assert.equal(i.releaseDays,14);

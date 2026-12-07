@@ -291,6 +291,31 @@ test('点击后提交按钮消失且有失败提示，保留待核对状态', as
  await assert.rejects(s.submit,e=>e.code==='SUBMIT_UNCLEAR'&&e.notCreated!==true);
  assert.deepEqual(s.view.events,['mark','click']);
 });
+test('平台拒绝后原表单只差页面别处的加载遮罩：等遮罩消失再核实；遮罩不消失、盖住按钮或期间提示处理中时保留记录并写明原因', async () => {
+ // 拒绝已确认（markRejected）之后，接下来 reads 次读取页面时显示加载遮罩。
+ const run=async({reads=3,cover=false,processing=false,settle=2000}={})=>{
+   const s=submission();s.view.afterClick='toast';s.adapter.rejectSettleMs=settle;
+   const read=s.adapter.page.evaluate;let left=0;
+   s.adapter.page.evaluate=async(fn,args)=>{
+     const r=await read(fn,args);
+     if(args?.[0]!=='read'||left<=0)return r;
+     left--;return {...r,processing:processing||r.processing,button:{disabled:false,loading:true,pageMaskOnly:!cover}};
+   };
+   const error=await s.adapter.submit(s.task,s.quote,()=>{s.view.events.push('mark');s.task.operation.stage='click_started';},async()=>{},
+     {markRejected:()=>{left=reads;}}).then(()=>null,e=>e);
+   return {s,error};
+ };
+ const cleared=await run();
+ assert.equal(cleared.error?.code,'SUBMIT_REJECTED');assert.equal(cleared.error.notCreated,true);
+ assert.deepEqual(cleared.s.view.events,['mark','click','list','list']);
+ const stuck=await run({reads:Infinity,settle:200});
+ assert.equal(stuck.error?.code,'SUBMIT_UNCLEAR');assert.equal(stuck.error.noAutoBind,true);assert.notEqual(stuck.error.notCreated,true);
+ assert.match(stuck.error.message,/原表单无法核实（页面仍在加载（遮罩未盖住提交按钮））/);assert.deepEqual(stuck.s.view.events,['mark','click']);
+ const covered=await run({cover:true});
+ assert.equal(covered.error?.code,'SUBMIT_UNCLEAR');assert.match(covered.error.message,/提交按钮仍在加载/);assert.deepEqual(covered.s.view.events,['mark','click']);
+ const busy=await run({processing:true});
+ assert.equal(busy.error?.code,'SUBMIT_UNCLEAR');assert.match(busy.error.message,/页面提示处理中/);assert.deepEqual(busy.s.view.events,['mark','click']);
+});
 test('新实例沿用源实例名称时仍按自己的正式 ID 对账', () => {
   const s = submission();
   s.task.operation = { stage:'accepted', quote:s.quote, baselineIds:['sourceaa-000001'] };

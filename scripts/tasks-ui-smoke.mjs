@@ -264,8 +264,57 @@ try {
   assert.deepEqual(newClone.config.regions, [source.region]);
   assert.equal(newClone.operation, null);
 
+  // Issue #3：克隆提交被平台拒绝（已租满）却被判为结果不明，旧任务已停止仍留着提交记录，挡住换型号另建。
+  // 用户在 AutoDL 核对后，在原任务详情中确认未创建并解除；列表有提交前没有的实例时先逐个列出，由用户确认。
+  const unclearOp = { id: 'synthetic-unclear-op', stage: 'click_started', at: Date.now() - 3 * 60000, clickedAt: Date.now() - 3 * 60000,
+    baselineIds: [source.id], noAutoBind: true, quote: { host: { number: '922机', region: source.region, gpuModel: 'RTX 4090' } } };
+  app.store.patch(newClone, { state: 'cancelled', operation: unclearOp,
+    lastError: '提交结果需要核对：平台提示“该主机已租满，请更换主机重新创建实例”，但原表单无法核实（提交按钮不可用）；保留提交记录，不自动绑定或再次创建' });
+  await page.evaluate(() => refresh());
+  await field('gpuModel').selectOption('RTX 4090D');
+  await field('name').fill('换型号的 4090D 克隆');
+  await cloneStart.click();
+  await dialog.waitFor({ state: 'visible' });
+  assert.match(await page.locator('#conflict-help').textContent(), /解除提交记录/);
+  assert.equal(await page.locator('#replace-task').isHidden(), true);
+  await page.locator('#conflict-view').click();
+  const releaseSubmission = page.locator('#detail-content [data-command="release-submission"]');
+  await releaseSubmission.waitFor({ state: 'visible' });
+  assert.equal(await releaseSubmission.getAttribute('data-operation-id'), unclearOp.id);
+  const answers = [], prompts = [];
+  const onDialog = async confirmation => { prompts.push(confirmation.message()); if (answers.shift()) await confirmation.accept(); else await confirmation.dismiss(); };
+  page.on('dialog', onDialog);
+  autodl.extraInstances = [{ id: 'synthetic-unknown-01', region: source.region, gpuModel: 'RTX 4090', gpuCount: 1 }];
+  // 第一次：列表有提交前没有的实例，而且与任务相符；用户取消，提交记录保留。
+  answers.push(true, false);
+  await releaseSubmission.click();
+  await page.waitForFunction(() => document.querySelector('#toast').textContent.includes('已取消，提交记录保留'));
+  assert.equal(prompts.length, 2); assert.match(prompts[0], /确认解除/);
+  assert.match(prompts[1], /synthetic-unknown-01.*与本任务相符/); assert.match(prompts[1], /请改为绑定实例 ID/);
+  assert.equal(newClone.operation.id, unclearOp.id);
+  // 第二次：用户确认这台不是这次点击创建的，解除；原记录存档。
+  answers.push(true, true);
+  await releaseSubmission.click();
+  await page.waitForFunction(() => document.querySelector('#toast').textContent.includes('已解除提交记录'));
+  page.off('dialog', onDialog);
+  assert.equal(prompts.length, 4);
+  assert.equal(newClone.operation, null); assert.equal(newClone.state, 'cancelled');
+  assert.equal(newClone.releasedSubmissions[0].id, unclearOp.id); assert.deepEqual(newClone.releasedSubmissions[0].knownIds, ['synthetic-unknown-01']);
+  await page.waitForFunction(() => !document.querySelector('#detail-content [data-command="release-submission"]'));
+  await page.locator('#close-dialog').click();
+  const [swapResponse] = await Promise.all([
+    page.waitForResponse(response => new URL(response.url()).pathname === '/api/tasks' && response.request().method() === 'POST', { timeout: 10000 }),
+    cloneStart.click(),
+  ]);
+  const swapResult = await swapResponse.json();
+  assert.equal(swapResponse.status(), 201, swapResult.message);
+  const swapped = app.store.tasks()[0];
+  assert.equal(swapped.config.gpuModel, 'RTX 4090D'); assert.equal(swapped.config.sourceId, source.id); assert.equal(swapped.operation, null);
+  assert.deepEqual(swapped.submitRejections.map(r => r.operationId), [unclearOp.id]);
+  assert.ok(swapped.logs.some(l => /用户确认未创建的提交记录/.test(l.message)));
+
   assert.equal(app.store.data.notifications.length,0);assert.equal(forbiddenCalls,0);assert.deepEqual(blocked,[]);assert.deepEqual(errors,[]);
-   console.log('任务界面回归通过，覆盖点击启动付费任务、启动前校验、字段回车和直接提交表单无授权、显式重建、不明提交重新核对后保留记录并阻止重复创建、确认释放后手动启动同源克隆、旧后台提示、队列和日志的刷新恢复，以及 320～1440px 布局。使用隔离会话和合成任务。');
+   console.log('任务界面回归通过，覆盖点击启动付费任务、启动前校验、字段回车和直接提交表单无授权、显式重建、不明提交重新核对后保留记录并阻止重复创建、确认释放后手动启动同源克隆、确认未创建后解除提交记录并换型号另建同源克隆（列表有新实例时先逐个确认）、旧后台提示、队列和日志的刷新恢复，以及 320～1440px 布局。使用隔离会话和合成任务。');
 } finally {
   await browser?.close();await app?.close();const target=path.resolve(dir);
   assert.equal(path.dirname(target),path.resolve(os.tmpdir()));assert.ok(path.basename(target).startsWith('autodl-tasks-ui-isolated-'));fs.rmSync(target,{recursive:true,force:true});

@@ -361,6 +361,14 @@ test('有限重试的页面错误连续超过次数转人工；成功一轮后�
  assert.ok(f.store.data.notifications.some(n=>n.event==='attention'));assert.equal(f.submissions,0);assert.equal(f.task.operation,null);
  f.engine.control(f.task,'resume');assert.equal(f.task.retryStreak,0);assert.equal(f.task.state,'watching');
 });
+test('检查中专用浏览器页面被关闭或页面跳转：任务继续监测并自动重试，不转人工、不提交',async t=>{
+ const f=fixture(t,{availableAfter:100});let failures=0;const probe=f.adapter.probe.bind(f.adapter);
+ f.adapter.probe=async(...args)=>{if(failures++<2)throw new AppError(failures===1?'BROWSER_CLOSED':'PAGE_NAVIGATED','合成：本轮未提交',{retryable:true,maxRetries:3});return probe(...args);};
+ await f.engine.tick();assert.equal(f.task.state,'watching');assert.match(f.task.lastError,/第 1\/3 次自动重试/);
+ await f.due(100000);assert.equal(f.task.state,'watching');assert.match(f.task.lastError,/第 2\/3 次自动重试/);
+ await f.due(100000);assert.equal(f.task.state,'watching');assert.equal(f.task.retryStreak,0);assert.equal(f.task.lastError,null);
+ assert.equal(f.submissions,0);assert.equal(f.task.operation,null);assert.ok(!f.store.data.notifications.some(n=>n.event==='attention'));
+});
 // 抢卡时序：检查间隔从上一轮开始计时；竞争失败和平台明确拒绝都立即重查，不退避、不停止任务。
 test('检查间隔从上一轮开始计时：一轮超过间隔时下一轮立即开始',async t=>{
  const f=fixture(t,{availableAfter:100,pollSeconds:1}),probe=f.adapter.probe.bind(f.adapter);

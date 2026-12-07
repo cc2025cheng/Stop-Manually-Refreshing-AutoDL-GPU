@@ -135,14 +135,37 @@ test('先勾选目标再取消其他项：“全部”互斥、至少保留一�
   all.click=async()=>{exclusive.page.changes.push(all.name);all.set(!all.checked);if(!exclusive.page.boxes.some(box=>box.checked))all.set(true);};
   await exclusive.selectModel('RTX 4090');
   assert.deepEqual(checkedNames(exclusive),['RTX 4090(1/8)']);assert.deepEqual(exclusive.page.changes,['RTX 4090(1/8)']);
-  const minOne=modelAdapter(['全部','RTX 4090(1/8)'],{'RTX 4090(1/8)':{checked:false}});
+  // 菜单里有多个型号时才要求取消“全部”（只有目标一个型号时见下方 Issue #2 用例）。
+  const minOne=modelAdapter(['全部','RTX 4090(1/8)','RTX 3090(5/8)'],{'RTX 4090(1/8)':{checked:false},'RTX 3090(5/8)':{checked:false}});
   const [only]=minOne.page.boxes;
   only.click=async()=>{minOne.page.changes.push(only.name);only.set(!only.checked);if(!minOne.page.boxes.some(box=>box.checked))only.set(true);};
   await minOne.selectModel('RTX 4090');
   assert.deepEqual(checkedNames(minOne),['RTX 4090(1/8)']);assert.deepEqual(minOne.page.changes,['RTX 4090(1/8)','全部']);
 });
+test('专区只有一个型号且与“全部”联动（Issue #2，A800 专区）：勾上目标即可，不去取消“全部”', async () => {
+  // 合成规则：唯一型号与“全部”联动，勾选或取消任一项，另一项随之相同。
+  const linked=(initial)=>{
+    const adapter=modelAdapter(['全部','A800-80GB(1/8)'],{'全部':{checked:initial},'A800-80GB(1/8)':{checked:initial}});
+    const [all,only]=adapter.page.boxes;
+    for(const [box,other] of [[all,only],[only,all]])box.click=async()=>{adapter.page.changes.push(box.name);box.set(!box.checked);other.set(box.checked);};
+    return adapter;
+  };
+  // 初始都未勾选：只点一次目标，最终“全部”与目标都勾选，视为只保留了目标。
+  const fromEmpty=linked(false);
+  await fromEmpty.selectModel('A800-80GB');
+  assert.deepEqual(fromEmpty.page.changes,['A800-80GB(1/8)']);
+  assert.deepEqual(checkedNames(fromEmpty),['全部','A800-80GB(1/8)']);
+  // 初始已全部勾选：不点击。
+  const fromAll=linked(true);
+  await fromAll.selectModel('A800-80GB');
+  assert.deepEqual(fromAll.page.changes,[]);
+  // 有其他型号时仍须取消“全部”，规则不变。
+  const multi=modelAdapter(['全部','A800-80GB(1/8)','A100(1/8)'],{'A100(1/8)':{checked:false}});
+  await multi.selectModel('A800-80GB');
+  assert.deepEqual(checkedNames(multi),['A800-80GB(1/8)']);
+});
 test('点击后延迟生效时有限等待，不重复点击', async () => {
-  const adapter=modelAdapter(['全部','RTX 4090(1/8)'],{'RTX 4090(1/8)':{checked:false}});
+  const adapter=modelAdapter(['全部','RTX 4090(1/8)','RTX 3090(5/8)'],{'RTX 4090(1/8)':{checked:false},'RTX 3090(5/8)':{checked:false}});
   for(const box of adapter.page.boxes)box.click=async()=>{adapter.page.changes.push(box.name);setTimeout(()=>box.set(!box.checked),120);};
   await adapter.selectModel('RTX 4090');
   assert.deepEqual(checkedNames(adapter),['RTX 4090(1/8)']);assert.deepEqual(adapter.page.changes,['RTX 4090(1/8)','全部']);

@@ -21,14 +21,19 @@ function fixtureMain(cfg) {
       if (names.filter(n => n !== ALL).every(n => selected.has(n))) selected.add(ALL);
       return selected;
     },
+    // 与 checkAll 相同的全选规则，但“全部”没有半选样式（AutoDL 创建页的 GPU 型号筛选）。
+    autodl: (...args) => policies.checkAll(...args),
   };
   const text = option => option.stock ? option.name + '(' + option.stock + ')' : option.name;
   function render(group) {
     let box = document.getElementById('group-' + group.id);
     if (!box) { box = document.createElement('div'); box.id = 'group-' + group.id; box.className = 'el-checkbox-group'; root.append(box); }
-    if (group.policy === 'checkAll') {
+    if (group.policy === 'checkAll' || group.policy === 'autodl') {
       const models = group.options.filter(option => option.name !== ALL), selected = models.filter(option => option.checked).length;
-      for (const option of group.options) if (option.name === ALL) { option.checked = selected === models.length; option.indeterminate = selected > 0 && selected < models.length; }
+      for (const option of group.options) if (option.name === ALL) {
+        option.checked = models.length > 0 && selected === models.length;
+        option.indeterminate = group.policy === 'checkAll' && selected > 0 && selected < models.length;
+      }
     }
     box.replaceChildren(...group.options.map(option => {
       const label = document.createElement('label'), wrap = document.createElement('span');
@@ -89,6 +94,16 @@ const onlyTarget = state => state.groups.gpu.every(option => option.model === (o
 const selectTarget = adapter => adapter.selectModel('RTX 4090');
 const toggle = (name, checked) => (adapter, page) => adapter.checkbox(page.locator('label.el-checkbox').filter({ hasText: new RegExp('^\\s*' + name + '\\s*$') }), checked, name);
 const single = (group, value) => state => state.groups[group].every(option => option.model === value && option.native === value);
+// 按 AutoDL 创建页 GPU 型号筛选的实际规则（2026-12-03 读取其公开前端组件）：“全部”只在列出的型号都勾选时显示勾选，
+// 勾上“全部”即全选，取消即清空，没有半选。专区只有一个型号时，“全部”随这个型号一起勾上或取消（Issue #2）。
+const zoneGroup = (models, checked = []) => ({ id: 'gpu', policy: 'autodl',
+  options: [{ name: ALL }, ...models.map(([name, stock]) => ({ name, stock }))].map(option => ({ ...option, checked: checked.includes(option.name) })) });
+// 最终只勾目标型号；菜单只有这一个型号时“全部”跟着勾上。
+const zoneTarget = model => state => {
+  const models = state.groups.gpu.filter(option => option.name !== ALL), all = state.groups.gpu.find(option => option.name === ALL);
+  return models.every(option => option.model === (option.name === model) && option.native === option.model)
+    && all.model === (models.length === 1) && state.groups.expand.every(option => option.model === false);
+};
 // expect 描述修复后的预期；旧实现的实际表现由同一组场景另行记录。
 export const CHECKBOX_SCENARIOS = [
   { id: 'static-baseline', title: '静态页面：全部+其他型号已选', groups: [modelGroup({}, [ALL, 'RTX 4090D']), expandGroup()], run: selectTarget, correct: onlyTarget, expect: { outcome: 'pass' } },
@@ -98,6 +113,14 @@ export const CHECKBOX_SCENARIOS = [
   { id: 'exclusive-all', title: '“全部”与具体型号互斥且不能全不选', groups: [modelGroup({ policy: 'exclusiveAll' }), expandGroup()], run: selectTarget, correct: onlyTarget, expect: { outcome: 'pass' } },
   { id: 'min-one', title: '至少保留一个选项（撤销清空）', groups: [modelGroup({ policy: 'minOne' }), expandGroup()], run: selectTarget, correct: onlyTarget, expect: { outcome: 'pass' } },
   { id: 'check-all', title: '“全部”为全选开关，初始全选', groups: [modelGroup({ policy: 'checkAll' }, [ALL, 'RTX 4090', 'RTX 4090D', 'RTX 3090']), expandGroup()], run: selectTarget, correct: onlyTarget, expect: { outcome: 'pass' } },
+  { id: 'zone-single', title: '专区只有一个型号（A800 专区），“全部”随型号联动', groups: [zoneGroup([['A800-80GB', '1/8']]), expandGroup()],
+    run: adapter => adapter.selectModel('A800-80GB'), correct: zoneTarget('A800-80GB'), expect: { outcome: 'pass', maxActions: 1 } },
+  { id: 'zone-single-checked', title: '专区唯一型号与“全部”已勾选：不点击', groups: [zoneGroup([['A800-80GB', '1/8']], [ALL, 'A800-80GB']), expandGroup()],
+    run: adapter => adapter.selectModel('A800-80GB'), correct: zoneTarget('A800-80GB'), expect: { outcome: 'pass', maxActions: 0 } },
+  { id: 'zone-single-musa', title: '摩尔线程专区只有一个型号（同步 MUSA 镜像也要先选型号）', groups: [zoneGroup([['MTT S4000', '2/8']]), expandGroup()],
+    run: adapter => adapter.selectModel('MTT S4000'), correct: zoneTarget('MTT S4000'), expect: { outcome: 'pass', maxActions: 1 } },
+  { id: 'zone-multi', title: '普通地区按 AutoDL 规则：初始全选，“全部”无半选', groups: [zoneGroup([['RTX 4090', '1/8'], ['RTX 4090D', '3/8'], ['RTX 3090', '5/8']], [ALL, 'RTX 4090', 'RTX 4090D', 'RTX 3090']), expandGroup()],
+    run: selectTarget, correct: zoneTarget('RTX 4090'), expect: { outcome: 'pass' } },
   { id: 'late-reset', title: '首次操作250ms后筛选被异步重置一次', groups: [modelGroup({ resetAfter: 250 }), expandGroup()], run: selectTarget, correct: onlyTarget, expect: { outcome: 'pass' } },
   { id: 'fight', title: '每次变化60ms后都被页面撤销', groups: [modelGroup({ revertAfter: 60 }), expandGroup()], run: selectTarget, correct: onlyTarget, expect: { outcome: 'fail', code: ['MODEL_FILTER', 'CHECKBOX_STATE'] } },
   { id: 'disabled-target', title: '目标型号选项禁用', groups: [modelGroup({}, [ALL], { 'RTX 4090': { disabled: true, stock: '0/8' } }), expandGroup()], run: selectTarget, correct: onlyTarget, expect: { outcome: 'fail', code: 'OPTION_DISABLED', maxActions: 0 } },

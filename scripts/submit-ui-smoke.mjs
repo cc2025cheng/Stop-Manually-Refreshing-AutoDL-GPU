@@ -112,9 +112,9 @@ async function startSyntheticTask(context, base, label, mode, copyDataDisk, { ta
 
 async function verifySubmitFlow(browser, runtime, mode, scenario, { copyDataDisk = mode === 'clone',
   target = submitTarget, alternate = '', regions = [target.region], image = submitImage, driver, recoverTo = null,
-  initialStock = target.gpuCount, remainingStock } = {}) {
+  initialStock = target.gpuCount, remainingStock, zoneMenu = false } = {}) {
   const stockCase = remainingStock == null ? '' : `/${initialStock}→${remainingStock} 要 ${target.gpuCount}`;
-  const label = `${mode}/${scenario}/${target.region}/${copyDataDisk ? 'with-data' : 'system-only'}${stockCase}`;
+  const label = `${mode}/${scenario}/${target.region}/${copyDataDisk ? 'with-data' : 'system-only'}${stockCase}${zoneMenu ? '/专区型号菜单' : ''}`;
   const musa = target.region === '摩尔线程专区', models = alternate ? [alternate, target.gpuModel] : [target.gpuModel];
   const replacement = recoverTo && { ...target, hostNumber: '924机', ...recoverTo };
   const catalogRegions = regions.map(region => ({ region, models: [
@@ -166,7 +166,7 @@ async function verifySubmitFlow(browser, runtime, mode, scenario, { copyDataDisk
           const formScenario = !mainForm ? 'accept' : formLoads === 1 ? firstForm : stockRestored ? 'accept' : emptyForm;
           const active = (mainForm && stockRestored && replacement) || target;
           return html(submitFormHtml(mode, formScenario, { target: active, regions, alternate: models.find(model => model !== active.gpuModel),
-            image, driver: imageSync && musa ? '2.7.0' : driver, initialStock: active === replacement ? replacement.gpuCount : initialStock,
+            image, driver: imageSync && musa ? '2.7.0' : driver, initialStock: active === replacement ? replacement.gpuCount : initialStock, zoneMenu,
             ...(active === replacement ? { hostId: nextSubmitHostId,
               staleHost: replacement.region === target.region && replacement.gpuModel === target.gpuModel ? target : null } : {}) }));
         }
@@ -578,6 +578,8 @@ async function verifySubmitFlow(browser, runtime, mode, scenario, { copyDataDisk
         [expected.region, expected.gpuModel, expected.gpuCount, expected.hostNumber], label);
       assert.deepEqual([form.region, form.models, form.count, form.host],
         [expected.region, [expected.gpuModel], expected.gpuCount, expected === replacement ? nextSubmitHostId : submitHostId], label);
+      // 专区只有一个型号时，点击当刻“全部”随唯一型号保持勾选（页面的正常状态，Issue #2）；其他页面没有“全部”。
+      assert.equal(form.allModels, zoneMenu ? true : null, label);
       if (scenario === 'accept-stock') assert.equal(form.stock, remainingStock + ' / 8', label);
       if (mode === 'create') assert.equal(form.image, image.join(' / '), label);
       else {
@@ -687,6 +689,51 @@ try {
   assert.equal(outcomes.network.kind, 'unknown');
   assert.equal(outcomes['network-overlap'].kind, 'unknown');
 
+  // Issue #3：“已租满”之后页面别处出现加载遮罩（未盖住提交按钮）时等它消失，再两次读实例列表；盖住按钮或全屏遮罩不等待。
+  {
+    await main.goto('https://www.autodl.com/create?mode=notify');
+    const form = await adapter.captureResourceForm();
+    const attemptId = await adapter.markClickSignals();
+    const button = await main.locator('#submit').elementHandle();
+    await adapter.bindClickSignals(form, attemptId, button);
+    await button.click();
+    const saved = { rejectRecheckMs: adapter.rejectRecheckMs, rejectSettleMs: adapter.rejectSettleMs };
+    try {
+      const outcome = await adapter.clickOutcome(form, attemptId);
+      assert.deepEqual(outcome, { kind: 'rejected', message: '该主机已租满，请更换主机重新创建实例' });
+      // Element 加载遮罩只有转圈图标、没有文字，不会被当成新提示。
+      const mask = (style, className = 'el-loading-mask') => main.evaluate(([style, className]) => {
+        document.getElementById('synthetic-mask')?.remove();
+        const node = document.createElement('div'); node.id = 'synthetic-mask'; node.className = className; node.style.cssText = style;
+        node.innerHTML = '<div class="el-loading-spinner"><svg viewBox="0 0 50 50" width="20" height="20"><circle cx="25" cy="25" r="20" fill="none"></circle></svg></div>';
+        document.body.append(node);
+      }, [style, className]);
+      const blockers = async () => adapter.rejectionBlockers(form, attemptId, await adapter.clickSignals(main));
+      const aside = 'position:fixed;left:0;top:400px;width:300px;height:100px';
+      await mask(aside);
+      assert.deepEqual(await blockers(), ['页面仍在加载（遮罩未盖住提交按钮）']);
+      await mask('position:fixed;left:0;top:0;width:100%;height:100%');
+      assert.deepEqual(await blockers(), ['提交按钮仍在加载']);
+      await mask('position:fixed;left:0;top:400px;width:20px;height:20px', 'el-loading-mask is-fullscreen');
+      assert.deepEqual(await blockers(), ['提交按钮仍在加载']);
+      Object.assign(adapter, { rejectRecheckMs: 100, rejectSettleMs: 5000 });
+      const task = { config: { gpuModel: 'RTX 4090', gpuModels: ['RTX 4090'] } };
+      const quote = { baselineIds: ['synthetic01-abc123', 'synthetic02-abc123', 'synthetic03-abc123'] };
+      await mask(aside);
+      await main.evaluate(() => setTimeout(() => document.getElementById('synthetic-mask')?.remove(), 600));
+      await assert.rejects(adapter.confirmNotCreated(task, quote, outcome.message, { form, attemptId }), error => error.code === 'SUBMIT_REJECTED' && error.notCreated === true);
+      // 遮罩一直不消失：等满上限后保留提交记录，诊断写明原因。
+      adapter.rejectSettleMs = 600;
+      await mask(aside);
+      await assert.rejects(adapter.confirmNotCreated(task, quote, outcome.message, { form, attemptId }),
+        error => error.code === 'SUBMIT_UNCLEAR' && error.noAutoBind === true && /页面仍在加载/.test(error.message));
+      assert.equal(context.pages().length, 1);
+    } finally {
+      Object.assign(adapter, saved);
+      await adapter.clearClickSignals(main); await button.dispose();
+    }
+  }
+
   // 找不到“创建并开机”时列出页面上的按钮文字。
   await main.goto('https://www.autodl.com/create?mode=nobutton');
   await assert.rejects(adapter.submitButton(), error => error.code === 'SUBMIT_DOM' && error.message.includes('立即创建'));
@@ -719,6 +766,10 @@ try {
     ['create', 'accept', { target: { ...submitTarget, region: 'A800专区', gpuModel: 'A800 80GB' } }],
     ['create', 'accept', { ...musaOptions, driver: '2.7.0' }],
     ['create', 'incompatible-musa', { ...musaOptions, driver: '5.2.0-server' }],
+    // 专区只有一个型号、“全部”随它联动（AutoDL 实际规则，Issue #2）：A800 专区新建；摩尔线程专区同步 MUSA 镜像并新建，驱动不符时不点击。
+    ['create', 'accept', { target: { ...submitTarget, region: 'A800专区', gpuModel: 'A800-80GB' }, zoneMenu: true }],
+    ['create', 'accept', { ...musaOptions, driver: '2.7.0', zoneMenu: true }],
+    ['create', 'incompatible-musa', { ...musaOptions, driver: '5.2.0-server', zoneMenu: true }],
   ];
   const requested = new Set(process.argv.slice(2));
   let checkedFlows = 0;

@@ -27,6 +27,28 @@ const knownStock = host => Number.isSafeInteger(host.available) && host.availabl
   && (host.total == null || host.available <= host.total);
 const FORM_QUOTE_MAX_AGE = 60000;
 const CLONE_SOURCE_MAX_AGE = 15000;
+// 资源列表单轮扫描的读取次数：默认 100；分页器显示的页数较多时按每页约 4 次放宽，最多 600。
+const SCAN_TURNS = 100, SCAN_TURNS_MAX = 600;
+// 分页器按钮文字 → 当前页与可见的最大页码。当前页不唯一或不是数字时不给出页码。
+function pagerFromNumbers(items) {
+  if (!Array.isArray(items)) return null;
+  const numbers = items.filter(item => /^\d+$/.test(item.text)).map(item => ({ ...item, n: Number(item.text) }));
+  const active = numbers.filter(item => item.active);
+  return { page: active.length === 1 ? active[0].n : null, last: numbers.length ? Math.max(...numbers.map(item => item.n)) : null };
+}
+// 扫描与准备阶段（尚未落盘提交意图）的浏览器临时故障：本轮不提交，任务按有限次数自动重试，不需要重建任务。
+const BROWSER_RETRY = { retryable: true, maxRetries: 3 };
+function browserFault(error, page) {
+  if (error instanceof AppError) return error;
+  const message = String(error?.message || '');
+  if (!page || (typeof page.isClosed === 'function' && page.isClosed()) || /Target (?:page, context or browser|closed)|has been closed|Browser has been closed/i.test(message))
+    return new AppError('BROWSER_CLOSED', '专用浏览器的 AutoDL 页面在检查中被关闭，本轮未提交；下一轮会重新打开页面继续监测', BROWSER_RETRY);
+  if (isNavigating(error))
+    return new AppError('PAGE_NAVIGATED', 'AutoDL 页面在读取时跳转或刷新，本轮未提交；下一轮重新打开页面继续监测', BROWSER_RETRY);
+  if (error?.name === 'TimeoutError')
+    return new AppError('PAGE_TIMEOUT', 'AutoDL 页面操作超时，本轮未提交；下一轮重新检查', BROWSER_RETRY);
+  return error;
+}
 function remainingAge(at, maxAge, now) {
   return Number.isFinite(at) && at <= now ? Math.max(0, at + maxAge - now) : 0;
 }
@@ -62,6 +84,9 @@ const forModel = (config, gpuModel) => ({ ...config, gpuModel, gpuModels: [gpuMo
 // 迟到实例可能是此前尝试的其他型号；本次提交则必须在选中的精确型号和地区对账。
 const matchesTaskIdentity = (instance, c) => !!instance?.id && c.regions.includes(instance.region)
   && matchesGpu(instance.gpuModel, c) && instance.gpuCount === c.gpuCount && instance.id !== c.sourceId;
+// 用户确认未创建而解除的提交，拒绝记录带有当时任务的型号、地区与卡数；换型号重建后仍按当时的身份识别迟到实例。
+const rejectionIdentity = r => r?.identity && Array.isArray(r.identity.regions) && Number.isInteger(r.identity.gpuCount) ? r.identity : null;
+const matchesRejection = (instance, c, r) => matchesTaskIdentity(instance, c) || (!!rejectionIdentity(r) && matchesTaskIdentity(instance, rejectionIdentity(r)));
 function submittedIdentity(t) {
   const host = t.operation?.quote?.host, models = gpuModelsOf(t.config);
   if (models.length > 1 && (!host?.gpuModel || !host.region)) return null;
@@ -108,6 +133,8 @@ const STRONG_FAILURE_TEXT = new RegExp(/已租满|租满|库存已满|主机已�
 // 这类问题换主机也解决不了，识别后停止任务并说明，不反复点击。
 const SUBMIT_PROGRESS = /(?:正在|等待).{0,15}(?:处理|创建|提交|开机|克隆|(?:拷贝|复制)数据盘)|(?:处理|创建|提交|开机|克隆)中|(?:已|正在)排队|已(?:受理|提交|创建|克隆)|(?:创建|克隆)成功/;
 const ARCH_DIALOG = /架构的\s*GPU[\s\S]{0,60}需使用\s*CUDA\s*\d/;
+// 平台拒绝后原表单只差这一项时（加载遮罩没有盖住提交按钮），可等遮罩消失后按同样条件重新核实。
+const PAGE_LOADING = '页面仍在加载（遮罩未盖住提交按钮）';
 // 提交前装好本次观察器；实际按钮点击事件到达时才记提示基线，避免把最终核验期间出现的提示算作点击结果。
 // 不依赖某一种提示组件：任何新出现的浮层、表单校验错误或气泡确认框都会被读到并写入诊断。只读页面，不点击任何弹窗按钮。
 function clickSignals([mode, pattern, strongPattern, progressPattern, uncertainPattern, archPattern, attemptId, pinnedButton, url, documentAt]) {
@@ -124,9 +151,16 @@ function clickSignals([mode, pattern, strongPattern, progressPattern, uncertainP
   const errorSelector = '.el-form-item__error', noticeSelector = [alertSelector, dialogSelector, errorSelector].join(', ');
   const submitButtons = () => nodes('button, [role="button"], input[type="submit"]')
     .filter(el => clean(el.getAttribute('aria-label') || (el.matches('input') ? el.value : el.innerText)) === '创建并开机');
-  const buttonState = button => ({ disabled: button.matches(':disabled, .is-disabled') || !!button.closest('[aria-disabled="true"]'),
-    loading: button.getAttribute('aria-busy') === 'true' || button.classList.contains('is-loading')
-      || !!button.querySelector('.el-icon-loading, .is-loading') || nodes('.el-loading-mask, [aria-busy="true"]').length > 0 });
+  // pageMaskOnly：按钮本身没有加载标记，加载遮罩都在页面别处，既不在按钮上、不包含按钮，也没有盖住按钮（例如只盖住主机列表）。全屏遮罩一律算盖住。
+  const covers = (el, button) => { if (el.classList.contains('is-fullscreen')) return true;
+    const a = el.getBoundingClientRect(), b = button.getBoundingClientRect();
+    return a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom; };
+  const buttonState = button => {
+    const own = button.getAttribute('aria-busy') === 'true' || button.classList.contains('is-loading') || !!button.querySelector('.el-icon-loading, .is-loading');
+    const masks = nodes('.el-loading-mask, [aria-busy="true"]');
+    return { disabled: button.matches(':disabled, .is-disabled') || !!button.closest('[aria-disabled="true"]'), loading: own || masks.length > 0,
+      pageMaskOnly: !own && masks.length > 0 && masks.every(el => !button.contains(el) && !el.contains(button) && !covers(el, button)) };
+  };
   const conclusive = message => !progress.test(message) && !uncertain.test(message);
   const failed = message => failure.test(message) && conclusive(message);
   const rejectsForm = message => failed(message) || /^请选择主机[。！!\s]*$/.test(message);
@@ -222,13 +256,15 @@ const modelMenuHelp = mode => mode === 'clone'
 function scanSummary({ config, hosts, regions, found, firstPageOnly, timing }) {
   const models = gpuModelsOf(config), multi = models.length > 1;
   const shown = regions.length > 8 ? [...regions.slice(0, 7), regions.at(-1)] : regions;
-  const where = shown.map(r => r.region + (multi && r.model ? ' / ' + r.model : '') + (r.incompatible ? '（与源环境 CUDA 不兼容，已跳过）' : r.missing ? '（没有此型号，已跳过）' : r.unverifiedCount ? '（卡数选项不可用，库存未核实）' : r.unavailable ? '（' + r.unavailable + '当前不可选，已跳过）' : r.found ? '（读到第 ' + r.pages + ' 页命中）' : r.stalled ? '（翻页停滞，已读 ' + r.pages + ' 页）'
+  const where = shown.map(r => r.region + (multi && r.model ? ' / ' + r.model : '') + (r.incompatible ? '（与源环境 CUDA 不兼容，已跳过）' : r.missing ? '（没有此型号，已跳过）' : r.unverifiedCount ? '（卡数选项不可用，库存未核实）' : r.unavailable ? '（' + r.unavailable + '当前不可选，已跳过）' : r.found ? '（读到第 ' + r.pages + ' 页命中）' : r.reset ? '（翻页途中列表回到前页，已读 ' + r.pages + ' 页）' : r.limit ? '（读到 ' + r.pages + ' 页仍未到末页）' : r.stalled ? '（翻页停滞，已读 ' + r.pages + ' 页）'
     : r.exhausted ? '（' + r.pages + ' 页，已到末页）' : '（仅读第 1 页）')).join('、');
   const s = ms => (ms / 1000).toFixed(1);
   const head = (firstPageOnly ? '首页快速检查' : '完整翻页检查') + '：' + models.join(' / ') + ' × ' + config.gpuCount + '，' + where + (regions.length > shown.length ? ' 等 ' + regions.length + ' 个组合' : '')
     + '，共读取 ' + hosts.length + ' 台主机，用时 ' + s(timing.totalMs) + ' 秒（打开页面 ' + s(timing.openMs) + '、筛选 ' + s(timing.filterMs) + '、读列表 ' + s(timing.scanMs) + '）';
   if (found) return head + '；找到合格候选，停止扫描并立即核验配置报价';
   if (regions.length && regions.every(r => r.unavailable || r.missing)) return head + '；所选地区的地区、型号或卡数选项当前都不可选，下一轮继续检查';
+  if (regions.some(r => r.reset)) return head + '；翻页途中列表回到前面的页（页面自动刷新），本轮未读完列表，下轮重新检查';
+  if (regions.some(r => r.limit)) return head + '；列表页数较多，本轮达到读取上限仍未到末页，下轮重新检查';
   if (regions.some(r => r.stalled)) return head + '；翻页后内容没有变化，本轮未读完列表，下轮重新检查';
   if (regions.every(r => r.exhausted)) return head + '；所选地区列表均已读到末页，未找到符合条件的主机';
   return head + '；已读页面未找到符合条件的主机，后续页面' + (config.fullScanSeconds ? '约每 ' + config.fullScanSeconds + ' 秒' : '定期') + '完整翻页检查一次';
@@ -243,9 +279,20 @@ function modelOptions(rows, model) {
     return [{ ...row, kind: 'model', model: name, target, available: stock?.available ?? null }];
   });
 }
-// 最终集合：恰好一个目标型号且确认勾选，“全部”及其他型号全部确认未勾选；状态未知不算通过。
-const exactModelFilter = options => options.filter(option => option.target).length === 1
-  && options.every(option => option.checked === (option.target === true));
+// 菜单里只有一个型号且就是目标时（如 A800 专区只有 A800-80GB），页面会把“全部”和这个型号联动勾选/取消，
+// 勾着“全部”与只勾目标的筛选结果相同，不必（也无法）取消“全部”。有其他型号时“全部”仍须取消。
+const onlyTargetModel = options => {
+  const models = options.filter(option => option.kind === 'model');
+  return models.length === 1 && models[0].target === true;
+};
+// 最终集合：恰好一个目标型号且确认勾选，其他型号全部确认未勾选；“全部”确认未勾选，或菜单只有目标型号时确认勾选也可；状态未知不算通过。
+const exactModelFilter = options => {
+  if (options.filter(option => option.target).length !== 1) return false;
+  const single = onlyTargetModel(options);
+  return options.every(option => option.target ? option.checked === true
+    : option.kind === 'all' && single ? option.checked === true || option.checked === false
+    : option.checked === false);
+};
 function describeModelFilter(options) {
   const list = filter => options.filter(filter).map(option => '“' + option.name + '”');
   const checked = list(option => option.checked === true), unknown = list(option => option.checked === null);
@@ -263,6 +310,8 @@ export class AutoDLBrowserAdapter {
     this.previouslyReady = false; this.sessionListWaitMs = 5000; this.checkboxTimeoutMs = 5000;
     // 点击“创建并开机”后的观察时长；按钮仍在加载时最多等到 clickLoadingMs。测试中可缩短。
     this.clickOutcomeMs = 15000; this.clickLoadingMs = 65000; this.clickPollMs = 100; this.rejectGraceMs = 1500; this.rejectRecheckMs = 4000;
+    // 平台拒绝后核对期间，原表单只差加载遮罩（未盖住提交按钮）时最多再等的总时长。
+    this.rejectSettleMs = 10000;
     // 镜像菜单标签页：保留时长、复用时等待展开标记的上限；imageReuse=false 表示本次运行不再复用。
     this.imageTab = null; this.imageTabTimer = null; this.imageTabTtlMs = 120000; this.imageExpandMs = 5000;
     this.catalogTab = null; this.priceTab = null;
@@ -787,7 +836,9 @@ export class AutoDLBrowserAdapter {
         options = await this.modelFilter(model);
         const target = options.find(option => option.target);
         const next = !target ? null : target.checked !== true ? [target, true]
-          : (() => { const extra = options.find(option => !option.target && option.checked !== false); return extra ? [extra, false] : null; })();
+          : (() => { const single = onlyTargetModel(options);
+            const extra = options.find(option => !option.target && option.checked !== false && !(single && option.kind === 'all' && option.checked === true));
+            return extra ? [extra, false] : null; })();
         const key = next && (next[0].kind === 'all' ? 'all' : next[0].model);
         if (!next || acted.has(key)) break;
         acted.add(key);
@@ -817,19 +868,42 @@ export class AutoDLBrowserAdapter {
       elements.some(el => el.scrollTop + el.clientHeight < el.scrollHeight - 1));
     return scrollable ? 'scroll' : null;
   }
+  // 分页器的当前页码与可见的最大页码；没有唯一的分页器或读不出页码时返回 null，不据此判断。
+  async pagerState() {
+    try {
+      return pagerFromNumbers(await this.page.locator('.el-pagination:visible').evaluateAll(pagers => pagers.length !== 1 ? null
+        : [...pagers[0].querySelectorAll('.el-pager li, .el-pager .number')].filter(el => el.getClientRects().length > 0)
+          .map(el => ({ text: el.innerText.trim(), active: el.matches('.active, .is-active, [aria-current="page"]') }))));
+    } catch { return null; }
+  }
   // firstPageOnly 只读当前第一页/首屏；untilId 用于提交前精确找回候选，始终可翻页。
   // skip：暂时不选的主机（最近被平台拒绝），不算命中，继续往后找。
-  // 返回 exhausted 表示确实读到列表末尾；stalled 表示翻页后内容始终不变，不能当作已遍历。
-  async scanHosts(region, { config = null, source = null, untilId = null, firstPageOnly = false, skip = () => false } = {}) {
-    const hosts = new Map(); let previous = null, stable = 0, pages = 0, waiting = 0;
-    for (let turn = 0; turn < 100; turn++) {
+  // 返回 exhausted 表示确实读到列表末尾；stalled 表示本轮没有读完（翻页后内容不变、翻页途中列表回到前页，
+  // 或超过本轮翻页上限），不能当作已遍历，下一轮重新检查。
+  // model：解析型号用的精确名称（未知系列如摩尔线程需要）；accept：自定义“合格主机”判断，默认按任务配置。
+  async scanHosts(region, { config = null, source = null, untilId = null, firstPageOnly = false, skip = () => false, model = '', accept = null } = {}) {
+    const hosts = new Map(); let previous = null, stable = 0, pages = 0, waiting = 0, furthest = 0, limit = SCAN_TURNS, rewound = false;
+    const eligible = accept || (h => !!config && !candidateReasons(h, config, source).length);
+    const expected = config?.gpuModel || model;
+    for (let turn = 0; turn < limit; turn++) {
       await this.settle();
-      const current = await this.readHosts(region, config?.gpuModel); current.forEach(h => hosts.set(h.id, h));
+      // 切换地区或型号后，列表若仍停在后面的页：先回到第 1 页，避免从中间读起而漏掉前面的页。
+      // 回翻后与点下一页一样等内容变化再读。按候选 ID 找回时不回翻：候选通常就在当前页，回翻会推迟提交。
+      if (turn === 0 && !rewound && !untilId) {
+        rewound = true;
+        const start = await this.pagerState();
+        const first = start?.page > 1 ? this.page.locator('.el-pagination:visible .el-pager li').filter({ hasText: /^\s*1\s*$/ }) : null;
+        if (first && await first.count() === 1) {
+          previous = (await this.readHosts(region, expected)).map(h => h.id).join('|');
+          await first.click(); waiting = 1; turn = -1; continue;
+        }
+      }
+      const current = await this.readHosts(region, expected); current.forEach(h => hosts.set(h.id, h));
       const signature = current.map(h => h.id).join('|'), changed = signature !== previous;
       if (changed) pages++;
       stable = changed ? 0 : stable + 1; previous = signature;
       const result = extra => ({ hosts: [...hosts.values()], pages, exhausted: false, stalled: false, ...extra });
-      const found = untilId ? hosts.has(untilId) : !!config && current.some(h => !skip(h) && !candidateReasons(h, config, source).length);
+      const found = untilId ? hosts.has(untilId) : current.some(h => !skip(h) && eligible(h));
       if (found) return result({ found: true });
       // 点击下一页后内容还没变化：继续等待加载，不再次点击，以免跳过一页。
       if (waiting) {
@@ -837,6 +911,14 @@ export class AutoDLBrowserAdapter {
         else if (waiting++ < 3) continue;
         else return result({ stalled: true });
       }
+      const pager = await this.pagerState();
+      if (pager?.page) {
+        // 翻页途中列表回到了前面的页（页面自动刷新或筛选被重置）：本轮没读完，不再往回翻，下一轮重新检查。
+        if (pager.page < furthest) return result({ stalled: true, reset: true });
+        furthest = Math.max(furthest, pager.page);
+      }
+      // 页数较多时按分页器显示的页数放宽本轮上限（每页最多约 4 次读取），仍有总上限。
+      if (pager?.last) limit = Math.max(limit, Math.min(SCAN_TURNS_MAX, pager.last * 4 + 20));
       const more = await this.moreHosts();
       if (firstPageOnly && !untilId && (more || stable >= 1)) return result({ exhausted: !more });
       if (more === 'page') { await this.page.locator('.el-pagination .btn-next:visible').click(); waiting = 1; continue; }
@@ -849,10 +931,18 @@ export class AutoDLBrowserAdapter {
       // 列表末尾再读一次确认稳定，避免把仍在加载的空表当作遍历完成。
       if (stable >= 1) return result({ exhausted: true });
     }
-    fail('PAGE_LIMIT', '资源列表扫描达到保护上限，请检查页面翻页控件');
+    // 达到本轮上限：没有读完，不当作已遍历，也不停止任务；下一轮重新检查。
+    return { hosts: [...hosts.values()], pages, exhausted: false, stalled: true, limit: true };
   }
   async collectHosts(region, options = {}) { return (await this.scanHosts(region, options)).hosts; }
-  async probe(t, { scope = 'full', skip = () => false } = {}) {
+  // 扫描与准备都在落盘提交意图之前：页面被关闭、跳转或超时只结束本轮，按有限次数自动重试。
+  async probe(t, options = {}) {
+    try { return await this.probeRound(t, options); } catch (error) { throw browserFault(error, this.page); }
+  }
+  async prepare(t, candidate, source, options) {
+    try { return await this.prepareRound(t, candidate, source, options); } catch (error) { throw browserFault(error, this.page); }
+  }
+  async probeRound(t, { scope = 'full', skip = () => false } = {}) {
     this.prepared = null; this.probed = null;
     const started = Date.now(), firstPageOnly = scope === 'first-page';
     let source = null;
@@ -906,7 +996,7 @@ export class AutoDLBrowserAdapter {
         scanMs += Date.now() - scanStarted;
         // 未核对该型号筛选的主机不能作为另一个已授权型号的候选；仍保留未授权行供诊断。
         hosts.push(...scan.hosts.filter(host => !matchesGpu(host.gpuModel, c) || gpuKey(host.gpuModel) === gpuKey(model)));
-        regions.push({ region, model, pages: scan.pages, exhausted: scan.exhausted, stalled: scan.stalled, found: !!scan.found });
+        regions.push({ region, model, pages: scan.pages, exhausted: scan.exhausted, stalled: scan.stalled, reset: !!scan.reset, limit: !!scan.limit, found: !!scan.found });
         if (scan.found) { matched = { region, model }; break; }
       }
       if (matched) break;
@@ -995,21 +1085,28 @@ export class AutoDLBrowserAdapter {
       }
       const config = { mode: 'create', regions: [MUSA_REGION], gpuModel: model, gpuCount, pricePolicy: 'official', extraDiskGB: 0 };
       const eligible = host => !!musaForDriver(host.driver) && !candidateReasons(host, { ...config, musa: musaForDriver(host.driver) }).length;
-      const current = (await this.readHosts(MUSA_REGION, model)).filter(eligible);
+      // 先试当前页可核实的主机；都失效（被抢、变灰或消失）时继续往后页找，不只看第一页。
       // 手动同步才会补翻资源页；读取镜像不改变监测任务的表单与扫描策略。
-      const scan = current.length ? null : await this.scanHosts(MUSA_REGION);
-      const hosts = current.length ? current : scan.hosts.filter(eligible);
-      for (const host of hosts) {
-        const musa = musaForDriver(host.driver), scoped = { ...config, musa };
-        try {
-          await this.selectHost(host, scoped, null, form);
-          await this.verifyMusaImageHost(host, scoped, form);
-          return { host, config: scoped, form };
-        } catch (error) {
-          if (!error.race && !['OPTION_DISABLED', 'RESOURCE_GONE'].includes(error.code)) throw error;
+      const tried = new Set();
+      let hosts = (await this.readHosts(MUSA_REGION, model)).filter(eligible), stalled = false;
+      for (let round = 0; round < 20; round++) {
+        for (const host of hosts) {
+          if (tried.has(host.id)) continue;
+          tried.add(host.id);
+          const musa = musaForDriver(host.driver), scoped = { ...config, musa };
+          try {
+            await this.selectHost(host, scoped, null, form);
+            await this.verifyMusaImageHost(host, scoped, form);
+            return { host, config: scoped, form };
+          } catch (error) {
+            if (!error.race && !['OPTION_DISABLED', 'RESOURCE_GONE'].includes(error.code)) throw error;
+          }
         }
+        const scan = await this.scanHosts(MUSA_REGION, { model, accept: eligible, skip: host => tried.has(host.id) });
+        hosts = scan.hosts.filter(host => eligible(host) && !tried.has(host.id));
+        if (!scan.found) { stalled = scan.stalled; break; }
       }
-      if (scan?.stalled) fail('IMAGE_HOST', '摩尔线程资源页没有确认翻页，请稍后重新同步 MUSA 镜像');
+      if (stalled) fail('IMAGE_HOST', '摩尔线程资源页没有确认翻页，请稍后重新同步 MUSA 镜像');
     }
     fail('IMAGE_HOST', '所选摩尔线程型号和卡数暂无可选且驱动能核实的主机，无法同步官方 MUSA 镜像；请稍后再试');
   }
@@ -1319,7 +1416,7 @@ export class AutoDLBrowserAdapter {
       throw new AppError('DISK_HOST', messageOf(error) + '；未提交，改试其他主机', { ...RACE, hostProblem: true });
     }
   }
-  async prepare(t, candidate, source, { previewOnly = false } = {}) {
+  async prepareRound(t, candidate, source, { previewOnly = false } = {}) {
     const started = Date.now(), reuse = this.canReuseProbe(t, candidate);
     const probedForm = reuse ? this.probed : null;
     const taskConfig = t.config;
@@ -1355,7 +1452,7 @@ export class AutoDLBrowserAdapter {
         throw error;
       }
       const scan = await this.scanHosts(candidate.region, { config: c, source, untilId: candidate.id });
-      if (!scan.found && scan.stalled) fail('PAGE_STUCK', '提交前找回候选主机时资源列表翻页没有前进；本次未提交', LIMITED_RETRY);
+      if (!scan.found && scan.stalled) fail('PAGE_STUCK', '提交前找回候选主机时资源列表没有读完（翻页没有前进或列表被刷新）；本次未提交', LIMITED_RETRY);
       const { inventory: beforeHost } = await this.requireAvailableHost(candidate, c, source, form);
       this.checkGpuCountKept(c.gpuCount, beforeHost);
       await this.selectHost(candidate, c, source, form, beforeHost);
@@ -1406,7 +1503,7 @@ export class AutoDLBrowserAdapter {
     for (const rejection of (t.submitRejections || []).filter(r => Date.now() - r.at < 30 * 60000 && Array.isArray(r.baselineIds))) {
       const baseline = new Set(rejection.baselineIds);
       const late = instances.filter(i => isNew(i, baseline))
-        .filter(i => !claimed.has(i.id) && matchesTaskIdentity(i, t.config));
+        .filter(i => !claimed.has(i.id) && matchesRejection(i, t.config, rejection));
       if (late.length) throw new AppError('SUBMIT_LATE', (rejection.hostNumber ? '此前在 ' + rejection.hostNumber + ' 被拒绝或确认未创建的提交' : '此前被拒绝或确认未创建的提交')
         + '之后，实例列表出现了与任务相符的新实例 ' + late.map(i => i.id + (i.hostNumber ? '（' + i.hostNumber + '）' : '')).slice(0, 3).join('、')
         + '，可能是延迟创建；已停止自动提交，避免多租。请到 AutoDL 核对，确认后再恢复任务', { lateIds: [...new Set(late.map(i => i.id))] });
@@ -1418,8 +1515,8 @@ export class AutoDLBrowserAdapter {
     const recent = (t.submitRejections || []).filter(r => Date.now() - r.at < 30 * 60000 && Array.isArray(r.baselineIds));
     if (!recent.length) return [];
     const now = new Set(t.operation?.baselineIds || []), claimed = this.claimedIds(t), known = new Set(t.lateInstanceIds || []);
-    return instances.filter(i => isNew(i, now) && recent.some(r => isNew(i, new Set(r.baselineIds))))
-      .filter(i => i.id !== boundId && !claimed.has(i.id) && !known.has(i.id) && matchesTaskIdentity(i, t.config)).map(i => i.id);
+    return instances.filter(i => isNew(i, now) && recent.some(r => isNew(i, new Set(r.baselineIds)) && matchesRejection(i, t.config, r)))
+      .filter(i => i.id !== boundId && !claimed.has(i.id) && !known.has(i.id)).map(i => i.id);
   }
   checkGpuCountKept(count, inventory, { afterHostSelection = false } = {}) {
     const control = this.gpuCountControl(inventory.radios, count);
@@ -1630,16 +1727,29 @@ export class AutoDLBrowserAdapter {
   async clearClickSignals(page) { try { await page.evaluate(clickSignals, ['clear', ...this.signalPatterns]); } catch {} }
   clickSignals(page = this.page) { return page.evaluate(clickSignals, ['read', ...this.signalPatterns]).catch(() => ({ toasts: [], dialogs: [], others: [], button: null, path: '' })); }
   get signalPatterns() { return [FAILURE_TEXT, STRONG_FAILURE_TEXT, SUBMIT_PROGRESS, SUBMIT_UNCERTAIN, ARCH_DIALOG].map(({ source, flags }) => ({ source, flags })); }
-  canConfirmRejection(form, attemptId, signals) {
-    const { page } = form;
-    // 同地址刷新也是新文档；原页面、原观察器、实际点击与恢复的原按钮必须同时成立。
-    return this.page === page && !page.isClosed?.() && page.url() === form.url && signals.url === form.url
-      && signals.documentAt === form.documentAt && !!attemptId && signals.attemptId === attemptId
-      && !signals.processing && !signals.uncertain && !signals.unrecognized && !signals.others?.length
-      && signals.button?.disabled === false && signals.button?.loading === false
-      && signals.dialogs.every(dialog => !SUBMIT_PROGRESS.test(dialog) && !SUBMIT_UNCERTAIN.test(dialog)
-        && (ARCH_DIALOG.test(dialog) || STRONG_FAILURE_TEXT.test(dialog)));
+  // 平台提示拒绝后，原表单还能否核实：返回不满足的条件（空数组表示可以继续核对）。写进诊断，便于找出把明确拒绝判为结果不明的原因。
+  // 同地址刷新也是新文档；原页面、原观察器、实际点击与恢复的原按钮必须同时成立。
+  rejectionBlockers(form, attemptId, signals) {
+    const { page } = form, reasons = [];
+    if (this.page !== page || page.isClosed?.()) return ['浏览器标签页已切换或关闭'];
+    if (page.url() !== form.url || signals.url !== form.url) reasons.push('页面地址已变化');
+    else if (signals.documentAt !== form.documentAt) reasons.push('页面已刷新');
+    if (!attemptId || signals.attemptId !== attemptId) reasons.push('无法确认是本次点击的观察记录');
+    if (signals.processing) reasons.push('页面提示处理中');
+    if (signals.uncertain) reasons.push('页面提示超时或结果待确认');
+    if (signals.others?.length) reasons.push('出现未识别的提示：' + redact(signals.others.join('；')).slice(0, 80));
+    else if (signals.unrecognized) reasons.push('出现过未识别的提示或弹窗');
+    if (!signals.button) reasons.push('提交按钮已重新渲染或不再唯一');
+    else {
+      if (signals.button.disabled !== false) reasons.push('提交按钮不可用');
+      if (signals.button.loading !== false) reasons.push(signals.button.pageMaskOnly === true ? PAGE_LOADING : '提交按钮仍在加载');
+    }
+    if (!Array.isArray(signals.dialogs)) reasons.push('无法读取页面弹窗');
+    else if (!signals.dialogs.every(dialog => !SUBMIT_PROGRESS.test(dialog) && !SUBMIT_UNCERTAIN.test(dialog)
+      && (ARCH_DIALOG.test(dialog) || STRONG_FAILURE_TEXT.test(dialog)))) reasons.push('出现无法确认含义的弹窗');
+    return reasons;
   }
+  canConfirmRejection(form, attemptId, signals) { return !this.rejectionBlockers(form, attemptId, signals).length; }
   async clickOutcome(form, attemptId) {
     const { page } = form, samePage = () => this.page === page && !page.isClosed?.();
     const accepted = () => { try { const url = new URL(page.url()); return samePage() && url.href !== form.url && isInstanceListUrl(url); } catch { return false; } };
@@ -1688,10 +1798,19 @@ export class AutoDLBrowserAdapter {
   async confirmNotCreated(t, quote, message, { form, attemptId, archBlocked = false }) {
     this.prepared = null;
     const baseline = new Set(quote.baselineIds || []), shown = redact(message).slice(0, 160);
+    let settleLeft = this.rejectSettleMs;
     const checkForm = async () => {
-      const signals = await this.clickSignals(form.page);
-      if (!this.canConfirmRejection(form, attemptId, signals))
-        fail('SUBMIT_UNCLEAR', '平台提示“' + shown + '”，但出现处理中、结果不明或原表单无法核实；保留提交记录，不自动绑定或再次创建', { noAutoBind: true });
+      let blockers = this.rejectionBlockers(form, attemptId, await this.clickSignals(form.page));
+      // 只差页面加载遮罩（没有盖住提交按钮，例如平台拒绝后刷新主机列表）时，等遮罩消失再按同样条件核实一次；
+      // 处理中、结果待确认等提示一旦出现就一直记着，等待期间出现也会保留记录。其余情况立即保留记录。
+      while (blockers.length === 1 && blockers[0] === PAGE_LOADING && settleLeft > 0) {
+        const started = Date.now(), wait = Math.min(this.clickPollMs, settleLeft);
+        await sleep(wait);
+        blockers = this.rejectionBlockers(form, attemptId, await this.clickSignals(form.page));
+        settleLeft -= Math.max(wait, Date.now() - started);
+      }
+      if (blockers.length)
+        fail('SUBMIT_UNCLEAR', '平台提示“' + shown + '”，但原表单无法核实（' + blockers.join('；') + '）；保留提交记录，不自动绑定或再次创建', { noAutoBind: true });
     };
     for (let pass = 0; pass < 2; pass++) {
       if (pass) await sleep(this.rejectRecheckMs);

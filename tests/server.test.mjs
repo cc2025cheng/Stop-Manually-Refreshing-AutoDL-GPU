@@ -724,6 +724,23 @@ test('HTTP重新核对需要明确确认与可用会话；空列表仍阻挡同�
   const body=await response.json();assert.equal(body.result.cleared,false);assert.equal(old.operation.stage,'click_started');
   assert.equal((await f.request('/api/tasks',configInput({gpuModel:'RTX 4090'}))).status,409);
 });
+test('HTTP 解除提交记录（Issue #3）：需要明确确认、对应的提交记录；列表有新实例时先列出，解除后可新建同型号任务并沿用拒绝证据',async t=>{
+  const f=await localApp(t);const old=f.app.store.create(normalizeConfig(configInput({gpuModel:'RTX 4090'})));
+  f.app.store.patch(old,{state:'cancelled',operation:{id:'synthetic-op',stage:'click_started',at:Date.now()-130000,baselineIds:['synthetic-existing'],noAutoBind:true}});
+  assert.equal((await f.request('/api/tasks',configInput({gpuModel:'RTX 4090'}))).status,409);
+  const endpoint=`/api/tasks/${old.id}/release-submission`;
+  assert.equal((await f.request(endpoint,{operationId:'synthetic-op'})).status,400);
+  assert.equal((await f.request(endpoint,{confirmed:true,operationId:'synthetic-other'})).status,409);
+  assert.equal(old.operation.id,'synthetic-op');
+  f.app.adapters.autodl.extraInstances=[{id:'synthetic-unknown1',region:'北京B区',gpuModel:'RTX 4090',gpuCount:1}];
+  let body=await (await f.request(endpoint,{confirmed:true,operationId:'synthetic-op'})).json();
+  assert.equal(body.result.released,false);assert.equal(body.result.extra[0].matchesTask,true);assert.equal(old.operation.id,'synthetic-op');
+  body=await (await f.request(endpoint,{confirmed:true,operationId:'synthetic-op',knownIds:['synthetic-unknown1']})).json();
+  assert.equal(body.result.released,true);assert.equal(body.task.operation,null);assert.equal(body.task.state,'cancelled');
+  const created=await f.request('/api/tasks',configInput({gpuModel:'RTX 4090'}));assert.equal(created.status,201);
+  const {task}=await created.json();assert.deepEqual(task.submitRejections.map(r=>r.operationId),['synthetic-op']);
+  assert.equal((await f.request(endpoint,{confirmed:true,operationId:'synthetic-op'})).status,400);
+});
 test('再次启动时识别已在运行的后台：当前、代码已更新、旧版本与无响应，提示中不含令牌',async t=>{
   let code='synthetic-code-a';const originalNow=Date.now;let now=originalNow();Date.now=()=>now;let stops=0;
   try{
