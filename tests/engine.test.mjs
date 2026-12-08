@@ -332,15 +332,40 @@ test('完整检查未完成（命中或停滞）时不更新时间，下轮仍�
  await g.engine.tick();await g.due(20000);await g.due(20000);await g.due(20000);
  assert.deepEqual(single,['full','first-page','first-page','first-page']);
 });
+test('完整检查间隔从上一次完整检查结束时算起：完整翻页比检查间隔还长时，之后几轮仍只读首页',async t=>{
+ const f=fixture(t,{availableAfter:100,scanScope:'first-page',fullScanSeconds:60,pollSeconds:20}),scopes=[],probe=f.adapter.probe.bind(f.adapter);
+ // 完整翻页用 50 秒（合成时钟），只读首页不耗时。
+ f.adapter.probe=async(task,options={})=>{scopes.push(options.scope);if(options.scope==='full')f.advance(50000);return {...await probe(task,options),scope:options.scope,complete:options.scope==='full'};};
+ const start=f.clock();await f.engine.tick();assert.equal(f.task.lastFullScanAt,start+50000);
+ // 这一轮超过检查间隔，下一轮立即开始；离完整检查结束 0、20、40 秒时只读首页，满 60 秒才完整翻页。
+ await f.engine.tick();for(let i=0;i<4;i++)await f.due(20000);
+ assert.deepEqual(scopes,['full','first-page','first-page','first-page','full','first-page']);
+});
+test('每轮完整检查的快速扫描任务：每轮读全部主机；某一轮改读页面时只读首页，离上次完整检查结束满 60 秒才翻完全部页',async t=>{
+ const f=fixture(t,{availableAfter:100,scanMethod:'api',pricePolicy:'official',pollSeconds:20}),calls=[],probe=f.adapter.probe.bind(f.adapter);
+ assert.equal(f.task.config.scanScope,'full');assert.equal(f.task.config.fullScanSeconds,null);
+ // 合成适配器：接口轮次读完全部主机，记作完整检查；api 为 false 时模拟接口出错改读页面，只有翻完全部页才算完整检查。
+ let api=true;
+ f.adapter.probe=async(task,options={})=>{calls.push([options.scope,options.pageScope]);const scope=api?options.scope:options.pageScope;
+  return {...await probe(task,options),scope,complete:scope==='full'};};
+ await f.engine.tick();
+ api=false;for(let i=0;i<4;i++)await f.due(20000);
+ api=true;await f.due(20000);
+ // 改读页面的几轮离上次完整检查结束 20、40 秒只读首页，满 60 秒翻完全部页，之后 20 秒又只读首页；接口恢复后照常读全部主机。
+ assert.deepEqual(calls,[['full','full'],['full','first-page'],['full','first-page'],['full','full'],['full','first-page'],['full','first-page']]);
+ assert.equal(f.task.lastScan.scope,'full');assert.equal(f.task.lastScan.complete,true);
+});
 test('未设置扫描方式的旧任务每轮完整翻页',async t=>{
  const f=fixture(t,{availableAfter:100,pollSeconds:20});delete f.task.config.scanScope;const scopes=recordScopes(f);
  await f.engine.tick();await f.due(20000);await f.due(20000);
  assert.deepEqual(scopes,['full','full','full']);assert.equal(normalizeConfig({}).scanScope,'full');assert.equal(normalizeConfig({}).fullScanSeconds,null);
 });
 test('扫描方式和完整翻页间隔按范围校验',()=>{
- assert.equal(normalizeConfig({scanScope:'first-page'}).fullScanSeconds,20);
+ assert.equal(normalizeConfig({scanScope:'first-page'}).fullScanSeconds,60);
  assert.equal(normalizeConfig({scanScope:'first-page',fullScanSeconds:'10'}).fullScanSeconds,10);
  for(const fullScanSeconds of [9,3601,30.5,'x'])assert.throws(()=>normalizeConfig({scanScope:'first-page',fullScanSeconds}),/完整翻页间隔/);
+ // 快速扫描任务的报错用表单上的名称。
+ assert.throws(()=>normalizeConfig({scanScope:'first-page',scanMethod:'api',fullScanSeconds:9}),/完整检查间隔/);
  assert.throws(()=>normalizeConfig({scanScope:'page-1'}),/扫描方式/);
  assert.equal(normalizeConfig({scanScope:'full',fullScanSeconds:5}).fullScanSeconds,null);
 });
@@ -614,4 +639,18 @@ test('对账返回可能多租的实例时提醒一次；另一个同型号任�
   assert.equal(f.engine.pendingOverlap({...f.task,id:'synthetic-third'}),null);
   f.store.data.tasks.push(other);assert.equal(f.engine.pendingOverlap({...f.task,id:'synthetic-third'})?.id,'synthetic-other-task');
   assert.equal(f.engine.pendingOverlap({...f.task,id:'synthetic-third',config:{...f.task.config,gpuCount:2}}),null);
+});
+test('配置核验日志写出各步用时：迁移克隆写“扩容”，沿用扫描页面时写明；报价没有分步时间时只写总用时',async t=>{
+ const timing={reused:false,openMs:3100,filterMs:2000,hostMs:1500,setupMs:2200,baselineMs:1800,checkMs:1700,formMs:8800,totalMs:12300};
+ for(const [mode,given,expected] of [
+  ['create',timing,'配置核验用时 12.3 秒（打开页面 3.1、筛选 2.0、找主机 1.5、扩容与镜像 2.2、读实例列表 1.8、核对 1.7）'],
+  ['clone',{...timing,reused:true},'配置核验用时 12.3 秒（沿用扫描页面 3.1、筛选 2.0、找主机 1.5、扩容 2.2、读实例列表 1.8、核对 1.7）'],
+  ['create',{reused:true,totalMs:4000},'配置核验用时 4.0 秒'],
+  ['create',undefined,'配置核验完成']]){
+  const f=fixture(t,{mode}),prepare=f.adapter.prepare.bind(f.adapter);
+  f.adapter.prepare=async(...args)=>({...await prepare(...args),timing:given});
+  await f.engine.tick();
+  const messages=f.task.logs.map(l=>l.message);
+  assert.ok(messages.includes(expected+'；操作意图已落盘，准备一次性提交'),mode+' '+JSON.stringify(messages));
+ }
 });

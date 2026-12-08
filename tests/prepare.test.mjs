@@ -76,10 +76,47 @@ test('探测记录不属于本任务、地区、命中型号、页面或已过�
   const { adapter, task, calls } = prepareAdapter();
   await adapter.prepare(task, host, null); assert.equal(calls.filter(c => c === 'goto').length, 1);
 });
+test('准备流程记下各步用时：各步相加等于总用时，慢的一步能看出来', async () => {
+  const { adapter, task } = prepareAdapter();
+  const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
+  const scanHosts = adapter.scanHosts, startBaseline = adapter.startBaseline;
+  // 替身：打开创建页约 60 毫秒，在列表里找主机约 150 毫秒，读实例列表约 80 毫秒。
+  adapter.goto = async () => { await wait(60); };
+  adapter.scanHosts = async (...args) => { await wait(150); return scanHosts(...args); };
+  adapter.startBaseline = async (...args) => { const baseline = await startBaseline(...args);
+    return { ...baseline, collect: async () => { await wait(80); return baseline.collect(); } }; };
+  const { timing } = await adapter.prepare(task, host, null);
+  const steps = ['openMs', 'filterMs', 'hostMs', 'setupMs', 'baselineMs', 'checkMs'];
+  assert.ok(steps.every(key => Number.isInteger(timing[key]) && timing[key] >= 0), JSON.stringify(timing));
+  assert.equal(steps.reduce((sum, key) => sum + timing[key], 0), timing.totalMs);
+  assert.equal(timing.openMs + timing.filterMs + timing.hostMs + timing.setupMs, timing.formMs);
+  assert.ok(timing.openMs >= 50 && timing.hostMs >= 130 && timing.baselineMs >= 65, JSON.stringify(timing)); assert.equal(timing.reused, false);
+});
 test('准备时找不到原候选且没有同表证据：按主机不可核实处理，不记缺货', async () => {
   const { adapter, task, calls } = prepareAdapter(); probed(adapter, task);
   await assert.rejects(() => adapter.prepare(task, { ...host, id: 'gone-host' }, null), error => error.code === 'HOST_UNVERIFIED' && error.race !== true && error.retryable === true);
   assert.equal(calls.at(-1), 'baseline:close'); assert.equal(adapter.prepared, null);
+});
+test('快速扫描的候选：选好筛选后先按「空闲GPU」排序再找主机；列表里没有时按库存变化换主机，并写明是否已排序', async () => {
+  const steps = calls => calls.filter(name => ['selectModel', 'sortByIdle', 'scanHosts', 'locateHost'].includes(name));
+  // 读页面得到的候选没有地区代码，不排序；快速扫描（接口）的候选先排序再找，找到后照常选中这台主机。
+  for (const [candidate, expected] of [[host, ['selectModel', 'scanHosts', 'locateHost']],
+    [{ ...host, sign: 'syn-r0' }, ['selectModel', 'sortByIdle', 'scanHosts', 'locateHost']]]) {
+    const { adapter, task, calls } = prepareAdapter();
+    adapter.sortByIdle = async () => { calls.push('sortByIdle'); return true; };
+    await adapter.prepare(task, candidate, null);
+    assert.deepEqual(steps(calls), expected);
+  }
+  // 排序后（或没能排序）列表里仍没有这台主机：多半刚被租走，按库存变化处理，不点主机，关闭基线页。
+  for (const sorted of [true, false]) {
+    const { adapter, task, calls } = prepareAdapter();
+    adapter.sortByIdle = async () => { calls.push('sortByIdle'); return sorted; };
+    adapter.scanHosts = async () => { calls.push('scanHosts'); return { hosts: [{ id: 'synthetic-other' }, { id: 'synthetic-peer' }], pages: 1, exhausted: true, stalled: false }; };
+    await assert.rejects(() => adapter.prepare(task, { ...host, sign: 'syn-r0' }, null), error => error.code === 'RESOURCE_GONE' && error.race === true && error.hostProblem === true
+      && error.message === '快速扫描找到的 922机 不在页面列表中（' + (sorted ? '已按空闲排序，' : '') + '读了 2 台），可能刚被租走；未提交，继续监测');
+    assert.deepEqual(steps(calls), ['selectModel', 'sortByIdle', 'scanHosts']);
+    assert.equal(calls.at(-1), 'baseline:close'); assert.equal(adapter.prepared, null);
+  }
 });
 test('原候选从同一完整资源表消失，有同行见证：按缺货续扫并关闭基线页', async () => {
   const { adapter, task, calls, view } = prepareAdapter(); probed(adapter, task);

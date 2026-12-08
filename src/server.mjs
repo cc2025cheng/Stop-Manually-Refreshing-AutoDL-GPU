@@ -376,7 +376,7 @@ function initializeApplication({ runtimeDir, adapters: suppliedAdapters, startEn
     try {
       const host = assertLocalRequest(req);
       const url = new URL(req.url,`http://${host}`);
-      if (url.pathname === '/api/health' && req.method === 'GET') return json(res,200,{ok:true,version:'0.6.0'});
+      if (url.pathname === '/api/health' && req.method === 'GET') return json(res,200,{ok:true,version:'1.0.0'});
       if(url.pathname.startsWith('/api/')) {
         if(req.headers['x-local-token'] !== token) fail('TOKEN','本地访问令牌无效，请重新加载页面',{status:403});
         if (req.method === 'GET' && url.pathname === '/api/server/status')
@@ -501,6 +501,19 @@ function initializeApplication({ runtimeDir, adapters: suppliedAdapters, startEn
             if (typeof adapters.autodl.checkCloneModel !== 'function')
               fail('GPU_CATALOG', '当前后台不支持从克隆表单核对型号');
             return adapters.autodl.checkCloneModel(config);
+          }, { waitMs: imageBusyWaitMs }));
+        }
+        // 快速扫描试读：用 AutoDL 网站自己的主机列表接口和页面各读一遍并对比。只读，不提交，最多 2 个地区 × 2 个型号。
+        if (url.pathname === '/api/autodl/api-trial') {
+          const regions = Array.isArray(data.regions) ? [...new Set(data.regions)] : [];
+          if (!regions.length || regions.some(region => !REGIONS.includes(region))) fail('CONFIG', '请选择支持的监测地区');
+          const gpuModels = normalizeGpuModels({ gpuModel: data.gpuModel, gpuModels: data.gpuModels });
+          const gpuCount = parseGpuCount(data.gpuCount);
+          if (gpuCount === null) fail('CONFIG', 'GPU 数量不在 AutoDL 可选范围内');
+          return json(res, 200, await browserWork(async () => {
+            requireSession();
+            if (typeof adapters.autodl.apiTrial !== 'function') fail('API_TRIAL', '当前后台不支持快速扫描试读，请重启后台加载新版代码');
+            return adapters.autodl.apiTrial({ regions: regions.slice(0, 2), gpuModels: gpuModels.slice(0, 2), gpuCount });
           }, { waitMs: imageBusyWaitMs }));
         }
         if(url.pathname === '/api/pricing/unit-prices') {

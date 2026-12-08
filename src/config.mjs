@@ -12,9 +12,19 @@ export function parseGpuCount(value, fallback = 1) {
   return GPU_COUNTS.includes(count) ? count : null;
 }
 export const POLL_SECONDS = Object.freeze({ min: 1, max: 600, default: 1 });
-// 首页优先：每轮只读各地区第一页，命中即核验；后续页面按间隔完整翻页兜底。默认值按用户要求设为20秒，不是测得的最优值。
+// 首页优先：每轮只读各地区第一页（快速扫描只读按空闲排序的第一批主机），命中即核验；离上次完整检查结束满间隔再完整检查。
+// 默认 60 秒（2026-12-08 用户确认），不是测得的最优值：读页面时一次完整翻页要 15～65 秒，间隔从开始算或太短时几乎每轮都完整翻页。
 export const SCAN_SCOPES = ['full', 'first-page'];
-export const FULL_SCAN_SECONDS = Object.freeze({ min: 10, max: 3600, default: 20 });
+// 扫描方式：api＝用 AutoDL 网站新建页和克隆页自己的主机列表接口读完全部主机（非官方公开接口），不可用时本轮改读页面；page＝只读页面。
+// 迁移克隆用接口时，源实例的镜像 CUDA 与数据盘容量仍从克隆页读取。
+export const SCAN_METHODS = ['page', 'api'];
+export const FULL_SCAN_SECONDS = Object.freeze({ min: 10, max: 3600, default: 60 });
+// 读页面时完整翻页的间隔（秒）：首页优先任务按自己的设置；每轮完整检查的快速扫描任务某一轮改读页面时按默认 60 秒，平时只读首页；
+// 只读页面且每轮完整翻页的任务没有间隔（null）。
+export function pageFullSeconds(config) {
+  if (config.scanScope === 'first-page') return config.fullScanSeconds;
+  return config.scanMethod === 'api' ? FULL_SCAN_SECONDS.default : null;
+}
 export function normalizeGpuModel(value) {
   if (typeof value !== 'string' || !value.trim() || value.trim() === '__custom__') fail('CONFIG', '请选择 GPU 精确型号，或填写其他型号');
   if (/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/u.test(value)) fail('CONFIG', 'GPU 型号必须是单行名称，不能包含控制字符');
@@ -96,9 +106,12 @@ export function normalizeConfig(input = {}) {
   const maxGpuHourly = pricePolicy === 'official' ? null : num(input.maxGpuHourly, undefined, 0.01, 1000, '单卡每小时价格上限');
   const maxTotalHourly = pricePolicy === 'official' ? null : num(input.maxTotalHourly, undefined, 0.01, 10000, '配置每小时总价上限');
   const maxStorageDaily = pricePolicy === 'official' ? null : num(input.maxStorageDaily, undefined, 0, 10000, '磁盘每日费用上限');
-  // 未指定时保持旧行为（每轮完整翻页）；控制台新表单默认提交首页优先。
+  // 未指定时保持旧行为（每轮完整翻页）。控制台新表单：快速扫描默认每轮完整检查，只读页面默认首页优先。
   const scanScope = input.scanScope ?? 'full';
   if (!SCAN_SCOPES.includes(scanScope)) fail('CONFIG', '扫描方式无效');
+  // 未指定时保持旧行为（读页面）；控制台新建与迁移克隆表单默认提交快速扫描。
+  const scanMethod = input.scanMethod ?? 'page';
+  if (!SCAN_METHODS.includes(scanMethod)) fail('CONFIG', '扫描方式无效');
   return {
     name: text(input.name || `${mode === 'clone' ? '迁移克隆' : '新建实例'} · ${gpuModels.join(' / ')}`, 80),
     provider, mode, action, paidConsent: action === 'execute', gpuModel, gpuModels, gpuCount, regions, cuda, ...(musa ? { musa } : {}),
@@ -111,7 +124,7 @@ export function normalizeConfig(input = {}) {
     extraDiskGB: num(input.extraDiskGB, 0, 0, 100000, '数据盘额外扩容 GB', true),
     pricePolicy, maxGpuHourly, maxTotalHourly, maxStorageDaily,
     pollSeconds: num(input.pollSeconds, POLL_SECONDS.default, POLL_SECONDS.min, POLL_SECONDS.max, '检查间隔秒', true),
-    scanScope, fullScanSeconds: scanScope === 'first-page' ? num(input.fullScanSeconds, FULL_SCAN_SECONDS.default, FULL_SCAN_SECONDS.min, FULL_SCAN_SECONDS.max, '完整翻页间隔秒', true) : null,
+    scanMethod, scanScope, fullScanSeconds: scanScope === 'first-page' ? num(input.fullScanSeconds, FULL_SCAN_SECONDS.default, FULL_SCAN_SECONDS.min, FULL_SCAN_SECONDS.max, scanMethod === 'api' ? '完整检查间隔秒' : '完整翻页间隔秒', true) : null,
     timeoutMinutes: num(input.timeoutMinutes, 1440, 1, 10080, '监测时长分钟', true),
   };
 }

@@ -5,7 +5,9 @@ const token = $('meta[name="local-token"]').content;
 const esc = value => String(value ?? '').replace(/[&<>"']/g, c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const time = (n, full=false) => n ? new Date(n).toLocaleString('zh-CN', full ? {hour12:false} : {hour:'2-digit',minute:'2-digit',second:'2-digit',hour12:false}) : '—';
 const STATES = {queued:'等待首次检查',watching:'监测库存',preparing:'核对配置',submitting:'提交中',verifying:'验证实例与数据',reconciling:'等待绑定核对',paused:'已暂停',found:'已找到资源',completed:'已完成',attention:'需要处理',expired:'监测已到期',cancelled:'已停止'};
-const scanLabel = c => c.scanScope==='first-page'?`首页优先，约每 ${c.fullScanSeconds}s 完整翻页`:'每轮完整翻页';
+const scanLabel = c => (c.scanMethod==='api'?'快速扫描（接口），':'')+(c.scanScope==='first-page'?`首页优先，约每 ${c.fullScanSeconds}s 完整${c.scanMethod==='api'?'检查':'翻页'}`:c.scanMethod==='api'?'每轮完整检查':'每轮完整翻页');
+// 扫描范围的名称随扫描方式：快速扫描读接口，叫“完整检查”；只读页面翻页，叫“完整翻页”。下拉框、间隔和下方说明用同样的名称。
+const scanTerms = api => ({full:api?'每轮完整检查':'每轮完整翻页','first-page':api?'首页优先，定期完整检查':'首页优先，定期完整翻页',interval:api?'完整检查间隔':'完整翻页间隔'});
 const ACTIVE = ['queued','watching','preparing','submitting','verifying'];
 function targetIsShared(task) {
   const id = task.operation?.receipt?.instanceId;
@@ -268,7 +270,11 @@ function updateForm(){
   // 付费任务由启动按钮授权，防止在字段里按回车时误启动。
   button.type = execute ? 'button' : 'submit';
   button.innerHTML = (execute ? `启动${executeLabel}` : '开始真实库存监测') + ' <span aria-hidden="true">→</span>';
-  form.elements.fullScanSeconds.disabled=form.elements.scanScope.value!=='first-page';
+  const terms=scanTerms(form.elements.scanMethod.value==='api'),scope=form.elements.scanScope,interval=form.elements.fullScanSeconds;
+  for(const option of scope.options)option.textContent=terms[option.value];
+  $$('[data-scan-term]',form).forEach(node=>{node.textContent=terms[node.dataset.scanTerm];});
+  // 只有首页优先用得上完整检查间隔：其他时候不显示，也不提交。
+  interval.disabled=scope.value!=='first-page';interval.closest('label').hidden=interval.disabled;
   updateGpuSelection();
   window.updateAccountForm?.();
   window.updateImageForm?.();
@@ -527,7 +533,12 @@ $$('[data-mode]').forEach(button=>button.addEventListener('click',()=>{
   const selected=$$('input[name=region]:checked').map(n=>n.value);regions(selected);updateForm();
 }));
 $('#task-form').elements.action.addEventListener('change',updateForm);
-$('#task-form').elements.scanScope.addEventListener('change',updateForm);
+// 扫描范围默认随扫描方式：快速扫描每轮完整检查（读全部主机只要几秒），只读页面首页优先（完整翻页可能要一分钟）。用户自己选过范围后不再改动。
+let scanScopeChosen=false;
+$('#task-form').elements.scanScope.addEventListener('change',()=>{scanScopeChosen=true;updateForm();});
+$('#task-form').elements.scanMethod.addEventListener('change',()=>{
+  const form=$('#task-form');if(!scanScopeChosen)form.elements.scanScope.value=form.elements.scanMethod.value==='api'?'full':'first-page';updateForm();
+});
 $('#task-form').elements.gpuModel.addEventListener('change',()=>{keepGpuModel($('#task-form').elements.gpuModel.value);updateGpuSelection();});
 $('#regions').addEventListener('change',({target})=>{
   if(target.checked&&musaSelected()&&checkedRegions().length>1){target.checked=false;toast('摩尔线程专区使用 MUSA 镜像，请先取消其他地区，单独建立任务。',true);}

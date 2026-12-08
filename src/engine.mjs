@@ -4,6 +4,7 @@ import { selectCandidate, verifyQuote, assessInstance, gpuModelsOf, gpuModelsOve
 import { minimumBudget, availableMilli } from './wallet.mjs';
 import { coolHost, isCooled, cooldownNote, carryRejections } from './host-cooldown.mjs';
 import { stoppedCloneTargetId, hasConfirmedCloneRelease } from './task-conflicts.mjs';
+import { pageFullSeconds } from './config.mjs';
 const ACTIVE = new Set(['queued', 'watching', 'preparing', 'submitting', 'verifying']);
 const stopped = t => ['paused', 'cancelled'].includes(t.state);
 // 点击前余额结果最多可沿用的时长；发现候选时已并行刷新，正常情况下不再额外请求。
@@ -18,6 +19,15 @@ const VERIFY_TIMEOUT = 30 * 60000;
 // AutoDL 下单页：租用多卡实例时钱包余额需大于 10 元（单位：千分之一元）。
 const MULTI_CARD_MIN_MILLI = 10001;
 const CLAIM_CONFLICT = '目标实例也被其他任务绑定，请到 AutoDL 核对归属。提交记录已保留';
+// 配置核验的各步用时（秒），用来看准备慢在哪一步。报价里没有分步时间时只写总用时。
+function prepareTiming(timing, mode) {
+  if (!Number.isFinite(timing?.totalMs)) return '配置核验完成';
+  const s = ms => (ms / 1000).toFixed(1);
+  const steps = [[timing.reused ? '沿用扫描页面' : '打开页面', timing.openMs], ['筛选', timing.filterMs], ['找主机', timing.hostMs],
+    [mode === 'clone' ? '扩容' : '扩容与镜像', timing.setupMs], ['读实例列表', timing.baselineMs], ['核对', timing.checkMs]];
+  if (!steps.every(([, ms]) => Number.isFinite(ms))) return `配置核验用时 ${s(timing.totalMs)} 秒`;
+  return `配置核验用时 ${s(timing.totalMs)} 秒（${steps.map(([name, ms]) => name + ' ' + s(ms)).join('、')}）`;
+}
 export class Engine {
   #controlRevisions = new WeakMap();
   constructor(store, adapters, notifier, { clock = () => Date.now(), random = Math.random, wallet = null } = {}) {
@@ -81,11 +91,12 @@ export class Engine {
   async stop() { this.stopping = true; clearInterval(this.timer); this.timer = null;
     while (this.busy) await new Promise(resolve => setTimeout(resolve, 50)); }
   alert(t, event, message, options) { this.store.enqueueNotification(t, event, message, options); }
-  // 首页优先任务：到期才完整翻页；没有扫描策略的旧任务保持每轮完整翻页。
-  scanScope(t) {
-    if (t.config.scanScope !== 'first-page') return 'full';
-    return Number.isFinite(t.lastFullScanAt) && this.clock() - t.lastFullScanAt < t.config.fullScanSeconds * 1000 ? 'first-page' : 'full';
-  }
+  // 完整检查间隔从上一次完整检查结束时算起：一次完整翻页本身可能比间隔还长，从开始算会几乎每轮都完整翻页。
+  recentFull(t, seconds) { return Number.isFinite(t.lastFullScanAt) && this.clock() - t.lastFullScanAt < seconds * 1000; }
+  // 首页优先任务：离上次完整检查结束满间隔才完整检查；没有扫描策略的旧任务保持每轮完整翻页。
+  scanScope(t) { return t.config.scanScope === 'first-page' && this.recentFull(t, t.config.fullScanSeconds) ? 'first-page' : 'full'; }
+  // 本轮改读页面时的范围：每轮完整检查的快速扫描任务也只读首页，离上次完整检查结束满 60 秒才翻完全部页；其余任务与 scanScope 相同。
+  pageScope(t) { const seconds = pageFullSeconds(t.config); return seconds && this.recentFull(t, seconds) ? 'first-page' : 'full'; }
   // 正常轮次从上一轮开始时计时：一轮本身超过间隔时下一轮立即开始。出错时从现在起按次数退避。
   schedule(t, { error = false, from = null } = {}) {
     const base = t.config.pollSeconds * 1000;
@@ -156,7 +167,7 @@ export class Engine {
       const scope = this.scanScope(t);
       // 最近被平台拒绝下单的主机本轮不选（例如“当前主机存储库存已满”，列表上仍显示有空闲 GPU）。
       const cooled = host => isCooled(t.hostCooldowns, host, this.clock());
-      const observation = await adapter.probe(t, { scope, skip: cooled });
+      const observation = await adapter.probe(t, { scope, pageScope: this.pageScope(t), skip: cooled });
       if (!canContinue()) return;
       if (observation.source) {
         // 克隆的环境来自源实例：首次读到或有变化时写一条日志，说明按什么筛选目标主机。
@@ -172,7 +183,7 @@ export class Engine {
       const summary = [observation.summary, note].filter(Boolean).join('；');
       this.store.patch(t, { lastScan: { at: this.clock(), count: observation.hosts.length, scope: observation.scope || 'full',
         complete: observation.complete === true, summary, candidate: host || null }, errors: 0, lastError: null,
-        ...(observation.complete === true ? { lastFullScanAt: roundStart } : {}) });
+        ...(observation.complete === true ? { lastFullScanAt: this.clock() } : {}) });
       const short = await this.lowBalance(t, usable, host, canContinue);
       if (!canContinue()) return;
       if (!host) { this.store.patch(t, { retryStreak: 0 }); this.store.log(t, 'info', summary || '暂无同时满足型号、镜像环境、容量及预算的 GPU'); this.schedule(t, { from: roundStart }); return; }
@@ -196,7 +207,7 @@ export class Engine {
       if (reasons.length) throw new AppError('QUOTE', `提交前校验未通过：${reasons.join('、')}`);
       // 报价完成不代表本轮提交守卫通过。点击前的有限重试必须跨轮累计。
       this.store.patch(t, { quote });
-      const prepared = quote.timing ? `配置核验用时 ${(quote.timing.totalMs / 1000).toFixed(1)} 秒（${quote.timing.reused ? '沿用扫描页面' : '重新打开页面'}，实例基线并行读取）` : '配置核验完成';
+      const prepared = prepareTiming(quote.timing, t.config.mode);
       if (t.config.action === 'observe') {
         this.store.patch(t, { state: 'found', retryStreak: 0 }); this.store.log(t, 'info', `${prepared}；发现符合条件的 GPU，已停止在付费提交之前`);
         this.alert(t, 'found', `找到 ${host.region} ${host.gpuModel} × ${t.config.gpuCount}，配置报价 ¥${quote.hourly}/时，磁盘 ¥${quote.storageDaily}/日；当前为仅监测任务，未租用`); return;

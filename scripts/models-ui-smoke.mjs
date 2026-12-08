@@ -11,6 +11,7 @@ import { SyntheticAdapter } from '../tests/fixtures/synthetic-adapter.mjs';
 import { AutoDLBrowserAdapter } from '../src/adapters/autodl.mjs';
 import { AppError } from '../src/errors.mjs';
 import { CHECKBOX_SCENARIOS, runCheckboxScenario, checkScenarioExpectation } from '../tests/fixtures/checkbox-pages.mjs';
+import { IDLE_SORT_SCENARIOS, runIdleSortScenario, checkIdleSortExpectation } from '../tests/fixtures/idle-sort-page.mjs';
 
 // 本脚本只使用临时状态、停止的引擎和本地合成页面；不登录、不监测、不租卡。
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -78,13 +79,35 @@ try {
   for (const value of ['-1', '0', '0.5', '601', '20.5']) { await poll.fill(value); assert.equal(await poll.evaluate(input => input.validity.valid), false); }
   for (const value of ['1', '14', '600']) { await poll.fill(value); assert.equal(await poll.evaluate(input => input.validity.valid), true); }
   await poll.fill('1');
-  // 扫描范围：新表单默认首页优先＋20秒完整翻页；切到每轮完整翻页时不提交间隔。
-  const scope = form.locator('[name=scanScope]'), fullScan = form.locator('[name=fullScanSeconds]');
-  assert.equal(await scope.inputValue(), 'first-page'); assert.equal(await fullScan.inputValue(), '20'); assert.equal(await fullScan.isDisabled(), false);
-  await scope.selectOption('full'); assert.equal(await fullScan.isDisabled(), true);
-  await scope.selectOption('first-page'); assert.equal(await fullScan.isDisabled(), false);
+  // 扫描范围：新表单默认快速扫描、每轮完整检查，不显示也不提交间隔；改为只读页面时默认首页优先、60 秒完整翻页，间隔框出现在右边。
+  // 选项、间隔和下方说明的写法随扫描方式改变；用户自己选过范围后，切换扫描方式不再改范围。
+  const method = form.locator('[name=scanMethod]'), scope = form.locator('[name=scanScope]'), fullScan = form.locator('[name=fullScanSeconds]');
+  const scopeTexts = () => scope.evaluate(select => [...select.options].map(option => option.textContent)), intervalLabel = () => page.locator('#full-scan-label').textContent();
+  const hintLines = () => page.locator('#scan-hint p').allTextContents(), width = async field => (await field.boundingBox()).width;
+  // 间隔框隐藏时扫描范围和扫描方式一样宽，显示时扫描范围只占左半边。
+  const intervalShown = async shown => {
+    assert.equal(await fullScan.isVisible(), shown); assert.equal(await fullScan.isDisabled(), !shown);
+    const ratio = await width(scope) / await width(method);
+    assert.ok(shown ? ratio < 0.6 : Math.abs(ratio - 1) < 0.01, 'scope/method width ratio ' + ratio);
+  };
+  const hint = (full, interval) => ['检查间隔：隔几秒查一次。', '快速扫描：用网站内部接口读主机列表，几秒读完；读不出时改读页面。', '只读页面：一页页翻列表，主机多时一轮约一分钟。',
+    full + '：每轮都看完全部主机。', '首页优先，定期' + full.slice(2) + '：平时只看第一页，定期再看完全部。', interval + '：看完全部后，隔多久再看一次。',
+    '推荐：快速扫描 + 每轮完整检查，检查间隔 1 秒（就是默认值）。只读页面时选首页优先，' + interval + ' 60 秒，检查间隔 1 秒。'];
+  assert.equal(await method.inputValue(), 'api'); assert.equal(await scope.inputValue(), 'full'); assert.equal(await fullScan.inputValue(), '60'); await intervalShown(false);
+  assert.deepEqual(await scopeTexts(), ['首页优先，定期完整检查', '每轮完整检查']); assert.equal(await intervalLabel(), '完整检查间隔');
+  assert.deepEqual(await hintLines(), hint('每轮完整检查', '完整检查间隔'));
+  await method.selectOption('page'); assert.equal(await scope.inputValue(), 'first-page'); await intervalShown(true);
+  assert.deepEqual(await scopeTexts(), ['首页优先，定期完整翻页', '每轮完整翻页']); assert.equal(await intervalLabel(), '完整翻页间隔');
+  assert.deepEqual(await hintLines(), hint('每轮完整翻页', '完整翻页间隔'));
+  await method.selectOption('api'); assert.equal(await scope.inputValue(), 'full'); await intervalShown(false);
+  await scope.selectOption('first-page'); await intervalShown(true);
   for (const value of ['9', '3601', '30.5']) { await fullScan.fill(value); assert.equal(await fullScan.evaluate(input => input.validity.valid), false); }
-  await fullScan.fill('20');
+  await fullScan.fill('60');
+  await method.selectOption('page'); assert.equal(await scope.inputValue(), 'first-page'); assert.equal(await intervalLabel(), '完整翻页间隔');
+  await method.selectOption('api'); assert.equal(await scope.inputValue(), 'first-page'); await intervalShown(true);
+  assert.deepEqual(await scopeTexts(), ['首页优先，定期完整检查', '每轮完整检查']); assert.deepEqual(await hintLines(), hint('每轮完整检查', '完整检查间隔'));
+  // 下面提交的任务用默认的每轮完整检查：不显示间隔框，不提交间隔。
+  await scope.selectOption('full'); await intervalShown(false);
   assert.equal(await model.inputValue(), '');
   assert.equal(await model.evaluate(input => input.validity.valueMissing), true);
   assert.equal(await custom.isDisabled(), true);
@@ -144,8 +167,9 @@ try {
   assert.equal(app.store.tasks()[0].config.gpuModel, 'A100');
   assert.equal(app.store.tasks()[0].config.gpuCount, 2);
   assert.equal(app.store.tasks()[0].config.pollSeconds, 1);
-  assert.equal(app.store.tasks()[0].config.scanScope, 'first-page');
-  assert.equal(app.store.tasks()[0].config.fullScanSeconds, 20);
+  assert.equal(app.store.tasks()[0].config.scanMethod, 'api');
+  assert.equal(app.store.tasks()[0].config.scanScope, 'full');
+  assert.equal(app.store.tasks()[0].config.fullScanSeconds, null);
   assert.equal(app.store.tasks()[0].config.action, 'observe');
 
   // 重新同步后型号从所选地区消失时，保留用户原来的型号并标明，不悄悄改成另一张卡。
@@ -221,8 +245,8 @@ try {
   assert.deepEqual(saved.tasks.map(task => task.config.gpuModel), posts.map(post => post.gpuModel).reverse());
   assert.equal(posts.every(post => post.pollSeconds === '1'), true);
   assert.equal(saved.tasks.every(task => task.config.pollSeconds === 1), true);
-  assert.equal(posts.every(post => post.scanScope === 'first-page' && post.fullScanSeconds === '20' && post.action === 'observe' && post.paidConsent === false), true);
-  assert.equal(saved.tasks.every(task => task.config.scanScope === 'first-page' && task.config.fullScanSeconds === 20 && task.config.paidConsent === false), true);
+  assert.equal(posts.every(post => post.scanMethod === 'api' && post.scanScope === 'full' && !Object.hasOwn(post, 'fullScanSeconds') && post.action === 'observe' && post.paidConsent === false), true);
+  assert.equal(saved.tasks.every(task => task.config.scanMethod === 'api' && task.config.scanScope === 'full' && task.config.fullScanSeconds === null && task.config.paidConsent === false), true);
   assert.equal(app.store.tasks().every(task => task.state === 'queued' && !task.operation), true);
 
   // 长名称和窄屏仍可阅读，不引起整页横向滚动；两种模式均检查。
@@ -335,8 +359,22 @@ try {
     checkboxResults.push(result);
   }
   assert.equal(checkboxResults.filter(result => result.outcome === 'wrong-pass').length, 0);
+  // 合成 Element Plus 风格资源表：快速扫描的候选提交前先按「空闲GPU」降序排序，再按主机 ID 在滚动加载的列表里找，均在本地页面中用真实浏览器点击。
+  const idleSortResults = [];
+  for (const scenario of IDLE_SORT_SCENARIOS) {
+    const result = await runIdleSortScenario(AutoDLBrowserAdapter, scenario, async (html, id) => {
+      fixtures.set('/synthetic-idle-sort-' + id, html);
+      const fixturePage = await context.newPage(); fixturePage.on('pageerror', error => errors.push(error.message));
+      await fixturePage.goto(base + '/synthetic-idle-sort-' + id); return fixturePage;
+    });
+    assert.deepEqual(checkIdleSortExpectation(scenario, result), [], scenario.id + ': ' + JSON.stringify(result));
+    idleSortResults.push(result);
+  }
+  const idleSorted = idleSortResults.filter(result => result.sorted).length;
+  // 「快速扫描试读」入口已从表单移除（后台接口保留）。
+  assert.equal(await page.locator('#api-trial, #api-trial-hint, #api-trial-result').count(), 0);
   assert.equal(forbiddenCalls, 0); assert.deepEqual(blocked, []); assert.deepEqual(errors, []);
-  console.log('型号页面回归通过：默认自动创建的付费启动按钮与只通知模式、1秒检查与20秒完整翻页默认值；按地区同步官方型号（只列所选地区、加选地区合集、重新同步后保留原选择）、新建/克隆型号与自定义、必选校验、轮询/扫描范围/模式切换保留、实际请求与落盘、18种模式/宽度布局，以及本地浏览器型号筛选、按地区读取型号目录和表格解析；' + checkboxResults.length + '个合成复选框场景（' + checkboxResults.filter(result => result.outcome === 'pass').length + '个按要求生效，' + checkboxResults.filter(result => result.outcome === 'fail').length + '个按预期安全停止，0个误报成功）。临时目录、引擎未启动，无真实登录、监测、租卡、通知或模型调用。');
+  console.log('型号页面回归通过：默认自动创建的付费启动按钮与只通知模式、1秒检查与快速扫描每轮完整检查默认值（只读页面时首页优先、60秒完整翻页）；按地区同步官方型号（只列所选地区、加选地区合集、重新同步后保留原选择）、新建/克隆型号与自定义、必选校验、轮询/扫描范围/模式切换保留、实际请求与落盘、18种模式/宽度布局，以及本地浏览器型号筛选、按地区读取型号目录和表格解析；' + checkboxResults.length + '个合成复选框场景（' + checkboxResults.filter(result => result.outcome === 'pass').length + '个按要求生效，' + checkboxResults.filter(result => result.outcome === 'fail').length + '个按预期安全停止，0个误报成功）；' + idleSortResults.length + '个合成资源表「空闲GPU」排序场景（' + idleSorted + '个排成降序后找候选，' + (idleSortResults.length - idleSorted) + '个不点击或点击无效时按原顺序找）。临时目录、引擎未启动，无真实登录、监测、租卡、通知或模型调用。');
 } finally {
   await browser?.close(); await app?.close();
   const resolved = path.resolve(dir), parent = path.resolve(os.tmpdir()) + path.sep;

@@ -22,7 +22,7 @@
     <button type="button" class="nav-item" data-view="support"><span><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 4h14a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2h-7l-5 3v-3H5a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2Z"/><path d="M7.5 9h9M7.5 12.5h6"/></svg></span>AI 客服</button>
     <div class="sidebar-bottom">
       <span class="online-dot"></span>本地服务 <span id="connection">连接中</span>
-      <span class="version">v0.6.0</span>
+      <span class="version">v1.0.0</span>
     </div>
   </aside>
   <main>
@@ -137,9 +137,18 @@
             <label class="check-label"><input type="checkbox" name="includeVouchers">将代金券计入可用余额（请确认本次可抵扣）</label>
             <p id="budget-status" class="notice" role="status">可在「AutoDL 账户」连接余额 Token。</p><button id="refresh-budget-wallet" type="button" class="button small" disabled>刷新余额</button>
           </div>
-          <label>检查间隔 <span class="unit">秒</span><input name="pollSeconds" type="number" min="1" max="600" step="1" value="1" required></label>
-          <div class="field-grid"><label>每轮扫描范围<select name="scanScope" aria-describedby="scan-hint"><option value="first-page" selected>首页优先，定期完整翻页</option><option value="full">每轮完整翻页</option></select></label><label>完整翻页间隔 <span class="unit">秒</span><input name="fullScanSeconds" type="number" min="10" max="3600" step="1" value="20" required aria-describedby="scan-hint"></label></div>
-          <p id="scan-hint" class="hint">首页优先时，首次完整翻页，之后先查各地区首页，定期补查后续页。</p>
+          <label>检查间隔 <span class="unit">秒</span><input name="pollSeconds" type="number" min="1" max="600" step="1" value="1" required aria-describedby="scan-hint"></label>
+          <label>扫描方式<select name="scanMethod" aria-describedby="scan-hint"><option value="api" selected>快速扫描：网站主机列表接口，读不出时改读页面</option><option value="page">只读页面</option></select></label>
+          <div class="field-grid scan-scope-row"><label>每轮扫描范围<select name="scanScope" aria-describedby="scan-hint"><option value="first-page">首页优先，定期完整检查</option><option value="full" selected>每轮完整检查</option></select></label><label hidden><span id="full-scan-label" data-scan-term="interval">完整检查间隔</span> <span class="unit">秒</span><input name="fullScanSeconds" type="number" min="10" max="3600" step="1" value="60" required disabled aria-describedby="scan-hint"></label></div>
+          <div id="scan-hint" class="hint scan-hint">
+            <p><b>检查间隔</b>：隔几秒查一次。</p>
+            <p><b>快速扫描</b>：用网站内部接口读主机列表，几秒读完；读不出时改读页面。</p>
+            <p><b>只读页面</b>：一页页翻列表，主机多时一轮约一分钟。</p>
+            <p><b data-scan-term="full">每轮完整检查</b>：每轮都看完全部主机。</p>
+            <p><b data-scan-term="first-page">首页优先，定期完整检查</b>：平时只看第一页，定期再看完全部。</p>
+            <p><b data-scan-term="interval">完整检查间隔</b>：看完全部后，隔多久再看一次。</p>
+            <p><b>推荐</b>：快速扫描 + 每轮完整检查，检查间隔 1 秒（就是默认值）。只读页面时选首页优先，<span data-scan-term="interval">完整检查间隔</span> 60 秒，检查间隔 1 秒。</p>
+          </div>
           <button type="button" id="submit-task" class="button primary wide">启动自动创建并开机 <span aria-hidden="true">→</span></button>
           <div class="form-footer">
             <button id="open-task-queue" type="button" class="text-button">查看任务队列 <span aria-hidden="true">→</span></button>

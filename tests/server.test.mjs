@@ -510,6 +510,20 @@ test('同步 AutoDL 型号需要可用会话；页面忙时等待后返回忙碌
   try { assert.equal((await f.request('/api/autodl/gpus',{})).status,409); } finally { f.app.engine.busy=false; }
   assert.equal((await f.request('/api/autodl/gpus',{})).status,200);
 });
+test('快速扫描试读：校验地区、型号和卡数，需要可用会话，最多读 2 个地区 × 2 个型号', async t => {
+  const f=await localApp(t,{},{imageBusyWaitMs:50}), calls=[];
+  f.app.adapters.autodl.apiTrial=async input=>{calls.push(input);return {checkedAt:1,combos:[],verdict:{api:false}};};
+  for (const body of [{regions:[],gpuModels:['RTX 4090'],gpuCount:1},{regions:['未知区'],gpuModels:['RTX 4090'],gpuCount:1},
+    {regions:['北京B区'],gpuModels:[],gpuCount:1},{regions:['北京B区'],gpuModels:['RTX 4090'],gpuCount:9}])
+    assert.equal((await f.request('/api/autodl/api-trial',body)).status,400,JSON.stringify(body));
+  assert.equal(calls.length,0);
+  const ok=await f.request('/api/autodl/api-trial',{regions:['北京B区','西北B区','重庆A区'],gpuModels:['RTX 4090','RTX 5090','L20'],gpuCount:'2'});
+  assert.equal(ok.status,200);assert.deepEqual(await ok.json(),{checkedAt:1,combos:[],verdict:{api:false}});
+  assert.deepEqual(calls,[{regions:['北京B区','西北B区'],gpuModels:['RTX 4090','RTX 5090'],gpuCount:2}]);
+  f.app.adapters.autodl.sessionStatus=()=>({state:'login_required',browserOpen:true});
+  assert.equal((await f.request('/api/autodl/api-trial',{regions:['北京B区'],gpuModels:['RTX 4090'],gpuCount:1})).status,409);
+  assert.equal(calls.length,1);
+});
 test('HTTP 缺少或填写无效型号时不会创建默认 4090 任务', async t => {
   const f=await localApp(t);
   for (const gpuModel of [undefined,'','__custom__','A100\n80GB','A'.repeat(81)]) {

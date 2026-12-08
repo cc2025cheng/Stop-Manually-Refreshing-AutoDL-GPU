@@ -68,8 +68,9 @@ function fixtureMain(cfg) {
     };
     if (group.asyncCommit) setTimeout(commit, group.asyncCommit); else commit();
     if (group.revertAfter) setTimeout(() => restore(group, before), group.revertAfter);
-    if (group.resetAfter && !group.resetDone) { group.resetDone = true; setTimeout(() => restore(group, initial.get(group.id)), group.resetAfter); }
   }
+  // 由测试在程序第一次等待页面稳定（settle）时调用：把标了 resetOnSettle 的筛选同步恢复到初始状态。
+  window.__resetOnSettle = () => groups.filter(group => group.resetOnSettle).forEach(group => restore(group, initial.get(group.id)));
   window.__fixtureState = () => ({ actions: [...window.__actions], groups: Object.fromEntries(groups.map(group => [group.id,
     group.options.map(option => {
       const label = [...document.querySelectorAll('#group-' + group.id + ' label.el-checkbox')].find(node => node.innerText.trim() === text(option));
@@ -121,7 +122,9 @@ export const CHECKBOX_SCENARIOS = [
     run: adapter => adapter.selectModel('MTT S4000'), correct: zoneTarget('MTT S4000'), expect: { outcome: 'pass', maxActions: 1 } },
   { id: 'zone-multi', title: '普通地区按 AutoDL 规则：初始全选，“全部”无半选', groups: [zoneGroup([['RTX 4090', '1/8'], ['RTX 4090D', '3/8'], ['RTX 3090', '5/8']], [ALL, 'RTX 4090', 'RTX 4090D', 'RTX 3090']), expandGroup()],
     run: selectTarget, correct: zoneTarget('RTX 4090'), expect: { outcome: 'pass' } },
-  { id: 'late-reset', title: '首次操作250ms后筛选被异步重置一次', groups: [modelGroup({ resetAfter: 250 }), expandGroup()], run: selectTarget, correct: onlyTarget, expect: { outcome: 'pass' } },
+  // 重置放在程序第一次等待页面稳定时，不用计时器：原来“首次操作250ms后”的计时器会随机器快慢落在取消“全部”的那次点击中途，结果不稳定。
+  // 正好 4 次操作：第一轮勾目标、取消“全部”，重置后第二轮再各做一次。
+  { id: 'late-reset', title: '第一轮选好后、等待页面稳定时筛选被重置一次', groups: [modelGroup({ resetOnSettle: true }), expandGroup()], run: selectTarget, correct: onlyTarget, expect: { outcome: 'pass', minActions: 4, maxActions: 4 } },
   { id: 'fight', title: '每次变化60ms后都被页面撤销', groups: [modelGroup({ revertAfter: 60 }), expandGroup()], run: selectTarget, correct: onlyTarget, expect: { outcome: 'fail', code: ['MODEL_FILTER', 'CHECKBOX_STATE'] } },
   { id: 'disabled-target', title: '目标型号选项禁用', groups: [modelGroup({}, [ALL], { 'RTX 4090': { disabled: true, stock: '0/8' } }), expandGroup()], run: selectTarget, correct: onlyTarget, expect: { outcome: 'fail', code: 'OPTION_DISABLED', maxActions: 0 } },
   { id: 'duplicate-all', title: '页面另有一组“全部”筛选', groups: [modelGroup(), { id: 'other', options: [{ name: ALL, checked: true }, { name: '其他筛选', checked: false }] }, expandGroup()],
@@ -137,7 +140,12 @@ export async function runCheckboxScenario(Adapter, scenario, open, { settleMs = 
   const adapter = new Adapter('unused-isolated-checkbox-profile');
   adapter.page = page; adapter.checkboxTimeoutMs = checkboxTimeoutMs;
   // 真实 settle 至少等待 networkidle 与400ms；本地静态夹具用固定400ms近似。
-  adapter.settle = () => new Promise(resolve => setTimeout(resolve, settleMs));
+  // 标了 resetOnSettle 的场景在第一次 settle 开始时同步重置一次：一定在第一轮最后一次读取之后、第二轮读取之前，与机器快慢无关。
+  let resetPending = scenario.groups.some(group => group.resetOnSettle);
+  adapter.settle = async () => {
+    if (resetPending) { resetPending = false; await page.evaluate(() => window.__resetOnSettle()); }
+    await new Promise(resolve => setTimeout(resolve, settleMs));
+  };
   let error = null; const started = Date.now();
   try { await scenario.run(adapter, page); } catch (caught) { error = caught; }
   const elapsedMs = Date.now() - started;
@@ -153,6 +161,7 @@ export function checkScenarioExpectation(scenario, result) {
   if (result.outcome !== scenario.expect.outcome) problems.push('outcome ' + result.outcome + ' ≠ ' + scenario.expect.outcome);
   const codes = [scenario.expect.code].flat().filter(Boolean);
   if (codes.length && !codes.includes(result.code)) problems.push('code ' + result.code + ' ∉ ' + codes.join('/'));
+  if (scenario.expect.minActions !== undefined && result.actions.length < scenario.expect.minActions) problems.push('actions ' + result.actions.length + ' < ' + scenario.expect.minActions);
   if (scenario.expect.maxActions !== undefined && result.actions.length > scenario.expect.maxActions) problems.push('actions ' + result.actions.length + ' > ' + scenario.expect.maxActions);
   if (result.outcome === 'fail' && !/[“"].+[”"]/.test(result.message)) problems.push('error does not name the option');
   return problems;

@@ -46,6 +46,9 @@ test('首页模式只读第一页，不翻页，也不声称已遍历', async ()
   assert.equal(probe.complete, false); assert.equal(probe.scope, 'first-page');
   assert.match(probe.summary, /首页快速检查/); assert.match(probe.summary, /仅读第 1 页/); assert.match(probe.summary, /约每 60 秒完整翻页/);
   assert.doesNotMatch(probe.summary, /已到末页|均已读到末页/);
+  // 每轮完整检查的快速扫描任务读页面时（这里因有价格上限）只读首页，任务本身没有完整翻页间隔，摘要按默认 60 秒写。
+  const fast = await adapter.probe({ config: config({ scanMethod: 'api', pricePolicy: 'limits' }) }, { scope: 'full', pageScope: 'first-page' });
+  assert.equal(fast.scope, 'first-page'); assert.equal(fast.complete, false); assert.match(fast.summary, /仅读第 1 页.*约每 60 秒完整翻页/);
 });
 test('只有一页时首页模式也确认读到末页，可计作完整检查', async () => {
   const { adapter } = listAdapter({ 北京B区: [[oldCuda('h1')]] });
