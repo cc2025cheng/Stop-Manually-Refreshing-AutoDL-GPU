@@ -118,6 +118,61 @@ test('快速扫描的候选：选好筛选后先按「空闲GPU」排序再找�
     assert.equal(calls.at(-1), 'baseline:close'); assert.equal(adapter.prepared, null);
   }
 });
+// 本任务预热好的新建页（prewarm 留下的记录），地址和文档与替身页面一致；快速扫描的候选带地区代码。
+const warmed = (adapter, task, extra = {}) => { adapter.warm = { taskId: task.id, page: adapter.page, ...syntheticFormIdentity(adapter.page.url()), seenAt: Date.now(), ...extra }; };
+const fastHost = { ...host, sign: 'syn-r0' };
+test('沿用预热的新建页：不重开，不限时间、不要求同地区同型号，在这页重选筛选再按空闲重新取列表；选中主机后预热页面用完', async () => {
+  const { adapter, task, calls } = prepareAdapter();
+  const radios = [], radio = adapter.radio;
+  adapter.radio = async name => { radios.push(name); return radio(name); };
+  adapter.sortByIdle = async () => { calls.push('sortByIdle'); return true; };
+  warmed(adapter, task, { seenAt: Date.now() - 3600000 });
+  const quote = await adapter.prepare(task, fastHost, null);
+  assert.equal(calls.includes('goto'), false); assert.deepEqual([quote.timing.reused, quote.timing.warm], [true, true]);
+  assert.deepEqual(radios.slice(0, 2), ['按量计费', '北京B区']);
+  assert.deepEqual(calls.filter(name => ['selectModel', 'sortByIdle', 'scanHosts', 'locateHost'].includes(name)), ['selectModel', 'sortByIdle', 'scanHosts', 'locateHost']);
+  assert.equal(adapter.warm, null); assert.equal(adapter.prepared.quote, quote);
+  // 用完之后（随后可能已点过创建按钮）下一次照常重开新建页。
+  const again = await adapter.prepare(task, fastHost, null);
+  assert.equal(calls.filter(name => name === 'goto').length, 1); assert.equal(again.timing.warm, false);
+});
+test('预热记录不属于本任务、换了标签页、地址或文档变了（跳走或刷新），或候选来自读页面时，不沿用，照旧重开', async () => {
+  for (const [extra, candidate] of [[{ taskId: 'other-task' }, fastHost], [{ page: {} }, fastHost],
+    [{ url: 'https://www.autodl.com/console/instance/list' }, fastHost], [{ documentAt: 2 }, fastHost], [{}, host]]) {
+    const { adapter, task, calls } = prepareAdapter();
+    adapter.sortByIdle = async () => true;
+    warmed(adapter, task, extra); const record = adapter.warm;
+    const quote = await adapter.prepare(task, candidate, null);
+    assert.equal(calls.filter(name => name === 'goto').length, 1, JSON.stringify(extra)); assert.equal(quote.timing.warm, false);
+    // 没用上的记录原样留着：失效的由下一轮预热时认出，不在这里当作已用完。
+    assert.equal(adapter.warm, record, JSON.stringify(extra));
+  }
+});
+test('沿用预热页面时：候选刚被租走等库存变化保留这页下次接着用；页面异常时丢弃；没能按空闲重新取列表时丢弃、本轮马上重开再准备，10 分钟内不再预热', async () => {
+  const gone = prepareAdapter();
+  gone.adapter.sortByIdle = async () => true;
+  gone.adapter.scanHosts = async () => ({ hosts: [], pages: 1, exhausted: true, stalled: false });
+  warmed(gone.adapter, gone.task); const record = gone.adapter.warm;
+  await assert.rejects(() => gone.adapter.prepare(gone.task, fastHost, null), error => error.code === 'RESOURCE_GONE' && error.race === true);
+  assert.equal(gone.adapter.warm, record);
+  const broken = prepareAdapter();
+  broken.adapter.selectModel = async () => { throw new AppError('MODEL_FILTER', '合成：型号筛选被页面重置', { retryable: true }); };
+  warmed(broken.adapter, broken.task);
+  await assert.rejects(() => broken.adapter.prepare(broken.task, fastHost, null), { code: 'MODEL_FILTER' });
+  assert.equal(broken.adapter.warm, null); assert.equal(broken.adapter.warmPausedUntil, undefined);
+  // 排序没能让页面重新取列表：列表可能是几分钟前的，不在这页找主机、不提交。丢掉这页，本轮马上照常重开新建页再准备一次
+  // （重开的页面和现在一样，排序不成也按原顺序找），日志的打开页面一步含失效那一段。
+  const stale = prepareAdapter();
+  stale.adapter.sortByIdle = async () => { stale.calls.push('sortByIdle'); await new Promise(resolve => setTimeout(resolve, 60)); return false; };
+  warmed(stale.adapter, stale.task);
+  const reopened = await stale.adapter.prepare(stale.task, fastHost, null);
+  assert.deepEqual(stale.calls.filter(name => ['goto', 'sortByIdle', 'scanHosts', 'baseline:start', 'baseline:close'].includes(name)),
+    ['baseline:start', 'sortByIdle', 'baseline:close', 'baseline:start', 'goto', 'sortByIdle', 'scanHosts', 'baseline:close']);
+  assert.deepEqual([reopened.timing.warm, reopened.timing.warmLost, reopened.timing.reused], [false, true, false]);
+  assert.ok(reopened.timing.openMs >= 55 && reopened.timing.totalMs >= reopened.timing.openMs + 55, JSON.stringify(reopened.timing));
+  assert.equal(stale.adapter.prepared.quote, reopened);
+  assert.equal(stale.adapter.warm, null); assert.ok(stale.adapter.warmPausedUntil > Date.now() + 9 * 60000);
+});
 test('原候选从同一完整资源表消失，有同行见证：按缺货续扫并关闭基线页', async () => {
   const { adapter, task, calls, view } = prepareAdapter(); probed(adapter, task);
   const peer = rawResourceRow({ ...host, id: 'synthetic-peer', number: '923机', available: 0 });

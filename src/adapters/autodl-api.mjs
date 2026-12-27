@@ -1,7 +1,10 @@
-// AutoDL 网站创建页自己调用的主机列表接口。不是官方公开 API，字段可能随网站更新变化。
-// 只读：只查地区列表和主机列表，不下单。请求在已登录的专用浏览器页面里发出，登录 Token 不离开浏览器，
-// 返回给本程序的只有接口数据，不含请求头。字段含义按 2026-12-01 读到的网站前端代码整理。
-import { gpuKey } from '../matching.mjs';
+// AutoDL 网站创建页自己调用的接口。不是官方公开 API，字段可能随网站更新变化。
+// 快速扫描只读地区列表和主机列表（字段按 2026-12-01 读到的网站前端代码整理）。
+// 接口下单（2026-12-27 读到的网站前端代码）：新建页「创建并开机」按量计费时发的下单请求，会扣费；
+// 另有三个只读查询：镜像列表（官方镜像、我的镜像）、实例列表、实例是否存在。
+// 请求都在已登录的专用浏览器页面里发出，登录 Token 不离开浏览器，返回给本程序的只有接口数据，不含请求头。
+import { gpuKey, cudaParts } from '../matching.mjs';
+import { MUSA_REGION, createImageSource, imageCuda, imageLabel } from '../images.mjs';
 
 export const MACHINE_LIST = 'api/v1/user/machine/list';
 export const REGION_LIST = 'api/v1/region/list';
@@ -21,11 +24,18 @@ export async function pageApiRequest({ path, method = 'GET', body = null, timeou
     const response = await fetch(url, { method, signal: controller.signal, body: body ? JSON.stringify(body) : undefined,
       headers: { Authorization: token, AppVersion: version, ...(body ? { 'Content-Type': 'application/json;charset=UTF-8' } : {}) } });
     const ms = Math.round(performance.now() - started);
-    let json = null;
-    try { json = await response.json(); } catch {}
+    // 先读出正文再解析：不是 JSON 时（例如网站的验证页、错误页或空内容）记下内容类型、长度和网页标题，日志里能看出接口实际返回了什么；不记正文。
+    let json = null, text = '';
+    try { text = await response.text(); json = JSON.parse(text); } catch {}
     if (!response.ok) return { ok: false, error: 'HTTP', status: response.status, ms };
-    if (!json || json.code !== 'Success') return { ok: false, error: 'CODE', status: response.status, ms,
-      code: String(json?.code ?? '').slice(0, 60), msg: String(json?.msg ?? '').slice(0, 200) };
+    if (!json || typeof json !== 'object') return { ok: false, error: 'FORMAT', status: response.status, ms,
+      type: String(response.headers?.get?.('content-type') || '').split(';')[0].trim().slice(0, 40), size: text.length,
+      title: (/<title[^>]*>([^<]*)/i.exec(text)?.[1] || '').replace(/\s+/g, ' ').trim().slice(0, 40) };
+    if (json.code !== 'Success') {
+      const code = String(json.code ?? '').slice(0, 60);
+      return { ok: false, error: 'CODE', status: response.status, ms, code, msg: String(json.msg ?? '').slice(0, 200),
+        ...(code ? {} : { keys: Object.keys(json).slice(0, 6).join('、').slice(0, 80) }) };
+    }
     return { ok: true, ms, subUser: !!user.sub_name, data: json.data };
   } catch (error) {
     return { ok: false, error: error?.name === 'AbortError' ? 'TIMEOUT' : 'NETWORK', ms: Math.round(performance.now() - started), msg: String(error?.message || '').slice(0, 200) };
@@ -38,10 +48,16 @@ export function apiFailure(result) {
   if (!result || result.ok) return '';
   if (result.error === 'NO_TOKEN') return '专用浏览器里没有 AutoDL 登录信息';
   if (result.error === 'HTTP') return '接口返回 HTTP ' + result.status;
-  if (result.error === 'CODE') return result.code === 'AuthorizeFailed' ? 'AutoDL 登录已失效' : '接口返回 ' + (result.code || '未知结果') + (result.msg ? '：' + result.msg : '');
+  if (result.error === 'FORMAT') return '接口返回的不是 JSON：' + ['HTTP ' + result.status, result.type,
+    result.size ? '共 ' + result.size + ' 字符' : '空内容', result.title && '网页标题「' + result.title + '」'].filter(Boolean).join('，');
+  if (result.error === 'CODE') return result.code === 'AuthorizeFailed' ? 'AutoDL 登录已失效'
+    : result.code ? '接口返回 ' + result.code + (result.msg ? '：' + result.msg : '')
+    : '接口返回的结果没有 code' + (result.msg ? '：' + result.msg : '') + (result.keys ? '；字段 ' + result.keys : '');
   if (result.error === 'TIMEOUT') return '接口超时';
   return '请求失败' + (result.msg ? '：' + result.msg : '');
 }
+// 登录信息缺失或失效（专用浏览器里没有 Token，或接口返回 AuthorizeFailed）：快速扫描据此打开新建页核对登录，不读页面上的主机。
+export const apiLoginProblem = result => result?.error === 'NO_TOKEN' || (result?.error === 'CODE' && result.code === 'AuthorizeFailed');
 // 地区名称 → region_sign。只按网站返回的名称精确匹配，不猜测；仅供弹性部署的地区不算。
 export function regionSigns(data, name) {
   const rows = listOf(data).filter(row => row && row.region_name === name && row.used_for !== 'deployment');
@@ -82,6 +98,111 @@ export function hostFromMachine(machine, region) {
     expandableGB: expand === null ? null : Math.floor(expand / GB), driver: machine.chip_corp === 'cpu' ? '' : String(machine.driver_version || '-'),
     maxCuda: ['huawei', 'mthreads'].includes(machine.chip_corp) ? '' : String(machine.highest_cuda_version ?? ''),
     price: base === null ? null : Math.round(base) / 1000, disabled: offline || !(idle && slots) };
+}
+// ---- 接口下单 ----
+export const ORDER_CREATE = 'api/v1/order/instance/create/payg';
+export const OFFICIAL_IMAGES = 'api/v1/image/all';
+export const PRIVATE_IMAGES = 'api/v1/image/private/get';
+export const INSTANCE_LIST = 'api/v1/instance';
+export const INSTANCE_EXIST = 'api/v1/instance/exist';
+// 与实例列表页显示的实例 ID 格式相同（见 dom.mjs）。
+export const INSTANCE_ID = /^[a-z0-9]{8,24}-[a-z0-9]{6,24}$/i;
+const IMAGE_UUID = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/;
+// 适用范围：新建实例、自动创建并开机、快速扫描（按官方报价）、官方镜像或我的镜像、不是摩尔线程、CUDA 不低于 11.3。
+// 网站对安培（CUDA 11 以下）、Ada（11.3 以下）架构的提示只在页面上弹出，所以更低的 CUDA 仍在页面提交。其余任务照旧在页面上点。
+export function apiOrderApplies(c) {
+  const cuda = cudaParts(c?.cuda);
+  return c?.mode === 'create' && c.action === 'execute' && c.paidConsent === true && c.scanMethod === 'api' && c.pricePolicy === 'official'
+    && ['official', 'private'].includes(createImageSource(c)) && !c.musa && Array.isArray(c.regions) && !c.regions.includes(MUSA_REGION)
+    && !!cuda && (cuda[0] > 11 || (cuda[0] === 11 && cuda[1] >= 3));
+}
+// 与网站选镜像时一致：按主机的芯片厂商和 CPU 架构查询（CPU 主机不带厂商）。
+export function imageQuery(machine) {
+  const corp = typeof machine?.chip_corp === 'string' ? machine.chip_corp : '', arch = typeof machine?.cpu_arch === 'string' ? machine.cpu_arch : '';
+  return { cpu_arch: arch ? [arch] : [], chip_corp: corp && corp !== 'cpu' ? [corp] : [] };
+}
+// 镜像是否适用于这台主机，与网站新建页的规则一致（主机变化后不适用时网站会清空所选镜像）：主机有芯片厂商时，镜像的芯片厂商和 CPU 架构都要与主机相同，
+// CPU 主机只比架构；缺的字段按空字符串比较。返回问题说明，适用时为空字符串。
+const chipOf = value => ({ corp: typeof value?.chip_corp === 'string' ? value.chip_corp : '', arch: typeof value?.cpu_arch === 'string' ? value.cpu_arch : '' });
+export function imageHostProblem(image, machine) {
+  const own = chipOf(image), host = chipOf(machine);
+  const fits = !host.corp ? !!own.corp : host.corp === 'cpu' ? own.arch === host.arch : own.corp === host.corp && own.arch === host.arch;
+  if (fits) return '';
+  return own.corp || own.arch ? '与这台主机的芯片或 CPU 架构不一致' : '没有芯片厂商和 CPU 架构信息，无法确认是否适用于这台主机';
+}
+// 官方镜像是四级菜单（框架名称 / 框架版本 / Python版本 / CUDA版本），每级显示 label；最后一级的 label_name 带镜像 UUID（uuid）、CUDA（v）和芯片信息。
+// 按网站显示的文字逐级精确匹配任务路径，只有唯一一条才用。返回 { uuid, cuda, label } 或 { problem }。
+export function officialImage(tree, path, cuda, machine = {}) {
+  if (!Array.isArray(path) || path.length !== 4) return { problem: '任务的官方镜像路径不是四级' };
+  const found = [], wanted = '「' + path.join(' / ') + '」';
+  const walk = (nodes, level, labels) => {
+    for (const node of Array.isArray(nodes) ? nodes : []) {
+      if (typeof node?.label !== 'string' || imageLabel(node.label, level) !== imageLabel(path[level], level)) continue;
+      if (level < 3) walk(node.children, level + 1, [...labels, node.label.trim()]);
+      else found.push({ node, labels: [...labels, node.label.trim()] });
+    }
+  };
+  walk(tree, 0, []);
+  if (!found.length) return { problem: '官方镜像列表里没有' + wanted };
+  if (found.length > 1) return { problem: '官方镜像列表里有 ' + found.length + ' 个' + wanted + '，无法确认是哪一个' };
+  const [{ node, labels }] = found, leaf = node.label_name;
+  if (!leaf || typeof leaf !== 'object' || (Array.isArray(node.children) && node.children.length)) return { problem: '官方镜像' + wanted + '最后一级的结构无法识别' };
+  if (typeof leaf.uuid !== 'string' || !IMAGE_UUID.test(leaf.uuid)) return { problem: '官方镜像' + wanted + '没有可识别的 UUID' };
+  const leafCuda = imageCuda(String(leaf.v ?? ''));
+  if (leafCuda !== cuda) return { problem: '官方镜像' + wanted + '的 CUDA 为 ' + (leafCuda || String(leaf.v || '未知').slice(0, 20)) + '，与任务的 CUDA ' + cuda + ' 不一致' };
+  const chip = imageHostProblem(leaf, machine);
+  if (chip) return { problem: '官方镜像' + wanted + chip };
+  return { uuid: leaf.uuid, cuda: leafCuda, label: labels.join(' / ') };
+}
+// 我的镜像：网站新建页的下拉列表（按主机的芯片和架构查询），每项有 image_uuid、name、cuda_v、chip_corp、cpu_arch。
+// UUID 唯一、名称和 CUDA 都与任务一致、芯片和架构适用于这台主机才用。
+export function privateImage(data, ref, cuda, machine = {}) {
+  const rows = listOf(data).filter(row => row && row.image_uuid === ref?.id), wanted = '「' + ref?.name + '」';
+  if (!rows.length) return { problem: '「我的镜像」列表里没有' + wanted + '（UUID ' + ref?.id + '；可能不适用于这台主机或尚未就绪）' };
+  if (rows.length > 1) return { problem: '「我的镜像」列表里有 ' + rows.length + ' 个 UUID 为 ' + ref.id + ' 的镜像' };
+  const [row] = rows, rowCuda = imageCuda(String(row.cuda_v ?? ''));
+  if (row.name !== ref.name) return { problem: '「我的镜像」里这个 UUID 的名称是「' + String(row.name ?? '').slice(0, 60) + '」，不是' + wanted };
+  if (rowCuda !== cuda) return { problem: '「我的镜像」' + wanted + '的 CUDA 为 ' + (rowCuda || String(row.cuda_v || '未知').slice(0, 20)) + '，与任务的 CUDA ' + cuda + ' 不一致' };
+  const chip = imageHostProblem(row, machine);
+  if (chip) return { problem: '「我的镜像」' + wanted + chip };
+  return { uuid: ref.id, cuda: rowCuda, name: row.name };
+}
+// 数据盘扩容的日费（元/日，未计会员折扣，向上取到分）：网站按主机的 data_disk_expand_price.daily_price（千分之一元/GB/日）计算。读不到时为 null。
+export function diskDaily(machine, gb) {
+  if (!(gb > 0)) return 0;
+  const price = num(machine?.data_disk_expand_price?.daily_price);
+  return price === null || price < 0 ? null : Math.ceil(price * gb / 10 - 1e-9) / 100;
+}
+// 与实例列表页默认查询一致：不按状态、计费方式、名称、标签或子账号筛选。
+export const instanceQuery = (pageIndex, pageSize) => ({ page_index: pageIndex, page_size: pageSize, status: [], charge_type: [], sub_name: '', unbind_sub_user: false });
+// 实例列表接口的一行 → 对账所用的字段。实例列表页显示的就是这几个字段：uuid（实例 ID）、地区 / 主机号、型号 * 卡数。
+export const instanceFromRow = row => ({ id: String(row?.uuid ?? ''), region: String(row?.region_name ?? ''), hostNumber: String(row?.machine_alias ?? ''),
+  gpuModel: String(row?.snapshot_gpu_alias_name ?? ''), gpuCount: num(row?.req_gpu_amount) });
+// 新建、按量计费、官方镜像或我的镜像时网站发出的下单请求体：字段与网站一致，不用优惠券，扩容按字节，duration 为网站默认的 1。
+export function orderBody({ machineId, gpuCount, extraDiskGB = 0, baseImageUuid = '', privateImageUuid = '' }) {
+  const expand = extraDiskGB > 0 ? extraDiskGB * GB : 0;
+  return {
+    instance_info: { machine_id: machineId, charge_type: 'payg', req_gpu_amount: gpuCount, base_image_uuid: baseImageUuid, private_image_uuid: privateImageUuid,
+      reproduction_uuid: '', cg_application_uuid: '', cg_application_info: { image_name: '', current_version_id: 0, current_version: '', image_id: 0 },
+      instance_name: '', expand_data_disk: expand, reproduction_id: 0 },
+    price_info: { coupon_id_list: [], machine_id: machineId, charge_type: 'payg', duration: 1, num: gpuCount, expand_data_disk: expand },
+  };
+}
+// 网站认识的下单失败码（新建页按这些码弹出不同提示）。stock：这台主机的卡已被租走；account：账户问题。
+export const ORDER_CODES = Object.freeze({
+  MachineGpuNumUpdateFailed: { kind: 'stock', text: '该主机空闲GPU数量不足，请更换主机' },
+  TORecharge: { kind: 'account', text: '余额不足，请先充值' },
+  TORealName: { kind: 'account', text: '需要先完成实名认证' },
+  OrderUnpaidMoreThanThree: { kind: 'account', text: '您已有3个未支付的订单，请先完成支付' },
+});
+// 下单结果：created（成功；id 为新实例 ID，读不出时为 null）、rejected（平台返回了失败码）、unclear（请求可能已到平台，但没拿到明确结果）。
+export function orderOutcome(result) {
+  if (result?.ok) {
+    const id = typeof result.data === 'string' ? result.data : '';
+    return { kind: 'created', id: INSTANCE_ID.test(id) ? id : null };
+  }
+  if (result?.error === 'CODE' && result.code) return { kind: 'rejected', code: result.code, msg: result.msg || '', known: ORDER_CODES[result.code] || null };
+  return { kind: 'unclear', reason: apiFailure(result) || '没有收到结果' };
 }
 const FIELDS = ['number', 'gpuModel', 'available', 'total', 'driver', 'maxCuda', 'expandableGB', 'disabled'];
 const same = (field, a, b) => field === 'gpuModel' ? gpuKey(a) === gpuKey(b) : a === b;

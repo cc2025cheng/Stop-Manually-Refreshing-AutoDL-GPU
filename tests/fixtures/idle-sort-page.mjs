@@ -69,14 +69,16 @@ export function idleSortPage({ order = '', sortable = true, label = '空闲GPU',
     + '<script>(' + fixtureMain.toString() + ')(' + JSON.stringify({ hosts, order, sortable, ignoreSort, reloadMs }) + ');</script></body>';
 }
 // expect：sorted 为 sortByIdle 的返回值，clicks 为页面收到的点击（排序箭头或表头），order 为页面最后的排序，
-// read 为本次读到的主机数，lazyLoads 为滚动加载的批数。
+// read 为本次读到的主机数，lazyLoads 为滚动加载的批数，reloads 为页面因排序重新取列表的次数。
 export const IDLE_SORT_SCENARIOS = [
   { id: 'sort-desc', title: '未排序：点一次降序箭头，等加载遮罩消失，候选排到第一批', page: { reloadMs: 700 },
-    expect: { sorted: true, clicks: ['descending'], order: 'descending', found: true, read: 10, lazyLoads: 0 } },
-  { id: 'already-desc', title: '已按空闲降序：不点击（再点会取消排序）', page: { order: 'descending' },
-    expect: { sorted: true, clicks: [], order: 'descending', found: true, read: 10, lazyLoads: 0 } },
+    expect: { sorted: true, clicks: ['descending'], order: 'descending', found: true, read: 10, lazyLoads: 0, reloads: 1 } },
+  { id: 'already-desc', title: '已按空闲降序（如沿用预热页面）：先点一次取消、再点回降序，让页面重新取列表，不用旧列表', page: { order: 'descending' },
+    expect: { sorted: true, clicks: ['descending', 'descending'], order: 'descending', found: true, read: 10, lazyLoads: 0, reloads: 2 } },
+  { id: 'already-desc-ignored', title: '已按空闲降序但点了没有反应：只点一次，不算重新取了列表（沿用预热页面时据此重开）', page: { order: 'descending', ignoreSort: true },
+    expect: { sorted: false, clicks: ['descending:ignored'], order: 'descending', found: true, read: 10, lazyLoads: 0, reloads: 0 } },
   { id: 'ascending', title: '当前按空闲升序（候选在最后一批）：点一次降序箭头', page: { order: 'ascending' },
-    expect: { sorted: true, clicks: ['descending'], order: 'descending', found: true, read: 10, lazyLoads: 0 } },
+    expect: { sorted: true, clicks: ['descending'], order: 'descending', found: true, read: 10, lazyLoads: 0, reloads: 1 } },
   { id: 'click-ignored', title: '点了没有变成降序：只点两次，按原顺序滚动找到候选', page: { ignoreSort: true },
     expect: { sorted: false, clicks: ['descending:ignored', 'descending:ignored'], order: '', found: true, minLazyLoads: 1 } },
   { id: 'renamed-header', title: '表头文字不是「空闲GPU」：不点击，按原顺序找', page: { label: '空闲GPU/总数' },
@@ -105,7 +107,7 @@ export async function runIdleSortScenario(Adapter, scenario, open) {
 }
 export function checkIdleSortExpectation(scenario, result) {
   const expect = scenario.expect, problems = result.error ? ['error ' + result.error] : [];
-  for (const key of ['sorted', 'order', 'found', 'exhausted', 'read', 'lazyLoads'])
+  for (const key of ['sorted', 'order', 'found', 'exhausted', 'read', 'lazyLoads', 'reloads'])
     if (key in expect && result[key] !== expect[key]) problems.push(key + ' ' + JSON.stringify(result[key]) + ' ≠ ' + JSON.stringify(expect[key]));
   if (JSON.stringify(result.clicks) !== JSON.stringify(expect.clicks)) problems.push('clicks ' + JSON.stringify(result.clicks) + ' ≠ ' + JSON.stringify(expect.clicks));
   if ('minLazyLoads' in expect && result.lazyLoads < expect.minLazyLoads) problems.push('lazyLoads ' + result.lazyLoads + ' < ' + expect.minLazyLoads);

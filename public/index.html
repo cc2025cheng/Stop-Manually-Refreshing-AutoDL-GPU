@@ -138,11 +138,11 @@
             <p id="budget-status" class="notice" role="status">可在「AutoDL 账户」连接余额 Token。</p><button id="refresh-budget-wallet" type="button" class="button small" disabled>刷新余额</button>
           </div>
           <label>检查间隔 <span class="unit">秒</span><input name="pollSeconds" type="number" min="1" max="600" step="1" value="1" required aria-describedby="scan-hint"></label>
-          <label>扫描方式<select name="scanMethod" aria-describedby="scan-hint"><option value="api" selected>快速扫描：网站主机列表接口，读不出时改读页面</option><option value="page">只读页面</option></select></label>
+          <label>扫描方式<select name="scanMethod" aria-describedby="scan-hint"><option value="api" selected>快速扫描：只用网站主机列表接口，不改读页面</option><option value="page">只读页面</option></select></label>
           <div class="field-grid scan-scope-row"><label>每轮扫描范围<select name="scanScope" aria-describedby="scan-hint"><option value="first-page">首页优先，定期完整检查</option><option value="full" selected>每轮完整检查</option></select></label><label hidden><span id="full-scan-label" data-scan-term="interval">完整检查间隔</span> <span class="unit">秒</span><input name="fullScanSeconds" type="number" min="10" max="3600" step="1" value="60" required disabled aria-describedby="scan-hint"></label></div>
           <div id="scan-hint" class="hint scan-hint">
             <p><b>检查间隔</b>：隔几秒查一次。</p>
-            <p><b>快速扫描</b>：用网站内部接口读主机列表，几秒读完；读不出时改读页面。</p>
+            <p><b>快速扫描</b>：用网站内部接口读主机列表，几秒读完；读不出时下一轮再读，不改读页面。自动新建找到卡后也用网站接口直接下单。</p>
             <p><b>只读页面</b>：一页页翻列表，主机多时一轮约一分钟。</p>
             <p><b data-scan-term="full">每轮完整检查</b>：每轮都看完全部主机。</p>
             <p><b data-scan-term="first-page">首页优先，定期完整检查</b>：平时只看第一页，定期再看完全部。</p>

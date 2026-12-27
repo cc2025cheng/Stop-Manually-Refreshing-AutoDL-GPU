@@ -213,6 +213,9 @@ export const SUPPORT_NAVIGATION = {
   'clone-release': [
     at(details, '确认目标已释放', '仅已停止、已有明确回执且唯一绑定了非源目标的克隆任务才可能显示。先在官网确认确实释放；不是释放按钮。', ['释放确认按钮', '克隆目标已释放']),
   ],
+  'create-target-check': [
+    at(details, '已核对，允许新建同型号任务', '仅已停止、已唯一绑定目标实例的新建任务才显示。先在官网核对这台实例（保留或释放都可以）；确认后同型号的新任务会另外再租一台。不是释放按钮。', ['核对确认按钮', '允许新建同型号']),
+  ],
   'clone-conflict': [
     at(conflict, '查看原任务与日志', '创建本地监测任务遇到冲突时出现，打开原任务详情，不提交。', ['查看原任务']),
     at(conflict, '返回修改配置', '退出冲突弹窗，保留表单；不处理原任务。'),
@@ -317,7 +320,8 @@ export const SUPPORT_RELATED_NAVIGATION = {
     ['queue-actions', '恢复检查', taskCard], ['queue-actions', '继续核验', taskCard]],
   'detail-controls': [['queue', '详情与日志'], ['queue-actions', '暂停检查'], ['queue-actions', '恢复检查', details],
     ['queue-actions', '继续核验', details], ['queue-actions', '停止本地任务'], ['queue-recheck', '重新核对实例列表'],
-    ['instance-binding', '校验并绑定'], ['clone-disk', '提交人工数据核验'], ['clone-release', '确认目标已释放']],
+    ['instance-binding', '校验并绑定'], ['clone-disk', '提交人工数据核验'], ['clone-release', '确认目标已释放'],
+    ['create-target-check', '已核对，允许新建同型号任务']],
   'topbar-controls': [['login', 'AutoDL 账户'], ['notice-desktop', '开启桌面提醒'], ['appearance', '主题背景']],
   'deepseek-controls': [['deepseek', '配置 DeepSeek'], ['deepseek', 'API Key'], ['ai-settings-options', '模型 ID'],
     ['ai-settings-options', '超时（秒）'], ['ai-settings-options', '输出 Token 上限'], ['ai-settings-options', '启用 AI 选卡'],

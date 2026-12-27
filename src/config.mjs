@@ -15,11 +15,11 @@ export const POLL_SECONDS = Object.freeze({ min: 1, max: 600, default: 1 });
 // 首页优先：每轮只读各地区第一页（快速扫描只读按空闲排序的第一批主机），命中即核验；离上次完整检查结束满间隔再完整检查。
 // 默认 60 秒（2026-12-08 用户确认），不是测得的最优值：读页面时一次完整翻页要 15～65 秒，间隔从开始算或太短时几乎每轮都完整翻页。
 export const SCAN_SCOPES = ['full', 'first-page'];
-// 扫描方式：api＝用 AutoDL 网站新建页和克隆页自己的主机列表接口读完全部主机（非官方公开接口），不可用时本轮改读页面；page＝只读页面。
+// 扫描方式：api＝用 AutoDL 网站新建页和克隆页自己的主机列表接口读完全部主机（非官方公开接口），读不出时下一轮再用接口读，不改读页面；page＝只读页面。
 // 迁移克隆用接口时，源实例的镜像 CUDA 与数据盘容量仍从克隆页读取。
 export const SCAN_METHODS = ['page', 'api'];
 export const FULL_SCAN_SECONDS = Object.freeze({ min: 10, max: 3600, default: 60 });
-// 读页面时完整翻页的间隔（秒）：首页优先任务按自己的设置；每轮完整检查的快速扫描任务某一轮改读页面时按默认 60 秒，平时只读首页；
+// 读页面时完整翻页的间隔（秒）：首页优先任务按自己的设置；每轮完整检查的快速扫描任务读页面时（只有设了价格上限的才读页面）按默认 60 秒，平时只读首页；
 // 只读页面且每轮完整翻页的任务没有间隔（null）。
 export function pageFullSeconds(config) {
   if (config.scanScope === 'first-page') return config.fullScanSeconds;

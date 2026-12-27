@@ -313,8 +313,57 @@ try {
   assert.deepEqual(swapped.submitRejections.map(r => r.operationId), [unclearOp.id]);
   assert.ok(swapped.logs.some(l => /用户确认未创建的提交记录/.test(l.message)));
 
+  // 2026-12-26 真实运行：新建任务已创建并绑定目标实例后被停止，弹窗只说「请在原任务中核对这台实例」，原任务里却没有可点的按钮。
+  // 现在弹窗指向原任务详情的按钮；用户核对并确认后，同型号的新任务可以启动，原回执保留，确认本身不提交任务。
+  app.store.patch(next, { state: 'cancelled' });
+  await page.evaluate(() => refresh());
+  await page.locator('[data-mode=create]').click();
+  await field('gpuModel').selectOption('RTX 4090');
+  await field('name').fill('再租一台 4090');
+  const targetCheck = page.locator('#detail-content [data-command="confirm-target-check"]');
+  const postsBeforeCheck = posts.length;
+  await start.click();
+  await dialog.waitFor({ state: 'visible' });
+  assert.equal(posts.length, postsBeforeCheck + 1);
+  assert.match(await page.locator('#conflict-help').textContent(), /synthetic-bound-target.*已核对，允许新建同型号任务.*另外再租一台/);
+  assert.equal(await page.locator('#replace-task').isHidden(), true);
+  await page.locator('#conflict-view').click();
+  await targetCheck.waitFor({ state: 'visible' });
+  assert.equal(await targetCheck.getAttribute('data-instance-id'), 'synthetic-bound-target');
+  const checkPrompts = [];
+  const answerCheck = async accept => {
+    await Promise.all([
+      page.waitForEvent('dialog').then(async confirmation => {
+        checkPrompts.push(confirmation.message());
+        if (accept) await confirmation.accept(); else await confirmation.dismiss();
+      }),
+      targetCheck.click(),
+    ]);
+  };
+  await answerCheck(false);
+  assert.equal(next.targetCheck, undefined);
+  await answerCheck(true);
+  await page.waitForFunction(() => {
+    const detail = document.querySelector('#detail-content');
+    return detail.textContent.includes('已确认核对目标实例') && !detail.querySelector('[data-command="confirm-target-check"]');
+  });
+  assert.equal(checkPrompts.length, 2); assert.match(checkPrompts[1], /synthetic-bound-target/); assert.match(checkPrompts[1], /另外再租一台/);
+  assert.equal(next.state, 'cancelled'); assert.equal(next.targetCheck.instanceId, 'synthetic-bound-target');
+  assert.equal(next.operation.receipt.instanceId, 'synthetic-bound-target');
+  assert.equal(posts.length, postsBeforeCheck + 1);
+  await page.locator('#close-dialog').click();
+  const [againResponse] = await Promise.all([
+    page.waitForResponse(response => new URL(response.url()).pathname === '/api/tasks' && response.request().method() === 'POST', { timeout: 10000 }),
+    start.click(),
+  ]);
+  const againResult = await againResponse.json();
+  assert.equal(againResponse.status(), 201, againResult.message);
+  const again = app.store.tasks()[0];
+  assert.equal(again.config.mode, 'create'); assert.equal(again.config.gpuModel, 'RTX 4090'); assert.equal(again.config.name, '再租一台 4090');
+  assert.equal(again.operation, null);
+
   assert.equal(app.store.data.notifications.length,0);assert.equal(forbiddenCalls,0);assert.deepEqual(blocked,[]);assert.deepEqual(errors,[]);
-   console.log('任务界面回归通过，覆盖点击启动付费任务、启动前校验、字段回车和直接提交表单无授权、显式重建、不明提交重新核对后保留记录并阻止重复创建、确认释放后手动启动同源克隆、确认未创建后解除提交记录并换型号另建同源克隆（列表有新实例时先逐个确认）、旧后台提示、队列和日志的刷新恢复，以及 320～1440px 布局。使用隔离会话和合成任务。');
+   console.log('任务界面回归通过，覆盖点击启动付费任务、启动前校验、字段回车和直接提交表单无授权、显式重建、不明提交重新核对后保留记录并阻止重复创建、确认释放后手动启动同源克隆、确认未创建后解除提交记录并换型号另建同源克隆（列表有新实例时先逐个确认）、已停止且已绑定目标的新建任务确认已核对后另建同型号任务、旧后台提示、队列和日志的刷新恢复，以及 320～1440px 布局。使用隔离会话和合成任务。');
 } finally {
   await browser?.close();await app?.close();const target=path.resolve(dir);
   assert.equal(path.dirname(target),path.resolve(os.tmpdir()));assert.ok(path.basename(target).startsWith('autodl-tasks-ui-isolated-'));fs.rmSync(target,{recursive:true,force:true});

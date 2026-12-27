@@ -25,6 +25,17 @@ function confirmedCloneRelease(task) {
   return release?.instanceId && release.instanceId === stoppedCloneTargetId(task)
     && Number.isFinite(release.confirmedAt) ? release : null;
 }
+// 已停止、已绑定目标实例的新建任务：用户核对这台实例后确认，同型号的新任务不再被它挡住（与 task-conflicts.mjs 一致）。
+function stoppedCreateTargetId(task) {
+  const receipt = task.operation?.receipt, id = receipt?.instanceId;
+  if (task.config.provider !== 'autodl' || task.config.mode !== 'create' || task.state !== 'cancelled'
+    || task.operation?.stage !== 'accepted' || !Number.isFinite(receipt?.acceptedAt) || typeof id !== 'string' || !id.trim()) return null;
+  return id;
+}
+function confirmedTargetCheck(task) {
+  const check = task.targetCheck;
+  return check?.instanceId && check.instanceId === stoppedCreateTargetId(task) && Number.isFinite(check.confirmedAt) ? check : null;
+}
 const canResume = task => !targetIsShared(task) && ['paused','attention','found','expired','reconciling'].includes(task.state)
   && (task.operation ? Boolean(task.operation.receipt?.instanceId) : task.state !== 'reconciling');
 const resumeLabel = task => task.operation?.receipt?.instanceId ? '继续核验' : '恢复检查';
@@ -343,10 +354,10 @@ function renderTasks(){
   $('#metric-attention-hint').hidden = attentionCount === 0;
   $('#task-count').textContent=tasks.length;
   const html=tasks.length?tasks.map(t=>{
-    const c=t.config, release=confirmedCloneRelease(t), targetId=t.operation?.receipt?.instanceId || t.result?.id;
-    const progress=release?'已确认目标释放':t.state==='completed'?(t.lastProgress || (c.mode==='clone'?(c.copyDataDisk!==false?'数据盘复制完成，目标 GPU 实例已运行':'系统盘克隆完成，目标 GPU 实例已运行（未复制数据盘）'):'目标 GPU 实例已运行')):(t.lastError || t.balanceLow?.message || t.lastProgress || t.lastScan?.summary || '等待资源检查');
+    const c=t.config, release=confirmedCloneRelease(t), targetChecked=confirmedTargetCheck(t), targetId=t.operation?.receipt?.instanceId || t.result?.id;
+    const progress=release?'已确认目标释放':targetChecked?'已确认核对目标实例':t.state==='completed'?(t.lastProgress || (c.mode==='clone'?(c.copyDataDisk!==false?'数据盘复制完成，目标 GPU 实例已运行':'系统盘克隆完成，目标 GPU 实例已运行（未复制数据盘）'):'目标 GPU 实例已运行')):(t.lastError || t.balanceLow?.message || t.lastProgress || t.lastScan?.summary || '等待资源检查');
     const resume=canResume(t)?`<button class="text-button" data-command="resume" data-id="${t.id}">${resumeLabel(t)}</button>`:'';
-    return `<article class="task-card"><div class="task-top"><h3 title="${esc(c.name)}">${esc(c.name)}</h3>${badge(t.state)}</div><div class="task-meta"><span>${c.mode==='clone'?'迁移克隆':'新建实例'}</span><span>${esc(gpuModelText(c))} × ${c.gpuCount}</span><span>${esc(c.regions.join(' / '))}</span><span>${esc(taskCuda(t))}</span>${c.mode==='create'&&c.imageSource&&c.imageSource!=='official'?`<span>${esc(imageTitle(c))}</span>`:''}</div><div class="task-progress${!release&&(t.lastError||t.balanceLow)?' error':''}">${esc(progress)}</div><div class="task-bottom"><small>检查 ${t.attempts} 次 · ${c.pollSeconds}s 间隔 · ${esc(scanLabel(c))}<br>${targetId?`实例 ${esc(targetId)}`:`更新于 ${time(t.updatedAt)}`}</small><div class="task-buttons">${ACTIVE.includes(t.state)?`<button class="text-button" data-command="pause" data-id="${t.id}">暂停</button>`:''}${resume}<button class="text-button" data-detail="${t.id}">详情与日志 ↗</button></div></div></article>`;
+    return `<article class="task-card"><div class="task-top"><h3 title="${esc(c.name)}">${esc(c.name)}</h3>${badge(t.state)}</div><div class="task-meta"><span>${c.mode==='clone'?'迁移克隆':'新建实例'}</span><span>${esc(gpuModelText(c))} × ${c.gpuCount}</span><span>${esc(c.regions.join(' / '))}</span><span>${esc(taskCuda(t))}</span>${c.mode==='create'&&c.imageSource&&c.imageSource!=='official'?`<span>${esc(imageTitle(c))}</span>`:''}</div><div class="task-progress${!release&&!targetChecked&&(t.lastError||t.balanceLow)?' error':''}">${esc(progress)}</div><div class="task-bottom"><small>检查 ${t.attempts} 次 · ${c.pollSeconds}s 间隔 · ${esc(scanLabel(c))}<br>${targetId?`实例 ${esc(targetId)}`:`更新于 ${time(t.updatedAt)}`}</small><div class="task-buttons">${ACTIVE.includes(t.state)?`<button class="text-button" data-command="pause" data-id="${t.id}">暂停</button>`:''}${resume}<button class="text-button" data-detail="${t.id}">详情与日志 ↗</button></div></div></article>`;
   }).join(''):`<div class="empty"><div class="empty-icon">◫</div><h3>第一张 GPU，从这里等起</h3><p>配置一个新建或迁移任务。<br>先连接 AutoDL，再建立仅监测或自动执行任务。</p></div>`;
   replaceKeeping($('#tasks'),html);
   renderQueueToggle();
@@ -382,7 +393,8 @@ function renderDetail(){
   $('#detail-title').textContent=c.name;
   const targetId = t.operation?.receipt?.instanceId;
   const stoppedTargetId = stoppedCloneTargetId(t), release = confirmedCloneRelease(t);
-  const submissionStatus = release ? '已确认目标释放' : t.operation
+  const createTargetId = stoppedCreateTargetId(t), targetChecked = confirmedTargetCheck(t), settled = release || targetChecked;
+  const submissionStatus = release ? '已确认目标释放' : targetChecked ? '已确认核对目标实例' : t.operation
     ? ({intent:'操作意图已保存',click_started:'已进入点击，结果需核对',accepted:'已提交，继续核对实例'}[t.operation.stage] || t.operation.stage)
     : '尚未提交';
   let releaseAction = '';
@@ -392,7 +404,13 @@ function renderDetail(){
       : `<div class="notice"><p>如果已在 AutoDL 释放这台目标实例，可确认释放后用同一个源实例新建任务。</p>
         <button type="button" class="button small" data-command="confirm-clone-release" data-id="${esc(t.id)}" data-instance-id="${esc(stoppedTargetId)}">确认目标已释放</button></div>`;
   }
-  const html=`<div id="detail-state">${badge(t.state)} 真实 AutoDL 任务 · ${c.action==='execute'?'发现后自动提交':'仅监测通知'}</div><div class="detail-grid"><div><small>资源条件</small>${esc(gpuModelText(c))} × ${c.gpuCount} / ${esc(taskCuda(t))}<br>${esc(c.regions.join('、'))}<br>${c.pollSeconds}s 检查间隔 · ${esc(scanLabel(c))}</div><div><small>${c.pricePolicy==='official'?'平台报价':'单价边界'}</small>${c.pricePolicy==='official'?(t.quote?`按平台报价：单卡 ¥${esc(t.quote.host?.price)}/时<br>配置 ¥${esc(t.quote.hourly)}/时，磁盘 ¥${esc(t.quote.storageDaily)}/日`:'按提交时的平台报价，等待完整报价'):`单卡 ≤ ¥${esc(c.maxGpuHourly)}/时<br>配置总价 ≤ ¥${esc(c.maxTotalHourly)}/时，磁盘 ≤ ¥${esc(c.maxStorageDaily)}/日`}</div><div><small>${c.mode==='clone'?'源实例':imageTitle(c)}</small>${esc(c.mode==='clone'?c.sourceId:imageText(c)||'待核对')}${c.mode==='clone'?(t.source?'<br>源实例 '+esc(t.source.gpuModel||'型号未知')+' × '+esc(t.source.gpuCount??'?')+' · '+esc(t.source.sourceCuda?'CUDA '+t.source.sourceCuda:'CUDA 待读取')+'（只读）':'')+'<br>'+(c.copyDataDisk!==false?'含数据盘复制':'仅系统盘，未复制数据盘'):''}</div><div><small>提交状态</small>${esc(submissionStatus)}${targetId?'<br>'+esc(targetId):''}${release?'<br>'+time(release.confirmedAt,true):''}</div></div>${t.balanceCheck?.pendingQuote?'<p class="dialog-note">余额接口已连接，等待完整官方报价后判断是否充足；提交前会重新核对。</p>':t.balanceCheck?`<p class="dialog-note">最近余额预检：可用 ¥${esc(t.balanceCheck.available)} / 所需 ¥${esc(t.balanceCheck.required)}，按${t.balanceCheck.basis==='limits'?'价格上限':'实际报价'}及预计 ${esc(t.balanceCheck.hours)} 小时估算，${t.balanceCheck.includeVouchers?'含':'不含'}代金券。预检于 ${time(t.balanceCheck.checkedAt,true)}。</p>`:''}${!release&&t.lastError?`<div class="notice">${esc(t.lastError)}</div>`:''}${(t.hostCooldowns||[]).some(r=>r.until>appState.now)?`<p class="dialog-note">暂不选择的主机（最近被平台拒绝下单，到时自动恢复）：${(t.hostCooldowns||[]).filter(r=>r.until>appState.now).map(r=>esc(r.hostNumber||r.hostId)+' 约 '+Math.max(1,Math.ceil((r.until-appState.now)/60000))+' 分钟后，'+esc(r.reason)).join('；')}</p>`:''}${t.quote?`<p class="dialog-note">最后报价：配置 ¥${t.quote.hourly}/时，磁盘 ¥${t.quote.storageDaily}/日，额外扩容 ${t.quote.extraDiskGB} GB。报价不是总消费封顶；任务完成后云端实例会持续运行。</p>`:''}<div class="detail-actions">${ACTIVE.includes(t.state)?`<button class="button small" data-command="pause" data-id="${t.id}">暂停检查</button>`:''}${canResume(t)?`<button class="button small" data-command="resume" data-id="${t.id}">${resumeLabel(t)}</button>`:''}${!['completed','cancelled'].includes(t.state)?`<button class="button small danger" data-command="cancel" data-id="${t.id}">停止本地任务</button>`:''}</div>${['click_started','accepted'].includes(t.operation?.stage)&&!t.operation.receipt?.instanceId&&['attention','reconciling','paused','cancelled'].includes(t.state)?`<form class="inline-form" id="attach-form"><label>核对 AutoDL 后，填写此次创建的目标实例 ID<input name="instanceId" placeholder="目标完整 ID，不是源实例" required></label><button class="button small" type="submit">校验并绑定</button></form>`:''}${t.operation&&!t.operation.receipt?.instanceId&&['click_started','accepted'].includes(t.operation.stage)&&['attention','reconciling','paused','cancelled'].includes(t.state)?`<div class="notice"><p>点击后至少等 2 分钟再读取实例列表。暂未看到新增实例时，保留提交记录并阻止重复创建。</p><button type="button" class="button small" data-command="recheck" data-id="${t.id}">重新核对实例列表</button></div><div class="notice"><p>已在 AutoDL 确认这次点击没有创建实例（例如平台提示已租满）时，可以解除这条提交记录，之后恢复任务或新建任务。解除前会再读一次实例列表；30 分钟内出现与任务相符的新实例，仍会停止自动提交。实例已经创建时，请改为绑定实例 ID。</p><button type="button" class="button small danger" data-command="release-submission" data-id="${t.id}" data-operation-id="${esc(t.operation.id||'')}">确认未创建，解除提交记录</button></div>`:''}${releaseAction}${t.operation?.receipt?.instanceId&&!targetIsShared(t)&&c.mode==='clone'&&c.copyDataDisk!==false&&['attention','verifying','paused'].includes(t.state)?`<div class="notice"><p>若页面没有明确的复制完成状态，请登录目标实例确认数据盘文件完整，再点下方按钮。不要仅凭开机成功确认。</p><label class="check-label"><input type="checkbox" id="data-confirmed">我已检查目标数据盘，数据复制完整</label><button type="button" class="button small" data-command="verify-data" data-id="${t.id}">提交人工数据核验</button></div>`:''}<div class="logs"><h3>运行日志 <span class="count">${t.logs.length}</span></h3><div class="log-list">${[...t.logs].reverse().map(l=>`<div class="log ${esc(l.level)}" data-key="${esc(l.at+':'+l.message.slice(0,40))}"><time>${time(l.at)}</time><span>${esc(l.message)}</span></div>`).join('')}</div></div>`;
+  if (createTargetId && !targetChecked) {
+    releaseAction = targetIsShared(t)
+      ? '<p class="notice">这台目标实例也被其他任务绑定，请先到 AutoDL 核对归属。</p>'
+      : `<div class="notice"><p>这次提交已创建并绑定目标实例。任务停止后不再核验它，这条提交记录会继续挡住同型号的新任务。请先到 AutoDL「容器实例」核对这台实例（保留还是释放由你决定），再点下方按钮；之后可以用相同型号新建任务，新任务找到空卡后会另外再租一台。</p>
+        <button type="button" class="button small" data-command="confirm-target-check" data-id="${esc(t.id)}" data-instance-id="${esc(createTargetId)}">已核对，允许新建同型号任务</button></div>`;
+  }
+  const html=`<div id="detail-state">${badge(t.state)} 真实 AutoDL 任务 · ${c.action==='execute'?'发现后自动提交':'仅监测通知'}</div><div class="detail-grid"><div><small>资源条件</small>${esc(gpuModelText(c))} × ${c.gpuCount} / ${esc(taskCuda(t))}<br>${esc(c.regions.join('、'))}<br>${c.pollSeconds}s 检查间隔 · ${esc(scanLabel(c))}</div><div><small>${c.pricePolicy==='official'?'平台报价':'单价边界'}</small>${c.pricePolicy==='official'?(t.quote?`按平台报价：单卡 ¥${esc(t.quote.host?.price)}/时<br>配置 ¥${esc(t.quote.hourly)}/时，磁盘 ¥${esc(t.quote.storageDaily)}/日`:'按提交时的平台报价，等待完整报价'):`单卡 ≤ ¥${esc(c.maxGpuHourly)}/时<br>配置总价 ≤ ¥${esc(c.maxTotalHourly)}/时，磁盘 ≤ ¥${esc(c.maxStorageDaily)}/日`}</div><div><small>${c.mode==='clone'?'源实例':imageTitle(c)}</small>${esc(c.mode==='clone'?c.sourceId:imageText(c)||'待核对')}${c.mode==='clone'?(t.source?'<br>源实例 '+esc(t.source.gpuModel||'型号未知')+' × '+esc(t.source.gpuCount??'?')+' · '+esc(t.source.sourceCuda?'CUDA '+t.source.sourceCuda:'CUDA 待读取')+'（只读）':'')+'<br>'+(c.copyDataDisk!==false?'含数据盘复制':'仅系统盘，未复制数据盘'):''}</div><div><small>提交状态</small>${esc(submissionStatus)}${targetId?'<br>'+esc(targetId):''}${settled?'<br>'+time(settled.confirmedAt,true):''}</div></div>${t.balanceCheck?.pendingQuote?'<p class="dialog-note">余额接口已连接，等待完整官方报价后判断是否充足；提交前会重新核对。</p>':t.balanceCheck?`<p class="dialog-note">最近余额预检：可用 ¥${esc(t.balanceCheck.available)} / 所需 ¥${esc(t.balanceCheck.required)}，按${t.balanceCheck.basis==='limits'?'价格上限':'实际报价'}及预计 ${esc(t.balanceCheck.hours)} 小时估算，${t.balanceCheck.includeVouchers?'含':'不含'}代金券。预检于 ${time(t.balanceCheck.checkedAt,true)}。</p>`:''}${!settled&&t.lastError?`<div class="notice">${esc(t.lastError)}</div>`:''}${(t.hostCooldowns||[]).some(r=>r.until>appState.now)?`<p class="dialog-note">暂不选择的主机（最近被平台拒绝下单，到时自动恢复）：${(t.hostCooldowns||[]).filter(r=>r.until>appState.now).map(r=>esc(r.hostNumber||r.hostId)+' 约 '+Math.max(1,Math.ceil((r.until-appState.now)/60000))+' 分钟后，'+esc(r.reason)).join('；')}</p>`:''}${t.quote?`<p class="dialog-note">最后报价${t.quote.method==='api'?'（接口下单，按接口原价估算，未计会员折扣）':''}：配置 ¥${t.quote.hourly}/时，磁盘 ¥${t.quote.storageDaily}/日，额外扩容 ${t.quote.extraDiskGB} GB。报价不是总消费封顶；任务完成后云端实例会持续运行。</p>`:''}<div class="detail-actions">${ACTIVE.includes(t.state)?`<button class="button small" data-command="pause" data-id="${t.id}">暂停检查</button>`:''}${canResume(t)?`<button class="button small" data-command="resume" data-id="${t.id}">${resumeLabel(t)}</button>`:''}${!['completed','cancelled'].includes(t.state)?`<button class="button small danger" data-command="cancel" data-id="${t.id}">停止本地任务</button>`:''}</div>${['click_started','accepted'].includes(t.operation?.stage)&&!t.operation.receipt?.instanceId&&['attention','reconciling','paused','cancelled'].includes(t.state)?`<form class="inline-form" id="attach-form"><label>核对 AutoDL 后，填写此次创建的目标实例 ID<input name="instanceId" placeholder="目标完整 ID，不是源实例" required></label><button class="button small" type="submit">校验并绑定</button></form>`:''}${t.operation&&!t.operation.receipt?.instanceId&&['click_started','accepted'].includes(t.operation.stage)&&['attention','reconciling','paused','cancelled'].includes(t.state)?`<div class="notice"><p>点击后至少等 2 分钟再读取实例列表。暂未看到新增实例时，保留提交记录并阻止重复创建。</p><button type="button" class="button small" data-command="recheck" data-id="${t.id}">重新核对实例列表</button></div><div class="notice"><p>已在 AutoDL 确认这次点击没有创建实例（例如平台提示已租满）时，可以解除这条提交记录，之后恢复任务或新建任务。解除前会再读一次实例列表；30 分钟内出现与任务相符的新实例，仍会停止自动提交。实例已经创建时，请改为绑定实例 ID。</p><button type="button" class="button small danger" data-command="release-submission" data-id="${t.id}" data-operation-id="${esc(t.operation.id||'')}">确认未创建，解除提交记录</button></div>`:''}${releaseAction}${t.operation?.receipt?.instanceId&&!targetIsShared(t)&&c.mode==='clone'&&c.copyDataDisk!==false&&['attention','verifying','paused'].includes(t.state)?`<div class="notice"><p>若页面没有明确的复制完成状态，请登录目标实例确认数据盘文件完整，再点下方按钮。不要仅凭开机成功确认。</p><label class="check-label"><input type="checkbox" id="data-confirmed">我已检查目标数据盘，数据复制完整</label><button type="button" class="button small" data-command="verify-data" data-id="${t.id}">提交人工数据核验</button></div>`:''}<div class="logs"><h3>运行日志 <span class="count">${t.logs.length}</span></h3><div class="log-list">${[...t.logs].reverse().map(l=>`<div class="log ${esc(l.level)}" data-key="${esc(l.at+':'+l.message.slice(0,40))}"><time>${time(l.at)}</time><span>${esc(l.message)}</span></div>`).join('')}</div></div>`;
   const content=$('#detail-content');if(content.dataset.html===html)return;
   // 记下日志区里看到的第一条，重写后把它放回同一位置；位于最上方时保持在最上方，便于看到新日志。
   const dialog=$('#task-dialog'),oldList=content.querySelector('.log-list'),dialogTop=dialog.scrollTop;
@@ -445,6 +463,10 @@ async function perform(command,id,data={}){
     if (!data.instanceId || !confirm(`请确认目标实例 ${data.instanceId} 已在 AutoDL 释放。确认后可用同一个源实例新建克隆任务。`)) return;
     data.confirmed = true;
   }
+  if (command === 'confirm-target-check') {
+    if (!data.instanceId || !confirm(`请确认已在 AutoDL「容器实例」核对目标实例 ${data.instanceId}（保留或已释放都可以）。\n\n确认后，这条提交记录不再挡住相同型号的新任务；新任务找到空卡后会另外再租一台。原任务的提交回执和日志保留。\n\n继续？`)) return;
+    data.confirmed = true;
+  }
   try {
     let result = await api(`/api/tasks/${id}/${command}`, data);
     if (command === 'release-submission' && result.result?.released === false) {
@@ -464,6 +486,7 @@ async function perform(command,id,data={}){
     let message = '任务已更新';
     if (command === 'attach') message = '目标实例已绑定';
     if (command === 'confirm-clone-release') message = '已确认目标释放，可以返回原表单启动新任务';
+    if (command === 'confirm-target-check') message = '已确认核对目标实例，可以返回原表单启动新任务';
     if (command === 'recheck') {
       const extra = result.result?.extra || [];
       message = extra.length ? '发现提交前没有的实例 '+extra.slice(0,3).map(i=>i.id).join('、')+'，请核对后绑定'
@@ -571,7 +594,7 @@ function taskPayload(form=$('#task-form')) {
 function showTaskConflict(error, data) {
   const previous=appState.tasks.find(t=>t.config.mode===data.mode
     && (data.mode==='clone'?t.config.sourceId===data.sourceId:taskGpuModels(t.config).some(model=>taskGpuModels(data).some(selected=>gpuIdentity(model)===gpuIdentity(selected))))
-    && (!['cancelled','expired','completed','found'].includes(t.state)||(t.operation&&t.state!=='completed'&&!confirmedCloneRelease(t))));
+    && (!['cancelled','expired','completed','found'].includes(t.state)||(t.operation&&t.state!=='completed'&&!confirmedCloneRelease(t)&&!confirmedTargetCheck(t))));
   const conflict=error.conflict||(previous?{id:previous.id,name:previous.config.name,state:previous.state,
     gpuModel:previous.config.gpuModel,gpuModels:previous.config.gpuModels,cuda:previous.config.cuda,musa:previous.config.musa,mode:previous.config.mode,regions:previous.config.regions,
     lastError:previous.lastError,hasOperation:!!previous.operation,replaceable:false}:null);
@@ -591,7 +614,9 @@ function showTaskConflict(error, data) {
     if (conflict.mode === 'clone') help += conflict.state === 'cancelled'
       ? '若已在 AutoDL 释放该实例，请在原任务详情中确认释放。'
       : '若已在 AutoDL 释放该实例，请停止旧任务，再在详情中确认释放。';
-    else help += '请在原任务中核对这台实例。';
+    else help += conflict.state === 'cancelled'
+      ? '请先到 AutoDL 核对这台实例，再在原任务详情中点「已核对，允许新建同型号任务」，然后回来启动当前任务；新任务会另外再租一台。'
+      : '请在原任务中核对这台实例；不再需要原任务时先停止它，再在详情中确认已核对。';
   } else if (conflict.hasOperation) {
     help = '原任务有一笔待核对的提交。请先到 AutoDL 核对：已创建就在原任务中绑定目标实例；暂未看到实例时，可在原任务中重新读取列表；确认这次点击没有创建实例时，可在原任务详情中解除提交记录，再回来启动当前任务。';
   }

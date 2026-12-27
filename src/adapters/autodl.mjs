@@ -7,10 +7,12 @@ import { parseHostRow, parseInstanceRow, parseQuoteText, parseGpuStockLabel, isG
 import { SESSION_DETAILS, IMAGE_VERIFICATION_MESSAGE, classifySessionSnapshot, readSessionSnapshot, isNetworkAccessDenied, isInstanceListUrl, isSubAccountHomeUrl, hasSubAccountSession } from './autodl-session.mjs';
 import { validateCloneSource } from '../instances.mjs';
 import { pageFullSeconds } from '../config.mjs';
-import { MUSA_REGION, normalizeImagePrefix, imageLevelName, imageLabel, imageCuda, imageMusa, musaForDriver, exactImagePath, createImageSource } from '../images.mjs';
+import { MUSA_REGION, normalizeImagePrefix, imageLevelName, imageLabel, imageCuda, imageMusa, musaForDriver, exactImagePath, createImageSource, imageRefKey } from '../images.mjs';
 import { customImageMethods } from './autodl-images.mjs';
 import { readRegionUnitPrices } from './autodl-unit-prices.mjs';
-import { MACHINE_LIST, REGION_LIST, pageApiRequest, apiFailure, regionSigns, regionSignMap, machineQuery, machinePage, hostFromMachine, hostRoute, compareHosts } from './autodl-api.mjs';
+import { MACHINE_LIST, REGION_LIST, pageApiRequest, apiFailure, apiLoginProblem, regionSigns, regionSignMap, machineQuery, machinePage, hostFromMachine, hostRoute, compareHosts,
+  ORDER_CREATE, OFFICIAL_IMAGES, PRIVATE_IMAGES, INSTANCE_LIST, INSTANCE_EXIST, INSTANCE_ID, ORDER_CODES, apiOrderApplies, imageQuery, officialImage, privateImage,
+  diskDaily, instanceQuery, instanceFromRow, orderBody, orderOutcome } from './autodl-api.mjs';
 const BASE = 'https://www.autodl.com';
 const LIST = `${BASE}/console/instance/list`;
 const SUB_ACCOUNT_HOME = `${BASE}/console/subHome`;
@@ -321,25 +323,35 @@ function describeModelFilter(options) {
     unknown.length ? '状态无法确认 ' + unknown.slice(0, 8).join('、') : '',
     options.some(option => option.target) ? '' : '未找到目标型号'].filter(Boolean).join('；');
 }
-// 提交与准备只操作用户可见 DOM，在页面上核对后点击；不调用下单或实例管理接口。扫描可选快速扫描，只读主机列表接口。
+// 提交：页面提交在可见 DOM 上核对后点击；符合接口下单范围（apiOrderApplies）的任务改用网站新建页自己的下单接口，只发一次（见 apiPrepare、apiSubmit）。
+// 不调用实例管理接口（开关机、释放等）。扫描可选快速扫描，只读主机列表接口。
 // 快速扫描（接口）：快速轮次按空闲 GPU 从多到少读第一页（100 台），只要 1 次请求；完整轮次按默认顺序读完全部主机。
 // 2026-12-01 真实运行：服务器的空闲排序不是严格从多到少，所以快速轮次不据此判断其余主机，也不记作完整检查，
-// 由定期的完整检查兜底；主机不超过 100 台时第一页就是全部，算完整检查。接口连续失败 3 次后改读页面 10 分钟再试。
-const API_PAGE_SIZE = 100, API_MAX_REQUESTS = 20, API_GAP_MS = 300, API_PAUSE_MS = 10 * 60000, API_FAILURES = 3, REGION_LIST_MAX_AGE = 10 * 60000;
+// 由定期的完整检查兜底；主机不超过 100 台时第一页就是全部，算完整检查。
+// 快速扫描只用接口（2026-12-27 用户要求）：读不出时这一轮不扫描，按出错退避后下一轮再用接口读，不改读页面（要读页面就选「只读页面」）。
+// 完整轮次读到的台数少于接口报的总数（翻页途中列表有变动）或读到请求上限时，照常用读到的主机，只是不记作完整检查。
+const API_PAGE_SIZE = 100, API_MAX_REQUESTS = 20, API_GAP_MS = 300, REGION_LIST_MAX_AGE = 10 * 60000;
+// 新建页预热（见 prewarm）：被打断或出错后 10 分钟内不再预热，免得每轮都花约 13 秒重开；别的任务的预热页面 2 分钟没人来看才接手。
+const WARM_PAUSE_MS = 10 * 60000, WARM_OWNER_MS = 2 * 60000;
+// 接口下单：候选必须来自本任务 20 秒内的快速扫描；实例列表每页 100 条、最多读 30 页（服务器可能把每页条数调小）；下单请求最多等 30 秒；官方镜像菜单缓存 10 分钟。
+const ORDER_SCAN_MAX_AGE = 20000, INSTANCE_PAGE_SIZE = 100, INSTANCE_MAX_PAGES = 30, ORDER_TIMEOUT_MS = 30000, IMAGE_TREE_MAX_AGE = 10 * 60000;
 // 读完全部主机时另写卡数（各主机 GPU 数之和），可与 AutoDL 型号菜单括号里的总卡数对照：菜单数的是卡，不是主机。
 // 快速轮次一批就读完全部主机（不超过 100 台）时写明；没找到候选时这一轮记作完整检查，所以不会再单独出现完整检查。
-function apiScanSummary({ config, hosts, combos, found, partial, quick = false, requests, ms, openMs = 0 }) {
+// shortfall：完整轮次没读全时写明读到多少台（见 apiProbe），这时不写卡数，免得和型号菜单的总卡数对不上。
+function apiScanSummary({ config, hosts, combos, found, partial, quick = false, shortfall = '', requests, ms, openMs = 0, pageMs = 0 }) {
   const models = gpuModelsOf(config), where = combos.map(row => row.region + (models.length > 1 ? ' / ' + row.model : '')
-    + (row.incompatible ? '（与源环境 CUDA 不兼容，已跳过）' : '（' + row.count + ' 台主机' + (!partial && Number.isFinite(row.cards) ? '，' + row.cards + ' 张卡' : '') + '）')).join('、');
+    + (row.incompatible ? '（与源环境 CUDA 不兼容，已跳过）' : '（' + row.count + ' 台主机' + (!partial && !shortfall && Number.isFinite(row.cards) ? '，' + row.cards + ' 张卡' : '') + '）')).join('、');
   // 找到候选的一轮不记作完整检查（引擎只在 complete 时更新完整检查时间），所以这时不写“记作完整检查”。
   const label = partial ? '快速检查（接口，按空闲排序读前 ' + hosts.length + ' 台）'
-    : quick ? '快速检查（接口）已读到全部主机' + (found ? '' : '，记作完整检查') : '完整检查（接口）';
-  // 迁移克隆的克隆页地址过期后要重新打开克隆页读取源实例，这段时间单独写出。
+    : quick ? '快速检查（接口）已读到全部主机' + (found ? '' : '，记作完整检查') : '完整检查（接口' + (shortfall ? '，' + shortfall : '') + '）';
+  // 迁移克隆的克隆页地址过期后要重新打开克隆页读取源实例，刚启动时要先打开新建页，这些时间单独写出。
   const head = label + '：' + models.join(' / ') + ' × ' + config.gpuCount + '，' + where
     + '，共读取 ' + hosts.length + ' 台主机，' + requests + ' 次请求，用时 ' + (ms / 1000).toFixed(1) + ' 秒'
-    + (openMs >= 100 ? '（另用 ' + (openMs / 1000).toFixed(1) + ' 秒打开克隆页读取源实例）' : '');
+    + (openMs >= 100 ? '（另用 ' + (openMs / 1000).toFixed(1) + ' 秒打开克隆页读取源实例）' : '')
+    + (pageMs >= 100 ? '（另用 ' + (pageMs / 1000).toFixed(1) + ' 秒打开 AutoDL 新建页）' : '');
   if (found) return head + '；找到合格候选，立即核验配置报价';
   if (partial) return head + '；未找到符合条件的主机，其余主机在完整检查时读取';
+  if (shortfall) return head + '；读到的主机里没有符合条件的，下一轮重新读取';
   return head + '；所选地区的主机均已读取，未找到符合条件的主机';
 }
 // 快速扫描试读的三个步骤。接口与页面各读一遍完整列表；单台主机地址只打开页面并读表格，不点击。
@@ -413,6 +425,8 @@ export class AutoDLBrowserAdapter {
     this.previouslyReady = false; this.sessionListWaitMs = 5000; this.checkboxTimeoutMs = 5000;
     // 点击“创建并开机”后的观察时长；按钮仍在加载时最多等到 clickLoadingMs。测试中可缩短。
     this.clickOutcomeMs = 15000; this.clickLoadingMs = 65000; this.clickPollMs = 100; this.rejectGraceMs = 1500; this.rejectRecheckMs = 4000;
+    // 接口下单：下单请求的等待上限；成功后查实例是否存在的次数和间隔（只用于日志）。测试中可缩短。
+    this.orderTimeoutMs = ORDER_TIMEOUT_MS; this.orderExistTries = 3; this.orderExistGapMs = 1000;
     // 平台拒绝后核对期间，原表单只差加载遮罩（未盖住提交按钮）时最多再等的总时长。
     this.rejectSettleMs = 10000;
     // 镜像菜单标签页：保留时长、复用时等待展开标记的上限；imageReuse=false 表示本次运行不再复用。
@@ -968,16 +982,17 @@ export class AutoDLBrowserAdapter {
   }
   // 快速扫描的候选按空闲 GPU 从多到少排序后再找：有空卡的主机排在最前，不必在约 170 行的滚动列表里往下找。
   // 只点表头「空闲GPU」的排序按钮（页面自己的排序，和手动点击相同）；按钮找不到或点了没有变成降序时，按原顺序找。
+  // 每次都让页面重新取一次列表：已是降序时页面不会重取，先点一次取消排序（Element Plus 再点降序箭头会取消），再点回降序。
+  // 沿用预热的新建页时列表可能是几分钟前取的（见 prewarm）。点了取消仍是降序，说明页面没有响应，不当作已重新排序。
+  idleHeader() { return this.page.locator('.el-table__header-wrapper th:visible').filter({ hasText: /^\s*空闲GPU\s*$/ }); }
+  async idleSortable() { const header = this.idleHeader(); return await header.count() === 1 && await header.locator('.sort-caret.descending').count() === 1; }
   async sortByIdle() {
-    const header = this.page.locator('.el-table__header-wrapper th:visible').filter({ hasText: /^\s*空闲GPU\s*$/ });
+    const header = this.idleHeader(), caret = header.locator('.sort-caret.descending');
     if (await header.count() !== 1) return false;
     const state = () => header.evaluate(th => th.classList.contains('descending') ? 'desc' : th.classList.contains('ascending') ? 'asc' : '');
-    for (let i = 0; i < 2 && await state() !== 'desc'; i++) {
-      const caret = header.locator('.sort-caret.descending');
-      if (await caret.count() !== 1) return false;
-      await caret.click();
-      await this.settle();
-    }
+    const click = async () => { if (await caret.count() !== 1) return false; await caret.click(); await this.settle(); return true; };
+    if (await state() === 'desc' && (!await click() || await state() === 'desc')) return false;
+    for (let i = 0; i < 2 && await state() !== 'desc'; i++) if (!await click()) return false;
     return await state() === 'desc';
   }
   // 当前列表之后是否还有内容：可用的下一页按钮，或尚未滚到底的表格。
@@ -1058,64 +1073,69 @@ export class AutoDLBrowserAdapter {
   // 扫描与准备都在落盘提交意图之前：页面被关闭、跳转或超时只结束本轮，按有限次数自动重试。
   async probe(t, options = {}) {
     try {
-      let note = '';
       // 有价格上限的任务读页面：接口价格未含会员折扣，可能把预算内的主机误判为超价。
       if (t.config.scanMethod === 'api' && t.config.pricePolicy === 'official') {
-        if (Date.now() < (this.apiPausedUntil || 0)) note = '快速扫描暂停中（接口此前连续失败），本轮读页面';
-        else {
-          // 迁移克隆先读源实例（克隆页地址仍有效时不打开页面）。这一步与读页面扫描相同：出错照常报告，不改读页面，也不计入接口失败。
-          const opening = Date.now(), source = t.config.mode === 'clone' ? await this.cloneSource(t) : null;
-          let fast;
-          try { fast = await this.apiProbe(t, { ...options, source, openMs: Date.now() - opening }); }
-          catch (error) {
-            // 请求途中页面跳转、刷新等：本轮改读页面，计入接口失败；本程序自己的错误照常抛出。
-            if (error instanceof AppError) throw error;
-            fast = this.apiFailed(isNavigating(error) ? '请求时页面跳转或刷新' : '请求时页面出错');
-          }
-          if (fast.observation) return fast.observation;
-          note = '快速扫描本轮不可用（' + fast.reason + '），改读页面';
+        // 迁移克隆先读源实例（克隆页地址仍有效时不打开页面）。这一步与读页面扫描相同：出错照常报告。
+        const opening = Date.now(), source = t.config.mode === 'clone' ? await this.cloneSource(t) : null;
+        let fast;
+        try { fast = await this.apiProbe(t, { ...options, source, openMs: Date.now() - opening }); }
+        catch (error) {
+          // 本程序自己的错误（登录失效、没有可用型号等）照常抛出；请求途中页面跳转、刷新等只算本轮没读出。
+          if (error instanceof AppError) throw error;
+          fast = { reason: isNavigating(error) ? '请求时页面跳转或刷新' : '请求时页面出错' };
         }
+        if (fast.observation) {
+          // 引擎监测的轮次没找到卡：趁这时预热新建页（见 prewarm），结果写进本轮日志。价格预览等其他调用不预热。
+          // 接口下单的任务另外先读好官方镜像菜单（见 orderWarm），找到卡时不必再等这次请求。
+          if (options.prewarm && !fast.found) await this.orderWarm(t);
+          const warmed = options.prewarm && !fast.found ? await this.prewarm(t) : '';
+          return warmed ? { ...fast.observation, summary: fast.observation.summary + '；' + warmed } : fast.observation;
+        }
+        // 接口说没有登录信息或登录已失效：打开新建页按页面核对登录（登录失效、人工验证照常报给用户），不读页面上的主机。
+        if (fast.login) await this.goto(`${BASE}/create`);
+        // 快速扫描只用接口：本轮读不出时不改读页面（要读页面就选「只读页面」），引擎按出错退避后下一轮再用接口读。
+        fail('API_SCAN_FAILED', '快速扫描本轮没读出主机列表（' + fast.reason + '），不改读页面；下一轮继续用接口读', { retryable: true });
       }
-      // 快速扫描任务读页面（接口暂停、本轮出错或有价格上限）时按引擎给的页面范围：每轮完整检查的任务也只读首页，定期才翻完全部页。
-      const observation = await this.probeRound(t, t.config.scanMethod === 'api' && options.pageScope ? { ...options, scope: options.pageScope } : options);
-      return note ? { ...observation, summary: note + '；' + observation.summary } : observation;
+      // 有价格上限的快速扫描任务读页面时按引擎给的页面范围：每轮完整检查的任务也只读首页，定期才翻完全部页。
+      return await this.probeRound(t, t.config.scanMethod === 'api' && options.pageScope ? { ...options, scope: options.pageScope } : options);
     } catch (error) { throw browserFault(error, this.page); }
   }
-  apiFailed(reason) {
-    this.apiFailures = (this.apiFailures || 0) + 1;
-    if (this.apiFailures >= API_FAILURES) { this.apiPausedUntil = Date.now() + API_PAUSE_MS; this.apiFailures = 0; }
-    return { reason };
+  // 在已登录的专用浏览器页面里调用网站自己的接口（快速扫描与接口下单共用）：相邻两次请求至少间隔 apiGapMs。
+  async apiCall(page, path, method = 'GET', body = null, timeoutMs = 0) {
+    const wait = (this.apiLastAt || 0) + (this.apiGapMs ?? API_GAP_MS) - Date.now();
+    if (wait > 0) await sleep(wait);
+    this.apiLastAt = Date.now();
+    return page.evaluate(pageApiRequest, { path, method, body, ...(timeoutMs ? { timeoutMs } : {}) });
   }
-  // 在已登录的专用浏览器页面里调用网站自己的主机列表接口。返回 { observation } 或 { reason }（本轮改读页面）。
+  // 在已登录的专用浏览器页面里调用网站自己的主机列表接口。返回 { observation }，或 { reason, login }（本轮没读出，不改读页面，见 probe）。
   // 只读主机列表，不点击，不下单；登录 Token 不离开浏览器。
   // 迁移克隆传入 source（克隆页读到的源实例）：克隆页与新建页用同一个主机列表接口和查询，按源地区、源环境 CUDA、数据盘容量筛选并排除源主机。
   async apiProbe(t, { scope = 'full', skip = () => false, source = null, openMs = 0 } = {}) {
     this.prepared = null; this.probed = null;
-    const c = t.config, started = Date.now(), wanted = gpuModelsOf(c);
+    const c = t.config, wanted = gpuModelsOf(c);
     // 与读页面相同：跳过与源环境 CUDA 不兼容的型号（例如源镜像 CUDA 低于 12.8 时的 Blackwell 型号）。
+    // 全都不兼容时读源实例那一步已经报错（CUDA_ARCH）；这里再挡一次，不当作接口没读出。
     const incompatible = source ? wanted.filter(model => archCudaProblem(model, source.sourceCuda)) : [];
     const models = wanted.filter(model => !incompatible.includes(model));
-    if (!models.length) return { reason: '所选型号都与源环境 CUDA 不兼容' };
-    const failed = reason => this.apiFailed(reason);
+    if (!models.length) fail('CUDA_ARCH', '所选型号（' + wanted.join('、') + '）都与源环境 CUDA ' + (source?.sourceCuda || '未知') + ' 不兼容；请改选其他 GPU 型号，或先在源实例中升级环境');
+    // login：接口说专用浏览器里没有登录信息或登录已失效（见 probe）。
+    const failed = (reason, reply = null) => ({ reason, login: apiLoginProblem(reply) });
     const page = await this.browser();
-    // 专用浏览器还没打开 AutoDL 页面（例如刚启动）：本轮读页面，下一轮起在已打开的页面里请求。
-    if (!page.url().startsWith(BASE + '/')) return { reason: '专用浏览器还没有打开 AutoDL 页面' };
+    // 专用浏览器还没打开 AutoDL 页面（例如刚启动）：先打开新建页（同时核对登录），不读页面上的主机，接着用接口读。
+    let pageMs = 0;
+    if (!page.url().startsWith(BASE + '/')) { const at = Date.now(); await this.goto(`${BASE}/create`); pageMs = Date.now() - at; }
+    const started = Date.now();
     let requests = 0;
-    const call = async (path, method = 'GET', body = null) => {
-      const wait = (this.apiLastAt || 0) + (this.apiGapMs ?? API_GAP_MS) - Date.now();
-      if (wait > 0) await sleep(wait);
-      this.apiLastAt = Date.now(); requests++;
-      return page.evaluate(pageApiRequest, { path, method, body });
-    };
+    const call = async (path, method = 'GET', body = null) => { requests++; return this.apiCall(page, path, method, body); };
     if (!this.regionCache || Date.now() - this.regionCache.at > REGION_LIST_MAX_AGE) {
       const list = await call(REGION_LIST);
-      if (!list.ok) return failed('地区列表：' + apiFailure(list));
+      if (!list.ok) return failed('地区列表：' + apiFailure(list), list);
       this.regionCache = { at: Date.now(), data: list.data };
     }
     const { byRegion, bySign } = regionSignMap(this.regionCache.data, c.regions);
     const missing = c.regions.filter(region => !byRegion.get(region).length);
-    // 只影响这个任务：本轮改读页面，不计入接口失败，以免暂停其他任务的快速扫描。
-    if (missing.length) { this.regionCache = null; return { reason: '接口地区列表里没有 ' + missing.join('、') }; }
+    // 所选地区不在接口地区列表里：本轮没读出，下一轮重新读地区列表。
+    if (missing.length) { this.regionCache = null; return failed('接口地区列表里没有 ' + missing.join('、')); }
     const signs = [...bySign.keys()];
     // sort 为 'idle-desc' 时只读第一页（快速轮次）；否则按默认顺序读完全部主机。
     const read = async sort => {
@@ -1123,7 +1143,7 @@ export class AutoDLBrowserAdapter {
       let total = null, ended = false;
       for (let pageIndex = 1; requests < API_MAX_REQUESTS; pageIndex++) {
         const result = await call(MACHINE_LIST, 'POST', machineQuery({ signs, models, gpuCount: c.gpuCount, pageIndex, pageSize: API_PAGE_SIZE, sort }));
-        if (!result.ok) return { error: apiFailure(result) };
+        if (!result.ok) return { error: apiFailure(result), reply: result };
         const { list, total: count } = machinePage(result.data);
         total = count ?? total;
         list.filter(row => row?.machine_id).forEach(row => rows.set(row.machine_id, row));
@@ -1134,11 +1154,11 @@ export class AutoDLBrowserAdapter {
       return { rows, total, ended };
     };
     const quick = scope === 'first-page', result = await read(quick ? 'idle-desc' : null);
-    if (result.error) return failed(result.error);
+    if (result.error) return failed(result.error, result.reply);
     const all = result.ended && (result.total === null || result.rows.size >= result.total);
-    if (!quick && !result.ended) return failed('读到请求上限仍未读完主机列表');
-    if (!quick && !all) return failed('接口没有读完全部主机（' + result.rows.size + ' / ' + result.total + '）');
-    // 网站更新后字段缺失或改名：读出来全是“无货、价格不符”，不能当作已检查完。本轮改读页面。
+    // 完整轮次没读全（翻页途中列表有变动，或读到请求上限）：照常用读到的主机找候选，摘要写明读到多少台，不记作完整检查。
+    const shortfall = quick || all ? '' : (result.ended ? '' : '达到单轮请求上限，') + '读到 ' + result.rows.size + (result.total !== null ? ' / ' + result.total : '') + ' 台';
+    // 网站更新后字段缺失或改名：读出来全是“无货、价格不符”，不能当作已检查完。本轮不用这些数据。
     const raw = [...result.rows.values()];
     const absent = pick => raw.length > 0 && raw.every(row => { const value = pick(row); return value === undefined || value === null || value === ''; });
     const lost = [['空闲 GPU', row => row.gpu_idle_num], ['实例数', row => row.max_instance_num], ['型号', row => row.gpu_name], ['驱动', row => row.driver_version],
@@ -1149,7 +1169,8 @@ export class AutoDLBrowserAdapter {
       .map(({ row, region }) => hostFromMachine(row, region));
     if (raw.length && !hosts.length) return failed('接口返回的主机地区代码对不上');
     if (hosts.length && !hosts.some(host => matchesGpu(host.gpuModel, c))) return failed('接口返回的主机型号与任务不符');
-    this.apiFailures = 0;
+    // 接口下单要用这一轮读到的原始数据（芯片厂商、CPU 架构、扩容单价）：只放在内存里，下一轮覆盖。
+    this.apiRows = apiOrderApplies(c) ? { taskId: t.id, at: Date.now(), rows: new Map(raw.map(row => [String(row.machine_id), row])) } : null;
     const combos = c.regions.flatMap(region => wanted.map(model => {
       if (incompatible.includes(model)) return { region, model, incompatible: true };
       const rows = hosts.filter(host => host.region === region && gpuKey(host.gpuModel) === gpuKey(model));
@@ -1158,17 +1179,210 @@ export class AutoDLBrowserAdapter {
     }));
     // 与引擎选候选一致：按任务全部型号、地区、卡数、驱动和容量判断（克隆另按源实例）；最近被拒绝的主机不算命中。
     const found = hosts.some(host => !skip(host) && !candidateReasons(host, c, source).length);
-    const ms = Date.now() - started, timing = { openMs, filterMs: 0, scanMs: ms, totalMs: openMs + ms, requests };
-    const partial = !all;
-    const summary = apiScanSummary({ config: c, hosts, combos, found, partial, quick, requests, ms, openMs });
-    // 只有读完全部主机才记作完整检查；快速轮次只读了第一页时由定期的完整检查兜底。
-    return { observation: { source, hosts, summary, scope, complete: !found && all, timing, method: 'api' } };
+    const ms = Date.now() - started, timing = { openMs: openMs + pageMs, filterMs: 0, scanMs: ms, totalMs: openMs + pageMs + ms, requests };
+    const partial = quick && !all;
+    const summary = apiScanSummary({ config: c, hosts, combos, found, partial, quick, shortfall, requests, ms, openMs, pageMs });
+    // 只有读完全部主机才记作完整检查；快速轮次只读了第一页、完整轮次没读全时，由之后的完整检查兜底。
+    return { observation: { source, hosts, summary, scope, complete: !found && all, timing, method: 'api' }, found };
   }
-  async prepare(t, candidate, source, options) {
-    try { return await this.prepareRound(t, candidate, source, options); } catch (error) { throw browserFault(error, this.page); }
+  async prepare(t, candidate, source, options = {}) {
+    const startedAt = Date.now();
+    // 接口下单（范围见 apiOrderApplies）：不开页面，直接用本轮快速扫描的数据准备。准备不了时什么都还没发出，本轮照常在页面上提交，日志写明原因。
+    let apiFallback = '';
+    if (!options.previewOnly && apiOrderApplies(t.config)) {
+      let api;
+      try { api = await this.apiPrepare(t, candidate, source); }
+      catch (error) { throw browserFault(error, this.page); }
+      if (api.quote) return api.quote;
+      const spent = Date.now() - startedAt;
+      apiFallback = api.fallback + (spent >= 50 ? '，用时 ' + (spent / 1000).toFixed(1) + ' 秒' : '');
+    }
+    // 页面报价沿用同一个对象（prepared 记着它），只补上接口下单没用上的原因。
+    const noted = quote => { if (apiFallback) quote.timing = { ...quote.timing, apiFallback }; return quote; };
+    const pageStarted = Date.now();
+    try { return noted(await this.prepareRound(t, candidate, source, { ...options, startedAt: pageStarted })); }
+    catch (error) { if (error?.code !== 'WARM_STALE') throw browserFault(error, this.page); }
+    // 沿用的预热页面没能重新取列表（这页已丢弃）：本轮马上照常重开新建页再准备一次，最差与不预热时相同；用时从第一次开始算。
+    try { return noted(await this.prepareRound(t, candidate, source, { ...options, startedAt: pageStarted, warmLost: true })); }
+    catch (error) { throw browserFault(error, this.page); }
+  }
+  // ---- 接口下单：不开新建页，用网站新建页自己的下单接口（api/v1/order/instance/create/payg）直接创建，只发一次 ----
+  // 接口下单的官方镜像菜单：没找到卡的轮次先读好（10 分钟内只读一次），找到卡时不必再等这次请求。只读，出错不影响扫描。
+  async orderWarm(t) {
+    const c = t.config, scan = this.apiRows;
+    if (!apiOrderApplies(c) || createImageSource(c) !== 'official' || scan?.taskId !== t.id) return;
+    const row = [...scan.rows.values()].find(row => row?.chip_corp === 'nvidia' && matchesGpu(String(row.gpu_name || ''), c)), page = this.page;
+    if (!row || !page || page.isClosed?.() || !page.url().startsWith(BASE + '/')) return;
+    try { await this.officialImageTree(page, imageQuery(row)); } catch {}
+  }
+  async officialImageTree(page, query) {
+    const key = JSON.stringify(query), cached = this.imageTrees?.get(key);
+    if (cached && Date.now() - cached.at <= IMAGE_TREE_MAX_AGE) return { data: cached.data, key };
+    const result = await this.apiCall(page, OFFICIAL_IMAGES, 'POST', query);
+    if (!result.ok) return { problem: '官方镜像列表：' + apiFailure(result) };
+    if (!Array.isArray(result.data)) return { problem: '官方镜像列表的格式无法识别' };
+    (this.imageTrees ??= new Map()).set(key, { at: Date.now(), data: result.data });
+    return { data: result.data, key };
+  }
+  // 下单用的镜像，与网站一样按这台主机的芯片和架构查询：官方镜像按任务的四级路径在官方镜像菜单里唯一匹配；
+  // 我的镜像按 UUID 在新建页的「我的镜像」列表里核对名称和 CUDA。返回 { uuid, label, base 或 private, key } 或 { problem }。
+  async orderImage(page, c, row) {
+    const query = imageQuery(row);
+    if (createImageSource(c) === 'official') {
+      const tree = await this.officialImageTree(page, query);
+      if (tree.problem) return tree;
+      const image = officialImage(tree.data, c.imagePath, c.cuda, row);
+      // 对不上时丢掉缓存，下次重读：镜像可能刚上新或下架。
+      if (image.problem) { this.imageTrees?.delete(tree.key); return image; }
+      return { uuid: image.uuid, label: image.label, base: image.uuid };
+    }
+    const result = await this.apiCall(page, PRIVATE_IMAGES, 'POST', query);
+    if (!result.ok) return { problem: '「我的镜像」列表：' + apiFailure(result) };
+    const image = privateImage(result.data, c.imageRef, c.cuda, row);
+    if (image.problem) return image;
+    return { uuid: image.uuid, label: image.name, private: image.uuid, key: imageRefKey('private', { name: image.name, id: image.uuid }, image.cuda) };
+  }
+  // 用实例列表接口读全部实例（与实例列表页同一个接口和默认查询），作为下单前的对账基线，也用于被拒后的核对。返回 { rows } 或 { problem }。
+  async apiInstances(page) {
+    const rows = new Map();
+    let total = null;
+    for (let index = 1; index <= INSTANCE_MAX_PAGES; index++) {
+      const result = await this.apiCall(page, INSTANCE_LIST, 'POST', instanceQuery(index, INSTANCE_PAGE_SIZE));
+      if (!result.ok) return { problem: '实例列表：' + apiFailure(result) };
+      if (!Array.isArray(result.data?.list)) return { problem: '实例列表的格式无法识别' };
+      const { list, total: count } = machinePage(result.data), before = rows.size;
+      total = count ?? total;
+      for (const instance of list.map(instanceFromRow)) {
+        // 读不出实例 ID 就无法对账。
+        if (!INSTANCE_ID.test(instance.id)) return { problem: '实例列表接口返回的实例 ID 无法识别' };
+        rows.set(instance.id, instance);
+      }
+      // 读到空页，或已读到总数：读完。不知道总数时只按空页判断读完（服务器可能把每页条数调小）。
+      if (list.length && !(total !== null && rows.size >= total)) {
+        if (rows.size === before) return { problem: '实例列表接口翻页没有前进' };
+        continue;
+      }
+      if (total !== null && rows.size < total) return { problem: '实例列表接口没有读完（' + rows.size + ' / ' + total + '）' };
+      const all = [...rows.values()];
+      // 网站更新后字段缺失或改名：读不出地区、型号或卡数就无法识别延迟创建，不能当作读到了。
+      const lost = [['地区', i => i.region], ['型号', i => i.gpuModel], ['卡数', i => i.gpuCount]]
+        .filter(([, pick]) => all.length && all.every(i => pick(i) === '' || pick(i) === null)).map(([name]) => name);
+      if (lost.length) return { problem: '实例列表接口返回的实例缺少' + lost.join('、') + '字段' };
+      return { rows: all };
+    }
+    return { problem: '实例列表读了 ' + INSTANCE_MAX_PAGES + ' 页仍没读完' };
+  }
+  // 接口下单的准备：不开页面，用本轮快速扫描刚读到的这台主机、镜像列表和实例列表（对账基线）拼好下单请求；核对项与页面提交相同。
+  // 返回 { quote }，或 { fallback: 原因 }（什么都没发出，本轮改在页面上提交）。延迟创建保护（SUBMIT_LATE）等照常抛出。
+  async apiPrepare(t, candidate, source) {
+    this.prepared = null;
+    const started = Date.now(), c = forModel(t.config, candidate.gpuModel), scan = this.apiRows, back = fallback => ({ fallback });
+    if (!candidate.sign || scan?.taskId !== t.id || started - scan.at > ORDER_SCAN_MAX_AGE) return back('候选不是本轮快速扫描刚读到的主机');
+    const row = scan.rows.get(candidate.id), host = row ? hostFromMachine(row, candidate.region) : null;
+    if (!host || !sameHostIdentity(host, candidate)) return back('本轮扫描数据里对不上这台主机');
+    if (row.chip_corp !== 'nvidia') return back('这台主机的芯片厂商是「' + String(row.chip_corp ?? '').slice(0, 20) + '」，不是 NVIDIA');
+    const reasons = candidateReasons(host, c, source);
+    if (reasons.length) return back('这台主机已不满足条件：' + reasons.join('、'));
+    const extraDiskGB = requiredDiskGB(c, source), storageDaily = diskDaily(row, extraDiskGB);
+    if (storageDaily === null) return back('读不到这台主机的数据盘扩容单价');
+    const page = await this.browser();
+    if (page.isClosed?.() || !page.url().startsWith(BASE + '/')) return back('专用浏览器没有打开 AutoDL 页面');
+    let image, baseline, imaged;
+    try {
+      image = await this.orderImage(page, c, row);
+      imaged = Date.now();
+      if (!image.problem) baseline = await this.apiInstances(page);
+    } catch (error) {
+      if (error instanceof AppError) throw error;
+      return back(isNavigating(error) ? '请求时页面跳转或刷新' : '请求时页面出错');
+    }
+    if (image.problem) return back(image.problem);
+    if (baseline.problem) return back(baseline.problem);
+    // 与页面提交相同：此前被拒绝或确认未创建的提交之后，实例列表又出现了相符的新实例，可能是延迟创建，停止自动提交。
+    this.lateCreation(t, baseline.rows);
+    const listed = Date.now();
+    const quote = { host, gpuCount: c.gpuCount, extraDiskGB, copyDataDisk: false,
+      // 接口价格未计会员折扣和优惠券，按它估算的费用不低于实际扣费；余额预检按这个估算。
+      hourly: Math.round(host.price * c.gpuCount * 1000) / 1000, storageDaily, estimated: true,
+      baselineIds: [...new Set(baseline.rows.map(i => i.id))], imageVerified: true, image: image.label, imageUuid: image.uuid,
+      ...(image.key ? { imageKey: image.key } : {}), method: 'api', preparedAt: listed,
+      timing: { api: true, imageMs: imaged - started, baselineMs: listed - imaged, totalMs: listed - started } };
+    const problems = verifyQuote(quote, c, source);
+    if (problems.length) return back('核对未通过：' + problems.join('、'));
+    this.prepared = { taskId: t.id, quote, source, page, method: 'api',
+      order: orderBody({ machineId: host.id, gpuCount: c.gpuCount, extraDiskGB, baseImageUuid: image.base || '', privateImageUuid: image.private || '' }) };
+    return { quote };
+  }
+  // 接口下单：意图落盘（mark）后只发一次下单请求，不重试。成功时直接得到新实例 ID；平台返回失败码时两次读实例列表，确认没有新实例才算未创建；
+  // 其余情况（超时、网络错误、HTTP 错误、返回的不是 JSON、页面中途跳走）结果不明，保留提交记录，约 2 分钟后只读核对。
+  async apiSubmit(t, quote, mark, beforeClick, { markRejected = () => {} } = {}) {
+    this.verifyPreparation(t, quote);
+    await beforeClick(quote);
+    this.verifyPreparation(t, quote);
+    const { page, order } = this.prepared;
+    if (t.state === 'paused' || t.state === 'cancelled') fail('CANCELLED', '任务已暂停或停止，未提交');
+    if (!(t.deadlineAt - Date.now() > 0)) fail('TASK_EXPIRED', '监测时限已到，尚未提交租用');
+    const ready = page === this.page && !page.isClosed?.() && page.url().startsWith(BASE + '/')
+      && await page.evaluate(() => { try { return !!window.localStorage.getItem('token'); } catch { return false; } }).catch(() => false);
+    if (!ready) fail('PREPARATION', '专用浏览器的 AutoDL 页面已关闭、跳走或没有登录信息，未下单', LIMITED_RETRY);
+    this.prepared = null;
+    mark(); // 从此以后任何异常一律对账，不重试创建。
+    let result;
+    try { result = await this.apiCall(page, ORDER_CREATE, 'POST', order, this.orderTimeoutMs); }
+    catch (error) {
+      fail('SUBMIT_UNCLEAR', '接口下单请求发出时页面' + (isNavigating(error) ? '跳转或刷新' : '出错')
+        + '，无法确认是否创建；保留提交记录，约 2 分钟后只读核对实例列表，任务不会再次创建');
+    }
+    const outcome = orderOutcome(result);
+    if (outcome.kind === 'unclear')
+      fail('SUBMIT_UNCLEAR', '接口下单请求已发出，但' + outcome.reason + '，无法确认是否创建；保留提交记录，约 2 分钟后只读核对实例列表，任务不会再次创建');
+    if (outcome.kind === 'rejected') {
+      try { markRejected(); }
+      catch { fail('SUBMIT_UNCLEAR', '平台已拒绝下单，保存拒绝标记失败，提交结果需要核对', { noAutoBind: true }); }
+      return await this.apiConfirmNotCreated(quote, page, outcome);
+    }
+    // 返回的实例 ID 已在下单前的列表里：不可能是这次新建的，不绑定，之后按实例列表核对。
+    const id = outcome.id && !(quote.baselineIds || []).includes(outcome.id) ? outcome.id : null;
+    const receipt = { acceptedAt: Date.now(), instanceId: id, evidence: id ? 'api-order-success' : 'api-order-success-without-id' };
+    if (id && await this.apiInstanceExists(page, id)) receipt.evidence = 'api-order-success-exists';
+    return receipt;
+  }
+  // 下单成功后按网站的做法查新实例是否已存在（网站每秒查一次，最多 1 分钟）。这里最多查 orderExistTries 次，只用于日志；之后照常核对实例列表。
+  async apiInstanceExists(page, id) {
+    for (let i = 0; i < this.orderExistTries; i++) {
+      if (i) await sleep(this.orderExistGapMs);
+      try {
+        const result = await this.apiCall(page, INSTANCE_EXIST + '?instance_uuid=' + encodeURIComponent(id));
+        if (result?.ok && result.data) return true;
+      } catch { return false; }
+    }
+    return false;
+  }
+  // 平台返回了失败码：隔 rejectRecheckMs 两次读完整实例列表，都没有下单前基线之外的实例才认定未创建；否则保留提交记录交给用户核对。
+  async apiConfirmNotCreated(quote, page, outcome) {
+    const baseline = new Set(quote.baselineIds || []), text = outcome.msg || outcome.known?.text || '';
+    const said = '平台拒绝下单：“' + redact(text || outcome.code).slice(0, 160) + '”（接口返回 ' + redact(outcome.code).slice(0, 60) + '）';
+    for (let pass = 0; pass < 2; pass++) {
+      if (pass) await sleep(this.rejectRecheckMs);
+      let read;
+      try { read = await this.apiInstances(page); }
+      catch (error) { read = { problem: isNavigating(error) ? '页面跳转或刷新' : '页面出错' }; }
+      if (read.problem) fail('SUBMIT_UNCLEAR', said + '，但未能完整读取实例列表（' + read.problem + '）；保留提交记录，不自动绑定或再次创建', { noAutoBind: true });
+      const extra = read.rows.filter(i => isNew(i, baseline)).map(i => i.id);
+      if (extra.length) fail('SUBMIT_UNCLEAR', said + '，但实例列表出现提交前没有的实例 ' + extra.slice(0, 3).join('、')
+        + '；不自动绑定（可能属于别的任务或手动创建），请核对后绑定。任务不会再次创建', { noAutoBind: true });
+    }
+    // 网站认识的码按网站的分类；其余按页面提交时识别拒绝提示的同一套文字规则，判断不了就停下自动提交。
+    const kind = outcome.known?.kind || (ACCOUNT_PROBLEM.test(text) ? 'account' : STRONG_FAILURE_TEXT.test(text) ? 'stock' : '');
+    const checked = said + '；两次核对实例列表均无新实例，未产生实例';
+    if (kind === 'stock') throw new AppError('SUBMIT_REJECTED', checked + '，继续监测', { notCreated: true, race: true });
+    if (kind === 'account') throw new AppError('SUBMIT_REJECTED', checked + '。请处理账户问题后恢复任务', { notCreated: true });
+    throw new AppError('API_ORDER_REJECTED', checked + '。本程序不认识这个返回，已停止自动提交；请到 AutoDL 看过后再恢复任务', { notCreated: true });
   }
   async probeRound(t, { scope = 'full', skip = () => false } = {}) {
     this.prepared = null; this.probed = null;
+    // 读页面要重开页面：本任务自己的预热页面不再沿用（不算被别处打开）。
+    if (this.warm?.taskId === t.id) this.warm = null;
     const started = Date.now(), firstPageOnly = scope === 'first-page';
     let source = null;
     if (t.config.mode === 'clone') source = await this.openClone(t);
@@ -1550,6 +1764,44 @@ export class AutoDLBrowserAdapter {
     return !!p && p.taskId === t.id && p.region === candidate.region && gpuKey(p.model) === gpuKey(candidate.gpuModel) && p.page === this.page && !this.page?.isClosed?.()
       && this.page.url?.() === p.url && Date.now() - p.at < 30000;
   }
+  // 新建页预热：快速扫描的自动创建任务本轮没找到卡时，打开新建页选好按量计费、地区、型号和卡数（有多个时选第一个），之后一直沿用。
+  // 找到卡时直接在这页重选地区或型号、按空闲重新取列表再选主机核对，不再重开（打开约 10 秒）。开一次约 13 秒，只在没找到卡的轮次做。
+  // 别的任务最近还在用的预热页面不抢；页面关闭、跳走或刷新（别的任务、手动操作）、没有可排序的「空闲GPU」表头或预热出错时，
+  // 10 分钟内不再预热，照旧在找到卡后打开新建页。登录失效等会话问题照常上报。返回写进本轮日志的说明，没做什么时返回空字符串。
+  async prewarm(t) {
+    const c = t.config, w = this.warm;
+    if (c.mode !== 'create' || c.action !== 'execute' || Date.now() < (this.warmPausedUntil || 0)) return '';
+    if (w && w.taskId !== t.id && Date.now() - w.seenAt < WARM_OWNER_MS) return '';
+    const pause = note => { this.warm = null; this.warmPausedUntil = Date.now() + WARM_PAUSE_MS; return note + '，10 分钟内不再预热'; };
+    if (w?.taskId === t.id) {
+      if (!await this.warmForm(t)) return pause('预热的新建页已关闭、跳走或刷新');
+      w.seenAt = Date.now();
+      return '';
+    }
+    const started = Date.now();
+    try {
+      await this.goto(`${BASE}/create`);
+      const form = await this.captureResourceForm();
+      await this.radio('按量计费');
+      await this.radio(c.regions[0]);
+      await this.selectModel(gpuModelsOf(c)[0], c.mode);
+      // 没有库存时页面可能不给选这个卡数：先不选，找到卡后核对时照常选。
+      await this.radio(String(c.gpuCount)).catch(() => {});
+      if (!await this.idleSortable()) return pause('新建页上没有可排序的「空闲GPU」表头，没有预热');
+      this.warm = { ...form, taskId: t.id, seenAt: Date.now() };
+      return '已预热新建页（用时 ' + ((Date.now() - started) / 1000).toFixed(1) + ' 秒）：找到卡后直接在这页核对并提交';
+    } catch (error) {
+      if (SESSION_ERRORS.includes(error?.code)) throw error;
+      return pause('新建页预热未完成（' + redact(messageOf(error)).slice(0, 80) + '）');
+    }
+  }
+  // 预热的新建页仍可沿用：属于本任务，仍是同一个标签页，地址和文档都没变（没有跳走或刷新）。返回新的表单记录，不带上次核对留下的见证。
+  async warmForm(t) {
+    const w = this.warm;
+    if (!w || w.taskId !== t.id || w.page !== this.page || this.page.isClosed?.() || this.page.url?.() !== w.url) return null;
+    const now = await this.captureResourceForm().catch(() => null);
+    return now?.url === w.url && now.documentAt === w.documentAt ? now : null;
+  }
   // 在另一个标签页读取实例全集，作为提交前对账基线；主标签页同时继续填写表单。
   // Playwright 启动的浏览器中非当前标签页不降频（2026-10-29 本机 Edge 实测），读取与等待可正常进行。
   async startBaseline(model) {
@@ -1672,9 +1924,11 @@ export class AutoDLBrowserAdapter {
       throw new AppError('DISK_HOST', messageOf(error) + '；未提交，改试其他主机', { ...RACE, hostProblem: true });
     }
   }
-  async prepareRound(t, candidate, source, { previewOnly = false } = {}) {
-    const started = Date.now(), reuse = this.canReuseProbe(t, candidate);
+  async prepareRound(t, candidate, source, { previewOnly = false, startedAt = Date.now(), warmLost = false } = {}) {
+    const started = startedAt, reuse = this.canReuseProbe(t, candidate);
     const probedForm = reuse ? this.probed : null;
+    // 快速扫描的候选可沿用本任务预热的新建页（见 prewarm）：不限时间，地区或型号不同就在这页上重选，再按空闲重新取列表。
+    const warm = !reuse && candidate.sign ? await this.warmForm(t) : null;
     const taskConfig = t.config;
     if (!matchesGpu(candidate.gpuModel, taskConfig) || !taskConfig.regions.includes(candidate.region))
       fail('RESOURCE_GONE', '候选主机型号或地区不在任务范围内，未提交，继续监测', RACE);
@@ -1689,13 +1943,13 @@ export class AutoDLBrowserAdapter {
       if (c.mode === 'create' && createImageSource(c) === 'private') imageCheck = await this.startPrivateImageCheck(c);
       // 快速扫描的候选也打开普通创建页（迁移克隆照常打开克隆页）：只列一台主机的地址（/create/地区/主机ID/…）会隐藏地区、型号和卡数筛选，
       // 无法按任务核对这些选项（2026-12-01 真实页面：报“无法唯一定位选项「北京B区」”，未点击）。
-      if (!reuse) {
+      if (!reuse && !warm) {
         if (c.mode === 'clone') source = await this.openClone(t);
         else await this.goto(`${BASE}/create`);
       }
       // 各步结束的时间点，写进报价的 timing，日志据此写出各步用时。
       const opened = Date.now();
-      const form = probedForm ?? await this.captureResourceForm();
+      const form = probedForm ?? warm ?? await this.captureResourceForm();
       // 复用时这些选项通常已是所需状态，只核对、不点击也不等待。
       await this.radio('按量计费');
       await this.radio(candidate.region);
@@ -1714,6 +1968,11 @@ export class AutoDLBrowserAdapter {
       const filtered = Date.now();
       // 快速扫描的候选只知道主机 ID，不在当前页：先按空闲排序，让它排到最前再找。
       const sorted = candidate.sign ? await this.sortByIdle() : false;
+      // 预热的页面没能重新取列表：列表可能是几分钟前的，不能据此找主机。丢掉这页、10 分钟内不再预热，由 prepare 本轮马上照常重开新建页再准备一次。
+      if (warm && !sorted) {
+        this.warmPausedUntil = Date.now() + WARM_PAUSE_MS;
+        fail('WARM_STALE', '沿用的预热新建页没能按空闲重新读取主机列表，未找主机、未提交', LIMITED_RETRY);
+      }
       const scan = await this.scanHosts(candidate.region, { config: c, source, untilId: candidate.id });
       if (!scan.found && scan.stalled) fail('PAGE_STUCK', '提交前找回候选主机时资源列表没有读完（翻页没有前进或列表被刷新）；本次未提交', LIMITED_RETRY);
       if (!scan.found && candidate.sign) {
@@ -1723,6 +1982,8 @@ export class AutoDLBrowserAdapter {
       }
       const { inventory: beforeHost } = await this.requireAvailableHost(candidate, c, source, form);
       this.checkGpuCountKept(c.gpuCount, beforeHost);
+      // 选中主机后这页带上了本次的主机、扩容和镜像，预热页面到此用完，之后照常重开（点过创建按钮也就不再沿用）。
+      if (warm) this.warm = null;
       await this.selectHost(candidate, c, source, form, beforeHost);
       const picked = Date.now();
       const extraDiskGB = requiredDiskGB(c,source);
@@ -1759,13 +2020,17 @@ export class AutoDLBrowserAdapter {
       const ended = Date.now();
       const quote = { host, gpuCount:c.gpuCount, extraDiskGB, copyDataDisk: c.mode === 'clone' && !!new URL(this.page.url()).searchParams.get('copy_data_disk'),
         ...money, baselineIds: [...new Set(before.map(instance => instance.id))], imageVerified:true, image, ...(imageKey ? { imageKey } : {}), preparedAt:Date.now(),
-        timing:{ reused:reuse, openMs:opened - started, filterMs:filtered - opened, hostMs:picked - filtered, setupMs:formed - picked,
+        timing:{ reused:reuse || !!warm, warm:!!warm, ...(warmLost ? { warmLost } : {}), openMs:opened - started, filterMs:filtered - opened, hostMs:picked - filtered, setupMs:formed - picked,
           baselineMs:listed - formed, checkMs:ended - listed, formMs:formed - started, totalMs:ended - started } };
       const reasons = verifyQuote(quote,c,source);
       if (reasons.length) fail('QUOTE', `最终费用或配置校验失败：${reasons.join('、')}`);
       if (previewOnly) return quote;
       this.prepared = { taskId:t.id, quote, source, form, sourceCheckedAt: c.mode === 'clone' ? baseline.navigatedAt : null };
       return quote;
+    } catch (error) {
+      // 沿用预热页面时出错：只有候选本身变了（库存或配置变化）才保留这页，下次接着用；页面异常时丢弃，下次照常重开。
+      if (warm && error?.race !== true) this.warm = null;
+      throw error;
     } finally { await baseline.close(); await imageCheck?.close(); }
   }
   // 此前被拒绝或确认未创建的点击之后（30分钟内），实例列表出现了与任务相符的新实例：可能是平台延迟创建，停止并请用户核对，不再点击。
@@ -1905,6 +2170,8 @@ export class AutoDLBrowserAdapter {
     return freshQuote;
   }
   async submit(t, quote, mark, beforeClick = async () => {}, { markRejected = () => {} } = {}) {
+    // 接口准备的报价（prepared 里记着同一个对象）走接口下单，不点页面。
+    if (quote?.method === 'api') return this.apiSubmit(t, quote, mark, beforeClick, { markRejected });
     const freshQuote = await this.verifyPreparedForm(t, quote);
     await beforeClick(freshQuote);
     let sourceCheckedAt = this.prepared?.sourceCheckedAt;
@@ -2153,7 +2420,7 @@ export class AutoDLBrowserAdapter {
   async reconcileUnclear(t) {
     const op = t.operation;
     // 从实际点击时算起（意图落盘到点击之间可能有十几秒）；旧记录没有点击时间时用意图时间。
-    if (Date.now() - (op.clickedAt || op.at) < 2 * 60000) return { pending: true, reason: '点击结果暂不明确，约 2 分钟后自动核对实例列表；不会再次创建' };
+    if (Date.now() - (op.clickedAt || op.at) < 2 * 60000) return { pending: true, reason: (op.quote?.method === 'api' ? '下单' : '点击') + '结果暂不明确，约 2 分钟后自动核对实例列表；不会再次创建' };
     const baseline = new Set(op.baselineIds || []);
     let rows = await this.instances(gpuModelsOf(t.config));
     if (!rows.some(i => isNew(i, baseline))) { await sleep(this.rejectRecheckMs); rows = await this.instances(gpuModelsOf(t.config)); }

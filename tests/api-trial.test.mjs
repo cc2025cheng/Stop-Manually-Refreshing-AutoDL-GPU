@@ -16,7 +16,7 @@ async function withPage({ storage = {}, respond }, work) {
   globalThis.fetch = async (url, options) => { calls.push({ url, options }); return respond(url, options); };
   try { return await work(calls); } finally { globalThis.window = saved.window; globalThis.fetch = saved.fetch; }
 }
-const reply = (body, status = 200) => ({ ok: status >= 200 && status < 300, status, json: async () => body });
+const reply = (body, status = 200) => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json;charset=UTF-8' } });
 
 test('页面内请求：带登录信息和版本号，子账号改走 sub_user；返回结果不含登录信息', async () => {
   const storage = { token: TOKEN, app_version: JSON.stringify({ version: 'v9.9.9' }) };
@@ -48,6 +48,29 @@ test('页面内请求：没有登录信息不发请求；登录失效、HTTP 错
   await withPage({ storage: { token: TOKEN }, respond: (url, { signal }) => new Promise((resolve, reject) => signal.addEventListener('abort', () => {
     const error = Error('aborted'); error.name = 'AbortError'; reject(error); })) }, async () => {
     assert.equal(apiFailure(await pageApiRequest({ path: REGION_LIST, timeoutMs: 20 })), '接口超时');
+  });
+});
+// 2026-12-26 真实运行的日志只写了「接口返回 未知结果」：HTTP 成功，但正文不是 JSON 或没有 code，原来的写法看不出返回了什么。
+test('页面内请求：返回的不是 JSON 或没有 code 时，原因写明 HTTP 状态、内容类型、长度和网页标题，不写正文', async () => {
+  const html = '<!DOCTYPE html><html><head><title>\n  合成验证页 \n</title></head><body>synthetic-body-not-logged</body></html>';
+  await withPage({ storage: { token: TOKEN }, respond: () => new Response(html, { status: 200, headers: { 'content-type': 'text/html; charset=utf-8' } }) }, async () => {
+    const result = await pageApiRequest({ path: MACHINE_LIST, method: 'POST', body: {} });
+    assert.equal(result.ok, false); assert.equal(result.error, 'FORMAT');
+    assert.equal(apiFailure(result), '接口返回的不是 JSON：HTTP 200，text/html，共 ' + html.length + ' 字符，网页标题「合成验证页」');
+    assert.ok(!JSON.stringify(result).includes('synthetic-body-not-logged'));
+  });
+  await withPage({ storage: { token: TOKEN }, respond: () => new Response('', { status: 200 }) }, async () => {
+    assert.equal(apiFailure(await pageApiRequest({ path: REGION_LIST })), '接口返回的不是 JSON：HTTP 200，text/plain，空内容');
+  });
+  await withPage({ storage: { token: TOKEN }, respond: () => reply({ data: null, error: 'synthetic' }) }, async () => {
+    assert.equal(apiFailure(await pageApiRequest({ path: REGION_LIST })), '接口返回的结果没有 code；字段 data、error');
+  });
+  await withPage({ storage: { token: TOKEN }, respond: () => reply({ code: '', msg: '合成：系统繁忙' }) }, async () => {
+    assert.equal(apiFailure(await pageApiRequest({ path: REGION_LIST })), '接口返回的结果没有 code：合成：系统繁忙；字段 code、msg');
+  });
+  await withPage({ storage: { token: TOKEN }, respond: () => reply({ code: 'SyntheticBusy', msg: '合成：稍后再试' }) }, async () => {
+    const result = await pageApiRequest({ path: REGION_LIST });
+    assert.equal(apiFailure(result), '接口返回 SyntheticBusy：合成：稍后再试'); assert.equal(result.keys, undefined);
   });
 });
 test('接口主机转换与页面显示规则一致：离线或实例数已满时空闲为 0，不可选', () => {

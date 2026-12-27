@@ -140,24 +140,40 @@ async function verifySubmitFlow(browser, runtime, mode, scenario, { copyDataDisk
   const runtimeDir = fs.mkdtempSync(path.join(runtime, 'flow-'));
   const context = await browser.newContext({ serviceWorkers: 'block' });
   const ui = await browser.newContext({ serviceWorkers: 'block' });
-  let app, clicked = 0, formLoads = 0, postClickListReads = 0, forbiddenCalls = 0, routeLoads = 0, apiCalls = 0;
+  let app, clicked = 0, formLoads = 0, postClickListReads = 0, forbiddenCalls = 0, routeLoads = 0, apiCalls = 0, apiInstanceReads = 0;
+  // 接口下单（快速扫描的新建任务、官方镜像）：合成的官方镜像菜单、实例列表与下单接口。api-order 场景的菜单里有任务的镜像，程序直接用接口下单；
+  // 其余快速扫描的新建场景菜单里没有这个镜像，程序写明原因后照旧在页面提交，借此继续覆盖页面提交这条后备路径。
+  const apiOrder = mode === 'create' && scanMethod === 'api' && scenario.startsWith('api-order');
+  const orderChecks = [], ordered = () => orderChecks.length > 0, orderAccepted = () => scenario === 'api-order' && ordered();
+  const imageMenu = apiOrder ? [{ label: image[0], children: [{ label: image[1], children: [{ label: image[2], children: [{ label: image[3],
+    label_name: { uuid: 'synthetic-base-image', v: image[3], is_desktop: false, chip_corp: 'nvidia', cpu_arch: 'x86' } }] }] }] }]
+    : [{ label: 'TensorFlow', children: [] }];
+  const apiInstanceRows = () => [submitSource, ...(orderAccepted() ? [target] : [])].map(instance => ({ uuid: instance.id, region_name: instance.region,
+    machine_alias: instance.hostNumber || '923机', snapshot_gpu_alias_name: instance.gpuModel, req_gpu_amount: instance.gpuCount }));
   // 快速扫描（接口）：合成的地区列表与主机列表，按页面同样的库存变化返回；只在本测试的合成页面中可见。
   const apiRegions = [...new Set(['北京B区', ...regions])].map((name, index) => ({ region_name: name, region_sign: 'syn-r' + index }));
   const apiSign = name => apiRegions.find(row => row.region_name === name)?.region_sign;
   const apiMachines = () => [
     { machine_id: 'synthetic-other-host', machine_alias: '923机', region_sign: apiSign(target.region), gpu_name: target.gpuModel, gpu_idle_num: 0 },
     { machine_id: submitHostId, machine_alias: target.hostNumber, region_sign: apiSign(target.region), gpu_name: target.gpuModel,
-      gpu_idle_num: clicked > 0 && !stockRestored ? 0 : initialStock },
+      gpu_idle_num: !apiStockShown || ((clicked > 0 || ordered()) && !stockRestored) ? 0 : initialStock },
     // 替代主机（另一地区或型号）到货后才出现在接口列表里。
     ...(replacement && stockRestored ? [{ machine_id: nextSubmitHostId, machine_alias: replacement.hostNumber,
       region_sign: apiSign(replacement.region), gpu_name: replacement.gpuModel, gpu_idle_num: replacement.gpuCount }] : []),
   ].map(row => ({ gpu_number: 8, on_line: 1, max_instance_num: 8, binding_instance_num: 0, driver_version: driver || '550.54.15', highest_cuda_version: '12.8',
-    chip_corp: 'nvidia', max_data_disk_expand_size: 200 * 1024 ** 3, machine_sku_info: [{ current_price: 1800 }], ...row }));
+    chip_corp: 'nvidia', cpu_arch: 'x86', max_data_disk_expand_size: 200 * 1024 ** 3, machine_sku_info: [{ current_price: 1800 }], ...row }));
   const apiReply = (route, data) => route.fulfill({ contentType: 'application/json; charset=utf-8', body: JSON.stringify({ code: 'Success', msg: '', data }) });
   const dataFirst = scenario === 'accept-data-first';
   let copyState = copyDataDisk ? dataFirst ? 'complete' : scenario === 'accept-late' ? 'copying' : '' : '';
   let gpuRunning = !copyDataDisk || !['accept-late', 'accept-data-first'].includes(scenario);
   let stockRestored = false, deniedListReads = 0, refreshedAfterClick = false, lateSignalShown = false;
+  // 预热流程：首轮接口里目标主机没有空卡（页面照常显示），让程序先预热新建页，下一轮接口才报有卡。
+  let apiStockShown = scenario !== 'api-warm';
+  // 接口出错一轮（api-retry）：只有第一次接口请求返回 502，之后接口恢复正常。
+  let apiFailuresLeft = scenario === 'api-retry' ? 1 : 0;
+  // 快速扫描的自动创建任务：首个没找到卡的一轮会试着预热新建页，多打开一次。合成表单（预热流程除外）没有可排序的「空闲GPU」表头，
+  // 预热不成，10 分钟内不再试，之后找到卡照常重开新建页。
+  const warmTried = mode === 'create' && scanMethod === 'api' ? 1 : 0;
   const getSavedTask = () => JSON.parse(fs.readFileSync(app.store.file, 'utf8')).tasks[0];
   const clickChecks = [];
   const forbidden = async () => { forbiddenCalls++; throw Error('提交回归禁止真实网络请求'); };
@@ -176,7 +192,7 @@ async function verifySubmitFlow(browser, runtime, mode, scenario, { copyDataDisk
         if (scanMethod === 'api' && url.pathname.startsWith('/api/v1/')) {
           apiCalls++;
           assert.equal(route.request().headers().authorization, 'synthetic-login-token', label);
-          if (scenario === 'api-fallback') return route.fulfill({ status: 502, contentType: 'text/plain', body: 'synthetic failure' });
+          if (apiFailuresLeft > 0) { apiFailuresLeft--; return route.fulfill({ status: 502, contentType: 'text/plain', body: 'synthetic failure' }); }
           if (url.pathname === '/api/v1/region/list' && route.request().method() === 'GET') return apiReply(route, apiRegions);
           if (url.pathname === '/api/v1/user/machine/list' && route.request().method() === 'POST') {
             const query = route.request().postDataJSON();
@@ -184,6 +200,25 @@ async function verifySubmitFlow(browser, runtime, mode, scenario, { copyDataDisk
             if (query.gpu_idle_type === 'desc') list = list.sort((a, b) => b.gpu_idle_num - a.gpu_idle_num);
             return apiReply(route, { list: list.slice((query.page_index - 1) * query.page_size, query.page_index * query.page_size), result_total: list.length });
           }
+          // 接口下单用到的接口：官方镜像菜单（按主机的芯片和架构查询）、实例列表、下单、实例是否存在。
+          if (url.pathname === '/api/v1/image/all' && route.request().method() === 'POST') {
+            assert.deepEqual(route.request().postDataJSON(), { cpu_arch: ['x86'], chip_corp: ['nvidia'] }, label);
+            return apiReply(route, imageMenu);
+          }
+          if (url.pathname === '/api/v1/instance' && route.request().method() === 'POST') {
+            apiInstanceReads++;
+            const query = route.request().postDataJSON(), rows = apiInstanceRows();
+            return apiReply(route, { list: rows.slice((query.page_index - 1) * query.page_size, query.page_index * query.page_size), result_total: rows.length });
+          }
+          if (url.pathname === '/api/v1/order/instance/create/payg' && route.request().method() === 'POST') {
+            orderChecks.push({ body: route.request().postDataJSON(), type: route.request().headers()['content-type'], saved: getSavedTask() });
+            if (scenario === 'api-order-unclear') return route.fulfill({ status: 502, contentType: 'text/plain', body: 'synthetic order failure' });
+            if (scenario === 'api-order-reject') return route.fulfill({ contentType: 'application/json; charset=utf-8',
+              body: JSON.stringify({ code: 'MachineGpuNumUpdateFailed', msg: '该主机空闲GPU数量不足，请更换主机', data: null }) });
+            return apiReply(route, target.id);
+          }
+          if (url.pathname === '/api/v1/instance/exist' && route.request().method() === 'GET')
+            return apiReply(route, orderAccepted() && url.searchParams.get('instance_uuid') === target.id);
         }
         const hostRoute = mode === 'create' && /^\/create\/syn-r\d+\/[\w-]+\/\d+\/payg$/.test(url.pathname);
         if (hostRoute) routeLoads++;
@@ -193,13 +228,14 @@ async function verifySubmitFlow(browser, runtime, mode, scenario, { copyDataDisk
           const mainForm = requestPage === page;
           const imageSync = requestPage === adapter.imageTab;
           if (mainForm) formLoads++;
-          const firstForm = scenario.startsWith('list-denied-') || ['accept-stock', 'api-accept', 'api-fallback'].includes(scenario) || dataFirst ? 'accept' : scenario;
+          const firstForm = scenario.startsWith('list-denied-') || apiOrder || ['accept-stock', 'api-accept', 'api-retry', 'api-warm'].includes(scenario) || dataFirst ? 'accept' : scenario;
           const emptyForm = ['before-count-missing', 'before-count-detached'].includes(scenario) ? 'no-stock-no-count'
             : scenario === 'before-count-reset' ? 'no-stock-reset-count' : 'no-stock';
           const formScenario = !mainForm ? 'accept' : formLoads <= firstLoads ? firstForm : stockRestored ? 'accept' : emptyForm;
           const active = (mainForm && stockRestored && replacement) || target;
           return html(submitFormHtml(mode, formScenario, { target: active, regions, alternate: models.find(model => model !== active.gpuModel),
             image, driver: imageSync && musa ? '2.7.0' : driver, initialStock: active === replacement ? replacement.gpuCount : initialStock, zoneMenu,
+            idleSort: scenario === 'api-warm',
             ...(active === replacement ? { hostId: nextSubmitHostId,
               staleHost: replacement.region === target.region && replacement.gpuModel === target.gpuModel ? target : null } : {}) }));
         }
@@ -228,9 +264,9 @@ async function verifySubmitFlow(browser, runtime, mode, scenario, { copyDataDisk
           }
           // 替代候选到货并不等于已创建；首次拒绝的点击不能替替代主机生成新实例。
           const accepted = clickChecks.some(({ form }) => stockRestored ? form.host === nextSubmitHostId
-            : ['accept', 'accept-stock', 'accept-data-first', 'api-accept', 'api-fallback'].includes(scenario) && form.host === submitHostId);
+            : ['accept', 'accept-stock', 'accept-data-first', 'api-accept', 'api-retry', 'api-warm'].includes(scenario) && form.host === submitHostId);
           const lateTarget = ['accept-late', 'reject-extra', 'uncertain-late'].includes(scenario) && postClickListReads >= 2;
-          const targetInstance = (stockRestored && replacement) || target, created = clicked > 0 && (accepted || lateTarget);
+          const targetInstance = (stockRestored && replacement) || target, created = (clicked > 0 && (accepted || lateTarget)) || orderAccepted();
           const otherModel = clicked > 0 && scenario === 'uncertain-wrong-model' ? alternate : '';
           return html(submitListHtml({ target: created, actual: targetInstance, running: gpuRunning,
             copying: copyState === 'copying', copyComplete: copyState === 'complete', otherModel }));
@@ -415,6 +451,8 @@ async function verifySubmitFlow(browser, runtime, mode, scenario, { copyDataDisk
     const task = app.store.get(id), { engine, store } = app;
     assert.deepEqual(getSavedTask().config, task.config, label);
     const observed = () => `${label}: ${task.logs.map(log => log.message).join(' | ')}`;
+    // 预热没成的记录（合成表单没有可排序的「空闲GPU」表头）：试过一次后 10 分钟内不再试，所以最多一条。
+    const warmNotes = () => task.logs.filter(log => /新建页上没有可排序的「空闲GPU」表头，没有预热，10 分钟内不再预热/.test(log.message)).length;
     let clockOffset = 0;
     const clock = () => Date.now() + clockOffset;
     engine.clock = store.clock = clock;
@@ -534,12 +572,12 @@ async function verifySubmitFlow(browser, runtime, mode, scenario, { copyDataDisk
       assert.equal(task.lastError, null, observed());
       assert.ok(task.hostCooldowns?.some(host => host.hostNumber === target.hostNumber), observed());
       const emptyRounds = ['before-count-missing', 'before-count-detached', 'before-count-reset', 'before-submit-stock-zero'].includes(scenario) ? 2 : 1;
-      // 读页面：每轮空检查都要重开创建页。快速扫描：空轮只读接口，没有合格主机就不打开创建页。
+      // 读页面：每轮空检查都要重开创建页。快速扫描：空轮只读接口，没有合格主机就不打开创建页（新建任务首个空轮试着预热一次，见 warmTried）。
       const apiScan = scanMethod === 'api';
       for (let round = 1; round <= emptyRounds; round++) {
         const apiBefore = apiCalls;
         await tickDue();
-        assert.equal(formLoads, apiScan ? firstLoads : 1 + round, label);
+        assert.equal(formLoads, apiScan ? firstLoads + warmTried : 1 + round, label);
         if (apiScan) assert.ok(apiCalls > apiBefore, label);
         assert.equal(task.state, 'watching', observed());
         assert.equal(task.lastError, null, observed());
@@ -547,15 +585,56 @@ async function verifySubmitFlow(browser, runtime, mode, scenario, { copyDataDisk
         assert.equal(getSavedTask().operation, null, label);
         assert.equal(clicked, 0, label);
       }
+      assert.equal(warmNotes(), warmTried, observed());
       await listState('监测库存');
       if (replacement) {
         stockRestored = true;
         await tickDue();
-        assert.equal(formLoads, apiScan ? firstLoads + 1 : 2 + emptyRounds, label);
+        assert.equal(formLoads, apiScan ? firstLoads + warmTried + 1 : 2 + emptyRounds, label);
         assert.ok(task.hostCooldowns.some(host => host.hostNumber === target.hostNumber), observed());
         assert.deepEqual([task.lastScan.candidate.region, task.lastScan.candidate.gpuModel, task.lastScan.candidate.number],
           [replacement.region, replacement.gpuModel, replacement.hostNumber], label);
         await verifyCompleted();
+      }
+    } else if (apiOrder) {
+      // 接口下单：不打开新建页，意图落盘后只发一次下单请求；请求体与网站新建页一致。
+      assert.equal(clicked, 0, label); assert.equal(formLoads, 0, observed()); assert.equal(routeLoads, 0, label);
+      assert.equal(orderChecks.length, 1, observed());
+      const [{ body, type, saved }] = orderChecks;
+      assert.match(type || '', /^application\/json/, label);
+      assert.equal(saved.operation?.stage, 'click_started', label);
+      assert.deepEqual(saved.operation.baselineIds, [submitSource.id], label);
+      assert.deepEqual([saved.operation.quote.method, saved.operation.quote.host.number, saved.operation.quote.gpuCount],
+        ['api', target.hostNumber, target.gpuCount], label);
+      assert.deepEqual(body, { instance_info: { machine_id: submitHostId, charge_type: 'payg', req_gpu_amount: target.gpuCount,
+        base_image_uuid: 'synthetic-base-image', private_image_uuid: '', reproduction_uuid: '', cg_application_uuid: '',
+        cg_application_info: { image_name: '', current_version_id: 0, current_version: '', image_id: 0 }, instance_name: '', expand_data_disk: 0, reproduction_id: 0 },
+        price_info: { coupon_id_list: [], machine_id: submitHostId, charge_type: 'payg', duration: 1, num: target.gpuCount, expand_data_disk: 0 } }, label);
+      assert.match(observed(), /接口下单准备用时 \d+\.\d 秒（镜像 \d+\.\d、读实例列表 \d+\.\d）/);
+      if (scenario === 'api-order') {
+        assert.match(observed(), /新建请求已通过接口提交（本轮开始到下单 \d+\.\d 秒）；已找到目标实例 syntheticnew-abc123（AutoDL 已确认实例存在）/);
+        await verifyCompleted({ expectedClicks: 0 });
+      } else if (scenario === 'api-order-reject') {
+        // 平台返回库存失败码：两次读实例列表都没有新实例才算未创建，这台主机暂不选，继续监测，不再下单。
+        assert.equal(task.state, 'watching', observed()); assert.equal(task.operation, null, label); assert.equal(task.raceLosses, 1, label);
+        assert.equal(apiInstanceReads, 3, label);
+        assert.match(task.submitRejections[0].message, /该主机空闲GPU数量不足，请更换主机/);
+        assert.ok(task.hostCooldowns?.some(host => host.hostNumber === target.hostNumber), observed());
+        await tickDue();
+        assert.equal(task.state, 'watching', observed()); assert.equal(orderChecks.length, 1, label);
+        await listState('监测库存');
+      } else {
+        // 结果不明：保留提交记录，约 2 分钟后只读核对实例列表；没有新实例时等待绑定核对，不再次下单。
+        assert.equal(task.state, 'verifying', observed());
+        assert.equal(getSavedTask().operation?.stage, 'click_started', label);
+        assert.match(observed(), /下单后结果暂不明确（本轮开始到下单 \d+\.\d 秒）/);
+        store.patch(task, { operation: { ...task.operation, clickedAt: Date.now() - 2 * 60000 - 1000 } });
+        await tickDue();
+        assert.equal(task.state, 'reconciling', observed());
+        await tickDue();
+        assert.equal(getSavedTask().operation?.stage, 'click_started', label);
+        assert.equal(orderChecks.length, 1, label);
+        await listState('等待绑定核对');
       }
     } else if (scenario === 'api-accept') {
       // 接口发现候选后打开普通创建页准备提交（只列一台主机的地址会隐藏筛选），不翻页读列表；迁移克隆打开克隆页。
@@ -563,13 +642,31 @@ async function verifySubmitFlow(browser, runtime, mode, scenario, { copyDataDisk
       assert.equal(routeLoads, 0, label); assert.equal(formLoads, firstLoads, label); assert.ok(apiCalls >= 2, label);
       await verifyCompleted();
       assert.equal(new URL(clickChecks[0].form.href).pathname, mode === 'clone' ? '/cloneInstance' : '/create', label);
-    } else if (scenario === 'api-fallback') {
-      // 接口出错：本轮改读页面并照常完成，日志写明原因。
-      assert.match(task.logs.map(log => log.message).join(' | '), /快速扫描本轮不可用（地区列表：接口返回 HTTP 502），改读页面/, observed());
-      assert.equal(routeLoads, 0, label); assert.ok(apiCalls >= 1, label);
-      // 迁移克隆：首轮走菜单读源实例，改读页面时按克隆页地址再打开一次，不再展开源实例的菜单。
-      if (mode === 'clone') assert.equal(formLoads, 2, label);
+    } else if (scenario === 'api-warm') {
+      // 新建页预热：首轮接口没有空卡，程序打开新建页选好筛选后留着；有卡的一轮沿用这页，不再打开页面，
+      // 按「空闲GPU」重新排序（让页面重新取列表）后找主机、核对并提交。
+      assert.equal(task.state, 'watching', observed()); assert.equal(clicked, 0, label); assert.equal(formLoads, 1, label);
+      assert.match(task.lastScan.summary, /；已预热新建页（用时 \d+\.\d 秒）：找到卡后直接在这页核对并提交$/, observed());
+      assert.equal(adapter.warm?.taskId, id, label);
+      apiStockShown = true;
+      await tickDue();
+      assert.match(observed(), /配置核验用时 \d+\.\d 秒（沿用预热页面 \d+\.\d、/);
+      assert.equal(formLoads, 1, label); assert.equal(routeLoads, 0, label); assert.equal(adapter.warm, null, label);
       await verifyCompleted();
+      assert.equal(new URL(clickChecks[0].form.href).pathname, '/create', label);
+    } else if (scenario === 'api-retry') {
+      // 接口出错：快速扫描只用接口，这一轮不扫描、不改读页面，日志写明原因；不点击，也不转人工处理。
+      assert.equal(task.state, 'watching', observed()); assert.equal(clicked, 0, label); assert.equal(getSavedTask().operation, null, label);
+      assert.equal(task.lastError, '快速扫描本轮没读出主机列表（地区列表：接口返回 HTTP 502），不改读页面；下一轮继续用接口读', observed());
+      assert.equal(task.errors, 1, label); assert.equal(notices('attention').length, 0, label);
+      // 新建任务不打开新建页；迁移克隆只有读源实例那一次（走菜单打开克隆页）。这一轮只请求了一次接口（地区列表）。
+      assert.equal(formLoads, mode === 'clone' ? 1 : 0, label); assert.equal(routeLoads, 0, label); assert.equal(apiCalls, 1, label);
+      // 引擎按出错退避后的下一轮照常用接口读，找到卡后照常提交并完成。
+      await tickDue();
+      assert.match(observed(), /完整检查（接口）.*找到合格候选/);
+      assert.equal(routeLoads, 0, label); assert.equal(formLoads, firstLoads, label); assert.ok(apiCalls >= 3, label);
+      await verifyCompleted();
+      assert.equal(new URL(clickChecks[0].form.href).pathname, mode === 'clone' ? '/cloneInstance' : '/create', label);
     } else if (scenario === 'api-reject') {
       // 点击后平台提示库存已变：确认没建成后回到监测；接口继续扫描，库存为 0 时不再点击。
       assert.equal(task.state, 'watching', observed());
@@ -581,7 +678,7 @@ async function verifySubmitFlow(browser, runtime, mode, scenario, { copyDataDisk
       await tickDue();
       assert.ok(apiCalls > before, label);
       assert.equal(task.state, 'watching', observed()); assert.equal(clicked, 1, label);
-      assert.equal(routeLoads, 0, label); assert.equal(formLoads, firstLoads, label);
+      assert.equal(routeLoads, 0, label); assert.equal(formLoads, firstLoads + warmTried, label); assert.equal(warmNotes(), warmTried, observed());
       assert.match(task.lastScan.summary, /检查（接口/, observed());
       await listState('监测库存');
     } else if (scenario.startsWith('accept')) {
@@ -592,18 +689,19 @@ async function verifySubmitFlow(browser, runtime, mode, scenario, { copyDataDisk
       assert.equal(task.raceLosses, 1, label);
       assert.equal(postClickListReads, 2, label);
       assert.match(task.submitRejections[0].message, new RegExp(stockChangedMessage));
-      // 读页面：空检查要重开创建页。快速扫描：空轮只读接口，没有合格主机就不打开创建页。
+      // 读页面：空检查要重开创建页。快速扫描：空轮只读接口，没有合格主机就不打开创建页（新建任务首个空轮试着预热一次，见 warmTried）。
       const apiRound = scanMethod === 'api', apiBefore = apiCalls;
       await tickDue();
-      assert.equal(formLoads, apiRound ? firstLoads : 2, label);
+      assert.equal(formLoads, apiRound ? firstLoads + warmTried : 2, label);
       if (apiRound) assert.ok(apiCalls > apiBefore, label);
+      assert.equal(warmNotes(), warmTried, observed());
       assert.equal(task.state, 'watching', observed());
       assert.equal(clicked, 1, label);
       await listState('监测库存');
       if (replacement) {
         stockRestored = true;
         await tickDue();
-        assert.equal(formLoads, apiRound ? firstLoads + 1 : 3, label);
+        assert.equal(formLoads, apiRound ? firstLoads + warmTried + 1 : 3, label);
         assert.deepEqual([task.lastScan.candidate.region, task.lastScan.candidate.gpuModel, task.lastScan.candidate.number],
           [replacement.region, replacement.gpuModel, replacement.hostNumber], label);
         await verifyCompleted({ expectedClicks: 2 });
@@ -651,6 +749,8 @@ async function verifySubmitFlow(browser, runtime, mode, scenario, { copyDataDisk
         [expected.region, [expected.gpuModel], expected.gpuCount, expected === replacement ? nextSubmitHostId : submitHostId], label);
       // 专区只有一个型号时，点击当刻“全部”随唯一型号保持勾选（页面的正常状态，Issue #2）；其他页面没有“全部”。
       assert.equal(form.allModels, zoneMenu ? true : null, label);
+      // 只有预热流程的合成表单带「空闲GPU」表头：沿用预热页面时点一次降序箭头（预热时没有排序），让页面重新取列表。
+      assert.deepEqual(form.sorts, scenario === 'api-warm' ? ['descending'] : null, label);
       if (scenario === 'accept-stock') assert.equal(form.stock, remainingStock + ' / 8', label);
       if (mode === 'create') assert.equal(form.image, image.join(' / '), label);
       else {
@@ -663,6 +763,9 @@ async function verifySubmitFlow(browser, runtime, mode, scenario, { copyDataDisk
         assert.equal(form.disk, quote.extraDiskGB, label);
       }
     }
+    // 快速扫描的新建任务：只有 api-order 场景用接口下单；其余场景的合成菜单里没有任务的镜像，程序写明原因后在页面提交。
+    if (!apiOrder) assert.equal(orderChecks.length, 0, label);
+    if (mode === 'create' && scanMethod === 'api' && clicked > 0) assert.match(observed(), /接口下单本轮用不上（[^）]+），改在页面提交/);
     assert.equal(forbiddenCalls, 0, label);
     console.log('新建与克隆流程回归通过：' + label);
   } finally {
@@ -844,7 +947,15 @@ try {
     ['create', 'api-accept', { scanMethod: 'api' }],
     ['create', 'api-accept', { scanMethod: 'api', regions: ['北京B区', '西北B区'], alternate: 'L20' }],
     ['create', 'api-reject', { scanMethod: 'api' }],
-    ['create', 'api-fallback', { scanMethod: 'api' }],
+    // 接口出错一轮：快速扫描只用接口，这一轮不扫描、不改读页面，下一轮照常用接口读并提交。
+    ['create', 'api-retry', { scanMethod: 'api' }],
+    // 新建页预热：没找到卡的一轮预热新建页，有卡时沿用这页按空闲重新排序后提交，不再打开页面。
+    ['create', 'api-warm', { scanMethod: 'api' }],
+    // 接口下单：快速扫描的新建任务找到卡后直接调用网站的下单接口，不打开新建页。覆盖成功（含多地区多型号）、平台以库存失败码拒绝、结果不明。
+    ['create', 'api-order', { scanMethod: 'api' }],
+    ['create', 'api-order', { scanMethod: 'api', regions: ['北京B区', '西北B区'], alternate: 'L20' }],
+    ['create', 'api-order-reject', { scanMethod: 'api' }],
+    ['create', 'api-order-unclear', { scanMethod: 'api' }],
     // 快速扫描 + 多地区多型号 + 多卡：点击前库存变化、库存不足零点击、被拒后换到另一地区的主机。
     ...[[4, 2, 2], [3, 1, 1]].map(([initialStock, remainingStock, gpuCount]) => ['create', 'accept-stock', { scanMethod: 'api',
       regions: ['北京B区', '西北B区'], alternate: 'L20', target: { ...submitTarget, gpuCount }, initialStock, remainingStock }]),
@@ -857,11 +968,11 @@ try {
     ['create', 'before-submit-stock-only', { scanMethod: 'api', regions: ['北京B区', '西北B区'], alternate: 'L20', recoverTo: { region: '北京B区' } }],
     ['create', 'before-submit-stock-zero', { scanMethod: 'api', target: { ...submitTarget, gpuCount: 1 }, initialStock: 3, recoverTo: {} }],
     // 迁移克隆的快速扫描：源实例仍从克隆页读取，找到候选后打开克隆页核对再点击。覆盖复制与不复制数据盘、多型号、
-    // 接口出错改读页面、被拒后接口继续扫描且不再点击、点击前库存变化零点击后换到另一型号的主机。
+    // 接口出错一轮（不改读页面，下一轮照常用接口读）、被拒后接口继续扫描且不再点击、点击前库存变化零点击后换到另一型号的主机。
     ['clone', 'api-accept', { scanMethod: 'api' }],
     ['clone', 'api-accept', { scanMethod: 'api', copyDataDisk: false }],
     ['clone', 'api-accept', { scanMethod: 'api', alternate: 'L20' }],
-    ['clone', 'api-fallback', { scanMethod: 'api' }],
+    ['clone', 'api-retry', { scanMethod: 'api' }],
     ['clone', 'api-reject', { scanMethod: 'api' }],
     ['clone', 'before-submit-stock-only', { scanMethod: 'api', alternate: 'L20', recoverTo: { gpuModel: 'L20' } }],
   ];

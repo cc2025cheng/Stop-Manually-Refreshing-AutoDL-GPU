@@ -20,7 +20,7 @@ export function submitListHtml({ target = false, running = true, copying = false
 
 export function submitFormHtml(mode, scenario, { target = submitTarget, image = submitImage,
   regions = [target.region], alternate = '', driver = '550.54.15', hostId = submitHostId, staleHost = null, initialStock = target.gpuCount,
-  zoneMenu = false } = {}) {
+  zoneMenu = false, idleSort = false } = {}) {
   const musa = target.region === '摩尔线程专区', inStock = !scenario.startsWith('no-stock');
   const stock = inStock ? initialStock : 0;
   const sameModelRemainder = ['before-missing', 'before-submit-missing', 'guard-table-paged', 'guard-table-partial', 'no-stock-no-count', 'no-stock-reset-count'].includes(scenario);
@@ -35,6 +35,9 @@ export function submitFormHtml(mode, scenario, { target = submitTarget, image = 
     ${zoneMenu ? `<label class="el-checkbox"><input name="model-all" type="checkbox">全部</label>` : `<label class="el-checkbox"><input name="model" type="checkbox" value="RTX 4090" checked>RTX 4090(3/8)</label>
     ${alternate ? `<label class="el-checkbox"><input name="model" type="checkbox" value="${alternate}">${alternate}(0/8)</label>` : ''}`}
     <label class="el-checkbox"><input name="model" type="checkbox" value="${target.gpuModel}">${target.gpuModel}(${stock}/8)</label>
+    ${idleSort ? `<style>.sort-caret{display:inline-block;width:10px;height:10px}</style><div class="el-table__header-wrapper"><table><thead><tr>
+      <th id="idle-head" class="el-table__cell is-sortable"><div class="cell">空闲GPU<span class="caret-wrapper"><i class="sort-caret ascending"></i><i class="sort-caret descending"></i></span></div></th>
+    </tr></thead></table></div>` : ''}
     <table><tbody>
       <tr><td><label role="radio"><input name="host" type="radio" value="synthetic-other-host">synthetic-other-host</label></td>
         <td>923机</td><td>${otherModel}</td><td>${sameModelRemainder ? 0 : 3} / 8</td><td>可扩容：200GB</td><td>驱动：550.54.15<br>CUDA：12.8</td><td>￥1.0/时</td></tr>
@@ -91,6 +94,14 @@ export function submitFormHtml(mode, scenario, { target = submitTarget, image = 
       if (scenario === 'before-missing') el('host-row').remove();
     };
     el('expand').onchange = () => { el('disk').hidden = !el('expand').checked; };
+    // 预热流程用的「空闲GPU」表头：按 Element Plus 的规则排序（点降序箭头设为降序，已是降序时再点取消），记下每次点击，提交时一并报告。
+    const idleHead = el('idle-head'), idleSorts = [];
+    idleHead?.querySelectorAll('.sort-caret').forEach(caret => caret.onclick = event => {
+      event.stopPropagation();
+      const given = caret.classList.contains('descending') ? 'descending' : 'ascending', order = idleHead.classList.contains(given) ? '' : given;
+      idleHead.classList.remove('ascending', 'descending'); if (order) idleHead.classList.add(order);
+      idleSorts.push(given);
+    });
     const imagePath = ${JSON.stringify(menuPath)}, imageInput = el('image');
     function addImageChoice(level) {
       const menu = document.createElement('div'), option = document.createElement('button');
@@ -130,6 +141,7 @@ export function submitFormHtml(mode, scenario, { target = submitTarget, image = 
         models: [...document.querySelectorAll('input[name=model]:checked')].map(input => input.value),
         allModels: document.querySelector('input[name=model-all]')?.checked ?? null,
         host: selected('host'), stock: el('stock')?.textContent.trim(), disk: el('expand').checked ? Number(el('disk').value) : 0,
+        sorts: idleHead ? [...idleSorts] : null,
       });
       if (scenario === 'accept' || scenario === 'accept-late') { location.href = '/console/instance/list'; return; }
       if (scenario === 'uncertain-stale-notice') { el('submit').disabled = false; return; }

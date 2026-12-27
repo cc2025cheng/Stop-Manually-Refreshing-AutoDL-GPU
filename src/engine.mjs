@@ -3,7 +3,7 @@ import { AppError, messageOf, redact, fail } from './errors.mjs';
 import { selectCandidate, verifyQuote, assessInstance, gpuModelsOf, gpuModelsOverlap, matchesGpu, sameHostIdentity } from './matching.mjs';
 import { minimumBudget, availableMilli } from './wallet.mjs';
 import { coolHost, isCooled, cooldownNote, carryRejections } from './host-cooldown.mjs';
-import { stoppedCloneTargetId, hasConfirmedCloneRelease } from './task-conflicts.mjs';
+import { stoppedCloneTargetId, hasConfirmedCloneRelease, stoppedCreateTargetId, hasConfirmedTargetCheck } from './task-conflicts.mjs';
 import { pageFullSeconds } from './config.mjs';
 const ACTIVE = new Set(['queued', 'watching', 'preparing', 'submitting', 'verifying']);
 const stopped = t => ['paused', 'cancelled'].includes(t.state);
@@ -20,13 +20,19 @@ const VERIFY_TIMEOUT = 30 * 60000;
 const MULTI_CARD_MIN_MILLI = 10001;
 const CLAIM_CONFLICT = '目标实例也被其他任务绑定，请到 AutoDL 核对归属。提交记录已保留';
 // 配置核验的各步用时（秒），用来看准备慢在哪一步。报价里没有分步时间时只写总用时。
+// 接口下单（不开页面）写镜像与读实例列表两步；接口下单本轮用不上、改在页面提交时，先写明原因。
 function prepareTiming(timing, mode) {
-  if (!Number.isFinite(timing?.totalMs)) return '配置核验完成';
   const s = ms => (ms / 1000).toFixed(1);
-  const steps = [[timing.reused ? '沿用扫描页面' : '打开页面', timing.openMs], ['筛选', timing.filterMs], ['找主机', timing.hostMs],
+  if (timing?.api) return [timing.totalMs, timing.imageMs, timing.baselineMs].every(Number.isFinite)
+    ? `接口下单准备用时 ${s(timing.totalMs)} 秒（镜像 ${s(timing.imageMs)}、读实例列表 ${s(timing.baselineMs)}）` : '接口下单准备完成';
+  const note = timing?.apiFallback ? `接口下单本轮用不上（${timing.apiFallback}），改在页面提交；` : '';
+  if (!Number.isFinite(timing?.totalMs)) return note + '配置核验完成';
+  // 第一步：沿用预热的新建页、预热页面失效后本轮重开（用时含失效那一段）、沿用扫描页面，或打开页面。
+  const opened = timing.warm ? '沿用预热页面' : timing.warmLost ? '预热页面失效后重开' : timing.reused ? '沿用扫描页面' : '打开页面';
+  const steps = [[opened, timing.openMs], ['筛选', timing.filterMs], ['找主机', timing.hostMs],
     [mode === 'clone' ? '扩容' : '扩容与镜像', timing.setupMs], ['读实例列表', timing.baselineMs], ['核对', timing.checkMs]];
-  if (!steps.every(([, ms]) => Number.isFinite(ms))) return `配置核验用时 ${s(timing.totalMs)} 秒`;
-  return `配置核验用时 ${s(timing.totalMs)} 秒（${steps.map(([name, ms]) => name + ' ' + s(ms)).join('、')}）`;
+  if (!steps.every(([, ms]) => Number.isFinite(ms))) return note + `配置核验用时 ${s(timing.totalMs)} 秒`;
+  return note + `配置核验用时 ${s(timing.totalMs)} 秒（${steps.map(([name, ms]) => name + ' ' + s(ms)).join('、')}）`;
 }
 export class Engine {
   #controlRevisions = new WeakMap();
@@ -95,7 +101,7 @@ export class Engine {
   recentFull(t, seconds) { return Number.isFinite(t.lastFullScanAt) && this.clock() - t.lastFullScanAt < seconds * 1000; }
   // 首页优先任务：离上次完整检查结束满间隔才完整检查；没有扫描策略的旧任务保持每轮完整翻页。
   scanScope(t) { return t.config.scanScope === 'first-page' && this.recentFull(t, t.config.fullScanSeconds) ? 'first-page' : 'full'; }
-  // 本轮改读页面时的范围：每轮完整检查的快速扫描任务也只读首页，离上次完整检查结束满 60 秒才翻完全部页；其余任务与 scanScope 相同。
+  // 读页面的轮次的范围：每轮完整检查的快速扫描任务（只有设了价格上限的才读页面）也只读首页，离上次完整检查结束满 60 秒才翻完全部页；其余任务与 scanScope 相同。
   pageScope(t) { const seconds = pageFullSeconds(t.config); return seconds && this.recentFull(t, seconds) ? 'first-page' : 'full'; }
   // 正常轮次从上一轮开始时计时：一轮本身超过间隔时下一轮立即开始。出错时从现在起按次数退避。
   schedule(t, { error = false, from = null } = {}) {
@@ -167,7 +173,8 @@ export class Engine {
       const scope = this.scanScope(t);
       // 最近被平台拒绝下单的主机本轮不选（例如“当前主机存储库存已满”，列表上仍显示有空闲 GPU）。
       const cooled = host => isCooled(t.hostCooldowns, host, this.clock());
-      const observation = await adapter.probe(t, { scope, pageScope: this.pageScope(t), skip: cooled });
+      // prewarm：快速扫描的自动创建任务本轮没找到卡时，适配器趁机预热新建页（价格预览等其他调用不预热）。
+      const observation = await adapter.probe(t, { scope, pageScope: this.pageScope(t), skip: cooled, prewarm: true });
       if (!canContinue()) return;
       if (observation.source) {
         // 克隆的环境来自源实例：首次读到或有变化时写一条日志，说明按什么筛选目标主机。
@@ -249,14 +256,14 @@ export class Engine {
         this.stopOnClaimConflict(t, receipt.instanceId);
         return;
       }
-      const cloning = t.config.mode === 'clone';
-      const submitted = `${cloning ? '克隆' : '新建'}请求已提交`;
-      const target = receipt.instanceId ? `已找到目标实例 ${receipt.instanceId}` : '等待实例列表出现目标';
+      const cloning = t.config.mode === 'clone', viaApi = quote.method === 'api';
+      const submitted = `${cloning ? '克隆' : '新建'}请求已${viaApi ? '通过接口' : ''}提交`;
+      const target = receipt.instanceId ? `已找到目标实例 ${receipt.instanceId}${receipt.evidence === 'api-order-success-exists' ? '（AutoDL 已确认实例存在）' : ''}` : '等待实例列表出现目标';
       this.store.patch(t, { operation: { ...t.operation, stage: 'accepted', receipt }, state: stopped(t) ? t.state : 'verifying',
         unclearStreak: 0, lastProgress: `${submitted}；${target}，GPU 运行状态待确认` });
       this.notePossibleDuplicates(t, receipt.lateIds);
       this.alert(t, 'submitted', `${submitted}；${target}${cloning ? (t.config.copyDataDisk !== false ? '；请勿在复制完成前写入目标数据盘' : '；本次不复制数据盘') : ''}`);
-      this.store.log(t, 'info', `${submitted}（本轮开始到点击 ${((clickedAt - roundStart) / 1000).toFixed(1)} 秒）；${target}`);
+      this.store.log(t, 'info', `${submitted}（本轮开始到${viaApi ? '下单' : '点击'} ${((clickedAt - roundStart) / 1000).toFixed(1)} 秒）；${target}`);
       // 受理后首次实例列表若已核实同一个目标，直接使用该快照，不必等下一轮轮询。
       if (canContinue() && receipt.instanceId && initialInstance?.id === receipt.instanceId) this.#recordInstanceProgress(t, initialInstance);
       else this.schedule(t);
@@ -273,7 +280,9 @@ export class Engine {
       if (clickedAt === null && !canContinue()) return;
       // 延迟创建保护停下任务时记住这些新实例：用户核对后恢复或重建任务，只放过这些，不清除其余拒绝证据。
       if (error.code === 'SUBMIT_LATE' && Array.isArray(error.lateIds)) this.store.patch(t, { lateInstanceIds: error.lateIds });
-      const clickNote = clickedAt ? `（本轮开始到点击 ${((clickedAt - roundStart) / 1000).toFixed(1)} 秒）` : '';
+      // 接口下单的提交写“下单”，页面提交写“点击”。
+      const act = (t.operation?.quote || t.quote)?.method === 'api' ? '下单' : '点击';
+      const clickNote = clickedAt ? `（本轮开始到${act} ${((clickedAt - roundStart) / 1000).toFixed(1)} 秒）` : '';
       // 点击后平台明确拒绝，且两次读取实例列表都没有新实例：清除提交记录，保留拒绝证据，供后续检查延迟创建。
       if (phase === 'submit' && t.operation?.stage === 'click_started' && error.notCreated === true && error.unrecognized !== true) {
         const rejection = { at: this.clock(), message: redact(messageOf(error)).slice(0, 300), operationId: t.operation.id,
@@ -282,7 +291,7 @@ export class Engine {
         const cool = error.race === true ? coolHost(t.hostCooldowns, t.operation.quote?.host, messageOf(error), this.clock()) : null;
         this.store.patch(t, { operation: null, submitRejections: [...(t.submitRejections || []), rejection].slice(-5),
           ...(cool?.record ? { hostCooldowns: cool.list } : {}) });
-        this.store.log(t, 'warn', `点击后平台明确拒绝创建${clickNote}，两次核对实例列表均无新实例，已保留拒绝证据`
+        this.store.log(t, 'warn', `${act}后平台明确拒绝创建${clickNote}，两次核对实例列表均无新实例，已保留拒绝证据`
           + (cool?.record ? `；${cool.record.hostNumber || '该主机'}约 ${Math.round((cool.record.until - cool.record.at) / 60000)} 分钟内不再选择，先试其他主机` : ''));
       }
       // 即使任务已暂停或取消，也要让拒绝证据随提交记录保留到下次核对。
@@ -305,10 +314,10 @@ export class Engine {
         const failures = phase === 'check' ? (op.recheckFailures || 0) + 1 : 0;
         if (unclear && !stopped(t) && !session && failures < 3) {
           // 点击结果不明：保留提交记录，约2分钟后自动读取完整实例列表核对，不再次创建，也不需要手动点“重新核对”。
-          const progress = phase === 'check' ? '自动核对实例列表未完成，30 秒后再试；不会再次创建' : '点击结果暂不明确，约 2 分钟后自动核对实例列表；不会再次创建';
+          const progress = phase === 'check' ? '自动核对实例列表未完成，30 秒后再试；不会再次创建' : `${act}结果暂不明确，约 2 分钟后自动核对实例列表；不会再次创建`;
           this.store.patch(t, { state: 'verifying', lastError: null, lastProgress: progress, operation: { ...op, recheckFailures: failures },
             nextCheckAt: phase === 'check' ? this.clock() + 30000 : clickTime(op) + RECHECK_MIN_AGE });
-          this.store.log(t, 'warn', `${phase === 'check' ? '自动核对实例列表未完成' : '点击后结果暂不明确' + clickNote}：${redact(messageOf(error))}。${progress}`);
+          this.store.log(t, 'warn', `${phase === 'check' ? '自动核对实例列表未完成' : `${act}后结果暂不明确` + clickNote}：${redact(messageOf(error))}。${progress}`);
         } else if (op.receipt?.instanceId) {
           const message = redact(messageOf(error));
           this.store.patch(t, { state: stopped(t) ? t.state : 'attention', lastError: message });
@@ -449,6 +458,20 @@ export class Engine {
       applyControl({
         cloneRelease: { instanceId, confirmedAt },
         logs: [...t.logs.slice(-199), { at: confirmedAt, level: 'info', message: '用户已确认目标实例 ' + instanceId + ' 在 AutoDL 释放，提交回执已保留' }],
+      });
+    } else if (action === 'confirm-target-check') {
+      // 已停止的新建任务已绑定目标实例：用户到 AutoDL 核对过这台实例后确认，之后同型号的新任务不再被它挡住（新任务另外再租一台）。
+      const instanceId = stoppedCreateTargetId(t);
+      if (!instanceId) fail('STATE', '仅可在新建任务已停止、且已绑定目标实例时确认核对', { status: 409 });
+      if (value.confirmed !== true || value.instanceId !== instanceId)
+        fail('CONFIRM', '请核对已绑定的目标实例 ID，并明确确认已在 AutoDL 核对这台实例');
+      if (this.claimedIds(t).has(instanceId)) fail('INSTANCE_CLAIMED', CLAIM_CONFLICT, { status: 409 });
+      if (hasConfirmedTargetCheck(t)) return;
+      const confirmedAt = this.clock();
+      applyControl({
+        targetCheck: { instanceId, confirmedAt },
+        logs: [...t.logs.slice(-199), { at: confirmedAt, level: 'info', message: '用户已在 AutoDL 核对目标实例 ' + instanceId
+          + '，同型号的新任务不再被这条提交记录挡住（新任务会另外再租一台）；提交回执已保留' }],
       });
     } else if (action === 'verify-data') {
       if (!t.operation?.receipt?.instanceId || (t.config.mode !== 'clone' || t.config.copyDataDisk === false) || !['attention','verifying','paused'].includes(t.state) || value.confirmed !== true) fail('STATE', '仅可在绑定目标实例后，明确核验数据盘再确认');

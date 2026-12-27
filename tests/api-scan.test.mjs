@@ -127,29 +127,25 @@ test('快速检查一批就读到全部主机（不超过 100 台）：写明记
   const blank = await unknown.adapter.probe({ config: config() }, { scope: 'full' });
   assert.match(blank.summary, /^完整检查（接口）：.*北京B区（4 台主机），/); assert.doesNotMatch(blank.summary, /张卡/);
 });
-test('接口出错时本轮改读页面并在日志写明原因；连续 3 次后暂停快速扫描，之后读页面', async () => {
-  const { adapter, pageCalls } = fastAdapter(busy(10), { fail: args => args.path === MACHINE_LIST });
-  const first = await adapter.probe({ config: config() }, { scope: 'first-page' });
-  assert.equal(pageCalls.length, 1); assert.deepEqual(pageCalls[0], { scope: 'first-page' });
-  assert.match(first.summary, /^快速扫描本轮不可用（接口返回 HTTP 502），改读页面；页面扫描（替身）/);
-  await adapter.probe({ config: config() }, { scope: 'first-page' });
-  await adapter.probe({ config: config() }, { scope: 'first-page' });
-  assert.ok(adapter.apiPausedUntil > Date.now());
-  const paused = await adapter.probe({ config: config() }, { scope: 'first-page' });
-  assert.match(paused.summary, /^快速扫描暂停中/); assert.equal(pageCalls.length, 4);
-  // 地区列表缺少所选地区：同样改读页面。
+test('接口出错时本轮不改读页面：报出原因，引擎按出错退避后下一轮照常用接口读，不会暂停快速扫描', async () => {
+  const { adapter, pageCalls, listCalls } = fastAdapter(busy(10), { fail: args => args.path === MACHINE_LIST });
+  for (let round = 1; round <= 4; round++) {
+    // 可重试且不限次数：引擎记一次出错、按次数退避，不转为需要处理。
+    await assert.rejects(adapter.probe({ config: config() }, { scope: 'first-page' }), error => error.code === 'API_SCAN_FAILED' && error.retryable === true
+      && error.maxRetries === undefined && error.message === '快速扫描本轮没读出主机列表（接口返回 HTTP 502），不改读页面；下一轮继续用接口读');
+    assert.equal(listCalls().length, round);
+  }
+  assert.equal(pageCalls.length, 0);
+  // 地区列表缺少所选地区：同样本轮不扫描，不读页面。
   const missing = fastAdapter(busy(3), { regions: [{ region_name: '西北B区', region_sign: 'west-B' }] });
-  assert.match((await missing.adapter.probe({ config: config() }, { scope: 'full' })).summary, /接口地区列表里没有 北京B区/);
+  await assert.rejects(missing.adapter.probe({ config: config() }, { scope: 'full' }), /快速扫描本轮没读出主机列表（接口地区列表里没有 北京B区）/);
+  assert.equal(missing.pageCalls.length, 0);
 });
-test('快速扫描任务读页面时按引擎给的页面范围（每轮完整检查的任务平时只读首页）；接口正常时照常读完全部主机', async () => {
-  // 接口出错改读页面：按页面范围只读首页，不翻完全部页。
+test('有价格上限而读页面的快速扫描任务按引擎给的页面范围（每轮完整检查的任务平时只读首页）；接口出错时不读页面；接口正常时照常读完全部主机', async () => {
   const failing = fastAdapter(busy(10), { fail: args => args.path === MACHINE_LIST });
-  await failing.adapter.probe({ config: config() }, { scope: 'full', pageScope: 'first-page' });
-  assert.equal(failing.pageCalls.length, 1); assert.equal(failing.pageCalls[0].scope, 'first-page');
-  // 快速扫描暂停中、有价格上限而读页面的快速扫描任务也一样。
-  failing.adapter.apiPausedUntil = Date.now() + 60000;
-  await failing.adapter.probe({ config: config() }, { scope: 'full', pageScope: 'first-page' });
-  assert.equal(failing.pageCalls[1].scope, 'first-page');
+  await assert.rejects(failing.adapter.probe({ config: config() }, { scope: 'full', pageScope: 'first-page' }), { code: 'API_SCAN_FAILED' });
+  assert.equal(failing.pageCalls.length, 0);
+  // 有价格上限的快速扫描任务读页面：按页面范围只读首页，不翻完全部页。
   const limits = fastAdapter(busy(3));
   await limits.adapter.probe({ config: config({ pricePolicy: 'limits' }) }, { scope: 'full', pageScope: 'first-page' });
   assert.equal(limits.calls.length, 0); assert.equal(limits.pageCalls[0].scope, 'first-page');
@@ -197,12 +193,12 @@ test('快速扫描的候选也打开普通创建页准备提交：只列一台�
   assert.deepEqual(steps, ['openClone']);
 });
 
-test('接口字段缺失或改名：本轮改读页面，不当作“无合格主机”', async () => {
+test('接口字段缺失或改名：本轮报出原因、不读页面，不当作“无合格主机”', async () => {
   for (const extra of [{ machine_sku_info: [] }, { max_instance_num: undefined }, { driver_version: undefined }, { highest_cuda_version: undefined }, { gpu_idle_num: undefined }]) {
     const { adapter, pageCalls } = fastAdapter(busy(5).map(row => ({ ...row, ...extra })));
-    const observation = await adapter.probe({ config: config() }, { scope: 'full' });
-    assert.equal(pageCalls.length, 1, JSON.stringify(extra));
-    assert.match(observation.summary, /^快速扫描本轮不可用（接口返回的主机缺少/, JSON.stringify(extra));
+    await assert.rejects(adapter.probe({ config: config() }, { scope: 'full' }),
+      error => error.code === 'API_SCAN_FAILED' && /^快速扫描本轮没读出主机列表（接口返回的主机缺少/.test(error.message), JSON.stringify(extra));
+    assert.equal(pageCalls.length, 0, JSON.stringify(extra));
   }
 });
 test('有价格上限的任务读页面：接口价格未含会员折扣', async () => {
@@ -214,18 +210,19 @@ test('有价格上限的任务读页面：接口价格未含会员折扣', async
   await clone.adapter.probe(cloneTask({ pricePolicy: 'limits' }), { scope: 'full' });
   assert.equal(clone.calls.length, 0); assert.equal(clone.pageCalls.length, 1); assert.deepEqual(clone.opened, []);
 });
-test('某个任务的地区不在接口地区列表里：只让它改读页面，不暂停其他任务的快速扫描', async () => {
-  const { adapter, pageCalls } = fastAdapter(busy(3), { regions: [{ region_name: '西北B区', region_sign: 'west-B' }] });
-  for (let i = 0; i < 4; i++) await adapter.probe({ config: config() }, { scope: 'first-page' });
-  assert.equal(pageCalls.length, 4); assert.equal(adapter.apiPausedUntil, undefined); assert.equal(adapter.apiFailures || 0, 0);
+test('任务的地区不在接口地区列表里：每轮报出原因并重新读地区列表，不读页面', async () => {
+  const { adapter, pageCalls, calls } = fastAdapter(busy(3), { regions: [{ region_name: '西北B区', region_sign: 'west-B' }] });
+  for (let i = 0; i < 3; i++) await assert.rejects(adapter.probe({ config: config() }, { scope: 'first-page' }), { code: 'API_SCAN_FAILED' });
+  assert.equal(pageCalls.length, 0);
+  assert.equal(calls.filter(call => call.path === REGION_LIST).length, 3); assert.equal(calls.filter(call => call.path === MACHINE_LIST).length, 0);
 });
-test('请求途中页面跳转：本轮改读页面并计入接口失败，不作废本轮', async () => {
+test('请求途中页面跳转：本轮报出原因，不读页面', async () => {
   const { adapter, pageCalls } = fastAdapter(busy(3), { fail: args => {
     if (args.path === MACHINE_LIST) throw Error('page.evaluate: Execution context was destroyed, most likely because of a navigation');
     return false; } });
-  const observation = await adapter.probe({ config: config() }, { scope: 'full' });
-  assert.match(observation.summary, /^快速扫描本轮不可用（请求时页面跳转或刷新），改读页面/);
-  assert.equal(pageCalls.length, 1); assert.equal(adapter.apiFailures, 1);
+  await assert.rejects(adapter.probe({ config: config() }, { scope: 'full' }),
+    error => error.code === 'API_SCAN_FAILED' && /^快速扫描本轮没读出主机列表（请求时页面跳转或刷新）/.test(error.message));
+  assert.equal(pageCalls.length, 0);
 });
 test('接口没有返回总数：读到空页才算读完，快速轮次不记作完整检查', async () => {
   const { adapter, listCalls } = fastAdapter(busy(150));
@@ -239,6 +236,68 @@ test('接口没有返回总数：读到空页才算读完，快速轮次不记�
   assert.equal(full.hosts.length, 150); assert.equal(full.complete, true); assert.equal(listCalls().length, 3);
   const quick = await adapter.probe({ config: config() }, { scope: 'first-page' });
   assert.equal(quick.complete, false);
+});
+test('完整轮次读到的台数少于接口报的总数（翻页途中列表有变动）：照常用读到的主机找候选和接口下单，写明读到多少台，不记作完整检查', async () => {
+  // 166 台分两页读；读完第一页后最前面多上架一台：第二页从原来的第 100 台开始（与第一页重复一台），接口报 167 台，去重后读到 166 台。
+  const shifted = idle => {
+    const machines = Array.from({ length: 166 }, (_, i) => machine('h' + i, i === 120 ? idle : 0));
+    const harness = fastAdapter(machines), evaluate = harness.adapter.page.evaluate;
+    harness.adapter.page.evaluate = async (fn, args) => {
+      const result = await evaluate(fn, args);
+      if (args.path === MACHINE_LIST && args.body.page_index === 1) machines.unshift(machine('new0', 0));
+      return result;
+    };
+    return harness;
+  };
+  const hit = shifted(2), t = { id: 'synthetic-task', config: config({ action: 'execute', paidConsent: true }) };
+  const observation = await hit.adapter.probe(t, { scope: 'full' });
+  assert.equal(hit.pageCalls.length, 0); assert.equal(observation.method, 'api'); assert.equal(observation.complete, false);
+  assert.equal(observation.hosts.length, 166); assert.equal(selectCandidate(observation.hosts, t.config, null)?.id, 'h120');
+  assert.match(observation.summary, /^完整检查（接口，读到 166 \/ 167 台）：RTX 5090 × 1，北京B区（166 台主机），共读取 166 台主机，3 次请求，.*；找到合格候选，立即核验配置报价$/);
+  // 接口下单照常可用：这一轮读到的主机数据留给下单准备。
+  assert.equal(hit.adapter.apiRows.taskId, t.id); assert.equal(hit.adapter.apiRows.rows.size, 166);
+  // 没找到候选：写明下一轮重新读取；读到的不是全部，不写卡数。
+  const miss = shifted(0), empty = await miss.adapter.probe({ config: config() }, { scope: 'full' });
+  assert.equal(empty.complete, false); assert.equal(miss.pageCalls.length, 0); assert.doesNotMatch(empty.summary, /张卡/);
+  assert.match(empty.summary, /^完整检查（接口，读到 166 \/ 167 台）：.*；读到的主机里没有符合条件的，下一轮重新读取$/);
+  // 主机太多、读到单轮请求上限（地区列表 1 次 + 主机列表 19 页）：同样用读到的 1900 台。
+  const many = fastAdapter(busy(2000)), capped = await many.adapter.probe({ config: config() }, { scope: 'full' });
+  assert.equal(capped.hosts.length, 1900); assert.equal(capped.complete, false); assert.equal(many.pageCalls.length, 0);
+  assert.match(capped.summary, /^完整检查（接口，达到单轮请求上限，读到 1900 \/ 2000 台）：/);
+});
+test('专用浏览器还没打开 AutoDL 页面（例如刚启动）：先打开新建页（同时核对登录），不读页面上的主机，接着用接口读', async () => {
+  const { adapter, calls, pageCalls } = fastAdapter(busy(3)), opened = [];
+  let url = 'about:blank';
+  adapter.page.url = () => url;
+  adapter.goto = async target => { opened.push(target); await new Promise(resolve => setTimeout(resolve, 120)); url = target; };
+  const observation = await adapter.probe({ config: config() }, { scope: 'full' });
+  assert.deepEqual(opened, ['https://www.autodl.com/create']); assert.equal(pageCalls.length, 0);
+  assert.equal(observation.method, 'api'); assert.equal(calls.length, 2); assert.equal(observation.complete, true);
+  // 打开页面的时间单独写出，不算进接口用时。
+  assert.match(observation.summary, /（另用 0\.[1-9] 秒打开 AutoDL 新建页）/); assert.ok(observation.timing.openMs >= 100 && observation.timing.scanMs < observation.timing.openMs);
+  // 打开时登录已失效或要人工验证：照常报给用户（引擎转为需要处理），不调用接口。
+  const expired = fastAdapter(busy(3));
+  expired.adapter.page.url = () => 'about:blank';
+  expired.adapter.goto = async () => { throw new AppError('LOGIN_REQUIRED', '合成：AutoDL 登录已失效'); };
+  await assert.rejects(expired.adapter.probe({ config: config() }, { scope: 'full' }), { code: 'LOGIN_REQUIRED' });
+  assert.equal(expired.calls.length + expired.pageCalls.length, 0);
+});
+test('接口说没有登录信息或登录已失效：打开新建页按页面核对登录；页面要登录时照常报给用户，页面正常时只算本轮没读出', async () => {
+  for (const [path, reply, reason] of [[REGION_LIST, { ok: false, error: 'NO_TOKEN', ms: 0 }, '地区列表：专用浏览器里没有 AutoDL 登录信息'],
+    [MACHINE_LIST, { ok: false, error: 'CODE', code: 'AuthorizeFailed', msg: '', ms: 3 }, 'AutoDL 登录已失效']]) {
+    const { adapter, pageCalls } = fastAdapter(busy(3)), opened = [], evaluate = adapter.page.evaluate;
+    adapter.page.evaluate = async (fn, args) => args.path === path ? reply : evaluate(fn, args);
+    adapter.goto = async target => { opened.push(target); throw new AppError('LOGIN_REQUIRED', '合成：请登录 AutoDL'); };
+    await assert.rejects(adapter.probe({ config: config() }, { scope: 'full' }), { code: 'LOGIN_REQUIRED' }, path);
+    assert.deepEqual(opened, ['https://www.autodl.com/create'], path); assert.equal(pageCalls.length, 0, path);
+    adapter.goto = async target => { opened.push(target); };
+    await assert.rejects(adapter.probe({ config: config() }, { scope: 'full' }),
+      error => error.code === 'API_SCAN_FAILED' && error.message === '快速扫描本轮没读出主机列表（' + reason + '），不改读页面；下一轮继续用接口读', path);
+    assert.equal(opened.length, 2, path); assert.equal(pageCalls.length, 0, path);
+  }
+  // 其他接口错误不打开页面（替身的 goto 会报错）。
+  const other = fastAdapter(busy(3), { fail: args => args.path === MACHINE_LIST });
+  await assert.rejects(other.adapter.probe({ config: config() }, { scope: 'full' }), { code: 'API_SCAN_FAILED' });
 });
 
 test('迁移克隆的快速扫描：克隆页地址有效时直接读地址里的源实例信息，不打开页面；只查源地区，排除源主机，按数据盘容量和源环境 CUDA 筛选', async () => {
@@ -273,20 +332,20 @@ test('迁移克隆：内存中没有克隆页地址、已过期或与任务不�
   const observation = await kept.adapter.probe(cloneTask({ copyDataDisk: false }), { scope: 'full' });
   assert.deepEqual(kept.opened, []); assert.equal(observation.source.sourceCuda, '12.8');
 });
-test('迁移克隆读源实例出错照常报告：不改读页面，也不计入接口失败', async () => {
+test('迁移克隆读源实例出错照常报告：不调用接口，也不读页面', async () => {
   const cases = [['源实例未关机', new AppError('SOURCE_UNAVAILABLE', '克隆要求源实例已关机'), 'SOURCE_UNAVAILABLE'],
     ['打开克隆页超时', Object.assign(new Error('Timeout 30000ms exceeded'), { name: 'TimeoutError' }), 'PAGE_TIMEOUT']];
   for (const [label, error, code] of cases) {
     const { adapter, calls, pageCalls } = cloneAdapter([machine('good', 2)], { cache: null });
     adapter.openClone = async () => { throw error; };
     await assert.rejects(adapter.probe(cloneTask(), { scope: 'full' }), e => e.code === code, label);
-    assert.equal(calls.length + pageCalls.length, 0, label); assert.equal(adapter.apiFailures || 0, 0, label);
+    assert.equal(calls.length + pageCalls.length, 0, label);
   }
   // 克隆页地址里没有源环境 CUDA：与读页面相同，报告原因，不当作接口失败。
   const { adapter } = cloneAdapter([machine('good', 2)], { cache: { url: cloneUrl({ cuda: '' }) } });
   await assert.rejects(adapter.probe(cloneTask(), { scope: 'full' }), e => e.code === 'CUDA_SOURCE');
 });
-test('迁移克隆：源环境 CUDA 低于 12.8 时不查询 Blackwell 型号，摘要写明已跳过', async () => {
+test('迁移克隆：源环境 CUDA 低于 12.8 时不查询 Blackwell 型号，摘要写明已跳过；所选型号都不兼容时报环境 CUDA 不兼容', async () => {
   const machines = [machine('b1', 2), machine('a1', 2, { gpu_name: 'RTX 4090' })];
   const { adapter, listCalls } = cloneAdapter(machines, { cache: { url: cloneUrl({ cuda: '12.1' }) } });
   const t = cloneTask({ gpuModels: ['RTX 5090', 'RTX 4090'] }), observation = await adapter.probe(t, { scope: 'full' });
@@ -294,15 +353,97 @@ test('迁移克隆：源环境 CUDA 低于 12.8 时不查询 Blackwell 型号，
   assert.deepEqual(observation.hosts.map(host => host.id), ['a1']);
   assert.match(observation.summary, /北京B区 \/ RTX 5090（与源环境 CUDA 不兼容，已跳过）、北京B区 \/ RTX 4090（1 台主机，8 张卡）/);
   assert.equal(selectCandidate(observation.hosts, t.config, observation.source)?.id, 'a1');
+  // 只选了 Blackwell 型号：读源实例时就报环境 CUDA 不兼容（与读页面相同，引擎转为需要处理），不调用主机列表接口，也不读页面。
+  const blackwell = cloneAdapter(machines, { cache: { url: cloneUrl({ cuda: '12.1' }) } });
+  await assert.rejects(blackwell.adapter.probe(cloneTask(), { scope: 'full' }), error => error.code === 'CUDA_ARCH' && error.retryable !== true);
+  assert.equal(blackwell.calls.length + blackwell.pageCalls.length, 0);
+  // 接口扫描直接拿到不兼容的源实例时也报 CUDA_ARCH，不当作接口没读出。
+  await assert.rejects(blackwell.adapter.apiProbe(cloneTask(), { source: { ...CLONE_SOURCE, sourceCuda: '12.1' } }),
+    error => error.code === 'CUDA_ARCH' && /^所选型号（RTX 5090）都与源环境 CUDA 12\.1 不兼容/.test(error.message));
+  assert.equal(blackwell.calls.length, 0);
 });
-test('迁移克隆接口出错：本轮改读页面并计入接口失败；重新打开克隆页时摘要写明耗时', async () => {
+test('迁移克隆接口出错：本轮报出原因，不读页面；重新打开克隆页时摘要写明耗时', async () => {
   const { adapter, pageCalls } = cloneAdapter(busy(3), { fail: args => args.path === MACHINE_LIST });
-  const observation = await adapter.probe(cloneTask(), { scope: 'first-page' });
-  assert.equal(pageCalls.length, 1); assert.equal(adapter.apiFailures, 1);
-  assert.match(observation.summary, /^快速扫描本轮不可用（接口返回 HTTP 502），改读页面/);
+  await assert.rejects(adapter.probe(cloneTask(), { scope: 'first-page' }),
+    error => error.code === 'API_SCAN_FAILED' && /^快速扫描本轮没读出主机列表（接口返回 HTTP 502），不改读页面/.test(error.message));
+  assert.equal(pageCalls.length, 0);
   // 克隆菜单走了约 0.2 秒（替身）：接口用时之外单独写出，不算进接口用时。
   const slow = cloneAdapter([machine('good', 2)], { cache: null });
   slow.adapter.openClone = async () => { await new Promise(resolve => setTimeout(resolve, 200)); return { ...CLONE_SOURCE }; };
   const opened = await slow.adapter.probe(cloneTask(), { scope: 'full' });
   assert.match(opened.summary, /（另用 0\.[2-9] 秒打开克隆页读取源实例）/); assert.ok(opened.timing.openMs >= 150 && opened.timing.totalMs >= opened.timing.openMs);
+});
+// 新建页预热的替身：只记录打开页面和选筛选的步骤；文档编号变了表示页面被刷新或跳走过。
+function warmAdapter(machines, { sortable = true } = {}) {
+  const harness = fastAdapter(machines), steps = [], page = harness.adapter.page;
+  let documentAt = 1;
+  Object.assign(harness.adapter, {
+    goto: async url => { steps.push('goto ' + url); documentAt++; },
+    captureResourceForm: async () => ({ page, url: page.url(), documentAt }),
+    radio: async name => { steps.push('radio ' + name); },
+    selectModel: async model => { steps.push('model ' + model); },
+    idleSortable: async () => sortable,
+  });
+  return { ...harness, steps, refresh: () => { documentAt++; } };
+}
+const warmTask = (extra = {}) => ({ id: 'synthetic-task', config: config({ action: 'execute', paidConsent: true, regions: ['北京B区', '西北B区'], ...extra }) });
+const watchRound = { scope: 'full', prewarm: true };
+test('新建页预热：自动创建任务本轮没找到卡时打开新建页、选好第一个地区和型号，之后沿用；页面关闭、跳走、刷新，表头不能排序或出错时 10 分钟内不再预热', async () => {
+  const { adapter, steps, refresh } = warmAdapter(busy(3)), task = warmTask();
+  const first = await adapter.probe(task, watchRound);
+  assert.deepEqual(steps, ['goto https://www.autodl.com/create', 'radio 按量计费', 'radio 北京B区', 'model RTX 5090', 'radio 1']);
+  assert.match(first.summary, /未找到符合条件的主机；已预热新建页（用时 \d+\.\d 秒）：找到卡后直接在这页核对并提交$/);
+  assert.equal(adapter.warm.taskId, task.id); assert.equal(first.complete, true);
+  // 之后没找到卡的轮次直接沿用：不再打开页面，日志也不再写。
+  const second = await adapter.probe(task, watchRound);
+  assert.equal(steps.length, 5); assert.doesNotMatch(second.summary, /预热/);
+  // 页面刷新或跳走过（别的任务在用、手动操作）：不再沿用，10 分钟内不再预热。
+  refresh();
+  assert.match((await adapter.probe(task, watchRound)).summary, /；预热的新建页已关闭、跳走或刷新，10 分钟内不再预热$/);
+  assert.equal(adapter.warm, null);
+  await adapter.probe(task, watchRound); assert.equal(steps.length, 5);
+  const unsortable = warmAdapter(busy(3), { sortable: false });
+  assert.match((await unsortable.adapter.probe(task, watchRound)).summary, /；新建页上没有可排序的「空闲GPU」表头，没有预热，10 分钟内不再预热$/);
+  const failing = warmAdapter(busy(3));
+  failing.adapter.goto = async () => { throw new AppError('NETWORK', '合成：AutoDL 页面暂时无法加载', { retryable: true }); };
+  const failed = await failing.adapter.probe(task, watchRound);
+  assert.match(failed.summary, /；新建页预热未完成（合成：AutoDL 页面暂时无法加载），10 分钟内不再预热$/); assert.equal(failed.hosts.length, 3);
+  for (const harness of [unsortable, failing]) { assert.equal(harness.adapter.warm, null); assert.ok(harness.adapter.warmPausedUntil > Date.now() + 9 * 60000); }
+  // 没有库存时页面可能不给选这个卡数：照常预热，找到卡后核对时再选。
+  const noCount = warmAdapter(busy(3));
+  noCount.adapter.radio = async name => { noCount.steps.push('radio ' + name); if (name === '1') throw new AppError('OPTION_DISABLED', '合成：卡数选项不可用'); };
+  assert.match((await noCount.adapter.probe(task, watchRound)).summary, /；已预热新建页（用时 \d+\.\d 秒）/); assert.equal(noCount.adapter.warm.taskId, task.id);
+  // 登录失效等会话问题照常上报，交给引擎处理，不当作预热失败。
+  const expired = warmAdapter(busy(3));
+  expired.adapter.goto = async () => { throw new AppError('LOGIN_REQUIRED', '合成：AutoDL 登录已失效'); };
+  await assert.rejects(expired.adapter.probe(task, watchRound), { code: 'LOGIN_REQUIRED' });
+  assert.equal(expired.adapter.warm, undefined); assert.equal(expired.adapter.warmPausedUntil, undefined);
+});
+test('新建页预热只在快速扫描的自动创建任务、引擎监测的轮次没找到卡时做；别的任务 2 分钟内还在用的预热页面不抢', async () => {
+  for (const [name, machines, task, options] of [['找到卡', [...busy(3), machine('free1', 2)], warmTask(), watchRound],
+    ['仅监测', busy(3), { id: 'synthetic-task', config: config({ regions: ['北京B区', '西北B区'] }) }, watchRound],
+    ['价格预览等其他调用', busy(3), warmTask(), { scope: 'full' }]]) {
+    const { adapter, steps } = warmAdapter(machines), observation = await adapter.probe(task, options);
+    assert.deepEqual(steps, [], name); assert.doesNotMatch(observation.summary, /预热/, name); assert.equal(adapter.warm, undefined, name);
+  }
+  const clone = cloneAdapter(busy(3)), cloned = await clone.adapter.probe(cloneTask({ action: 'execute', paidConsent: true }), watchRound);
+  assert.doesNotMatch(cloned.summary, /预热/); assert.equal(clone.adapter.warm, undefined); assert.equal(clone.adapter.warmPausedUntil, undefined);
+  const shared = warmAdapter(busy(3)), page = shared.adapter.page;
+  shared.adapter.warm = { taskId: 'other-task', page, url: page.url(), documentAt: 1, seenAt: Date.now() - 60000 };
+  await shared.adapter.probe(warmTask(), watchRound);
+  assert.deepEqual(shared.steps, []); assert.equal(shared.adapter.warm.taskId, 'other-task');
+  // 那个任务 2 分钟没来看（已暂停或结束）：由本任务重新预热。
+  shared.adapter.warm.seenAt = Date.now() - 3 * 60000;
+  await shared.adapter.probe(warmTask(), watchRound);
+  assert.equal(shared.steps[0], 'goto https://www.autodl.com/create'); assert.equal(shared.adapter.warm.taskId, 'synthetic-task');
+});
+test('读页面的一轮要重开页面：清掉本任务的预热记录，不算被别处打开、不暂停预热；别的任务的预热记录不动', async () => {
+  for (const [owner, kept] of [['synthetic-task', false], ['other-task', true]]) {
+    const { adapter } = fastAdapter(busy(3)), page = adapter.page;
+    const record = { taskId: owner, page, url: page.url(), documentAt: 1, seenAt: Date.now() };
+    adapter.warm = record;
+    // fastAdapter 的打开页面替身直接报错：真实的读页面流程走到重开新建页这一步就停下。
+    await assert.rejects(AutoDLBrowserAdapter.prototype.probeRound.call(adapter, warmTask(), { scope: 'full' }), /不应重新打开/);
+    assert.equal(adapter.warm, kept ? record : null, owner); assert.equal(adapter.warmPausedUntil, undefined, owner);
+  }
 });

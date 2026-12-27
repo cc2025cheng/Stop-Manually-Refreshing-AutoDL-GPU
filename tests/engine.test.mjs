@@ -40,6 +40,55 @@ test('释放确认只允许结束有明确目标的克隆，保存失败时仍�
   assert.equal(blocksTask(f.task, f.task.config), true);
 });
 
+// 2026-12-26 真实运行：新建任务已创建并绑定目标实例后被停止，弹窗说「请在原任务中核对这台实例」，原任务却没有任何可点的按钮，同型号的新任务一直被挡住。
+test('已停止的新建任务已绑定目标实例：确认已核对后不再挡同型号新任务；未停止、未绑定、实例不符、归属冲突或保存失败时仍阻止', async t => {
+  const f = fixture(t);
+  await f.engine.tick();
+  const operation = f.task.operation, instanceId = operation.receipt?.instanceId;
+  assert.ok(instanceId);
+  const confirm = (task = f.task, value = {}) => f.engine.control(task, 'confirm-target-check', { confirmed: true, instanceId, ...value });
+  assert.throws(() => confirm(), { code: 'STATE' });
+  f.engine.control(f.task, 'cancel');
+  assert.equal(blocksTask(f.task, f.task.config), true);
+  for (const unresolved of [
+    { ...operation, stage: 'click_started' },
+    { ...operation, receipt: { ...operation.receipt, instanceId: null } },
+    { ...operation, receipt: { ...operation.receipt, acceptedAt: null } },
+  ]) {
+    f.store.patch(f.task, { operation: unresolved });
+    assert.throws(() => confirm(), { code: 'STATE' });
+    assert.equal(f.task.targetCheck, undefined);
+    assert.equal(blocksTask(f.task, f.task.config), true);
+  }
+  f.store.patch(f.task, { operation });
+  for (const value of [{ confirmed: false }, { instanceId: 'synthetic-other-target' }]) {
+    assert.throws(() => confirm(f.task, value), { code: 'CONFIRM' });
+    assert.equal(f.task.targetCheck, undefined);
+  }
+  // 新建任务不能用克隆的「确认目标已释放」。
+  assert.throws(() => f.engine.control(f.task, 'confirm-clone-release', { confirmed: true, instanceId }), { code: 'STATE' });
+  const other = f.store.create(normalizeConfig({ mode: 'create' }));
+  f.store.patch(other, { state: 'cancelled', operation });
+  assert.throws(() => confirm(), { code: 'INSTANCE_CLAIMED' });
+  f.store.patch(other, { state: 'completed', operation: { ...operation, receipt: { ...operation.receipt, instanceId: 'synthetic-other-target' } } });
+  const oldLogs = structuredClone(f.task.logs);
+  const failedSave = t.mock.method(f.store, 'save', () => { throw Error('合成写入失败'); });
+  try { assert.throws(() => confirm(), /合成写入失败/); }
+  finally { failedSave.mock.restore(); }
+  assert.equal(f.task.targetCheck, undefined);
+  assert.deepEqual(f.task.logs, oldLogs);
+  assert.equal(blocksTask(f.task, f.task.config), true);
+  confirm();
+  assert.equal(f.task.targetCheck.instanceId, instanceId); assert.ok(Number.isFinite(f.task.targetCheck.confirmedAt));
+  assert.equal(f.task.state, 'cancelled'); assert.deepEqual(f.task.operation, operation);
+  assert.match(f.task.logs.at(-1).message, new RegExp('核对目标实例 ' + instanceId + '.*另外再租一台'));
+  assert.equal(blocksTask(f.task, f.task.config), false);
+  const logged = f.task.logs.length; confirm(); assert.equal(f.task.logs.length, logged);
+  // 回执换成别的实例后，原来的确认不再算数。
+  f.store.patch(f.task, { operation: { ...operation, receipt: { ...operation.receipt, instanceId: 'synthetic-rebound' } } });
+  assert.equal(blocksTask(f.task, f.task.config), true);
+});
+
 test('合成测试新建只提交一次，验证完成后不重复租用',async t=>{
   const f=fixture(t);await f.engine.tick();assert.equal(f.task.state,'verifying');assert.equal(f.submissions,1);
   await f.due(40000);assert.equal(f.task.state,'completed');assert.equal(f.task.result.progress,'GPU 实例已运行');await f.due(100000);
@@ -341,18 +390,20 @@ test('完整检查间隔从上一次完整检查结束时算起：完整翻页�
  await f.engine.tick();for(let i=0;i<4;i++)await f.due(20000);
  assert.deepEqual(scopes,['full','first-page','first-page','first-page','full','first-page']);
 });
-test('每轮完整检查的快速扫描任务：每轮读全部主机；某一轮改读页面时只读首页，离上次完整检查结束满 60 秒才翻完全部页',async t=>{
- const f=fixture(t,{availableAfter:100,scanMethod:'api',pricePolicy:'official',pollSeconds:20}),calls=[],probe=f.adapter.probe.bind(f.adapter);
+test('每轮完整检查的快速扫描任务：每轮读全部主机；读页面的轮次（只有设了价格上限的才读页面）只读首页，离上次完整检查结束满 60 秒才翻完全部页',async t=>{
+ const f=fixture(t,{availableAfter:100,scanMethod:'api',pricePolicy:'official',pollSeconds:20}),calls=[],prewarms=[],probe=f.adapter.probe.bind(f.adapter);
  assert.equal(f.task.config.scanScope,'full');assert.equal(f.task.config.fullScanSeconds,null);
- // 合成适配器：接口轮次读完全部主机，记作完整检查；api 为 false 时模拟接口出错改读页面，只有翻完全部页才算完整检查。
+ // 合成适配器：接口轮次读完全部主机，记作完整检查；api 为 false 时模拟读页面的轮次，只有翻完全部页才算完整检查。
  let api=true;
- f.adapter.probe=async(task,options={})=>{calls.push([options.scope,options.pageScope]);const scope=api?options.scope:options.pageScope;
+ f.adapter.probe=async(task,options={})=>{calls.push([options.scope,options.pageScope]);prewarms.push(options.prewarm);const scope=api?options.scope:options.pageScope;
   return {...await probe(task,options),scope,complete:scope==='full'};};
  await f.engine.tick();
  api=false;for(let i=0;i<4;i++)await f.due(20000);
  api=true;await f.due(20000);
- // 改读页面的几轮离上次完整检查结束 20、40 秒只读首页，满 60 秒翻完全部页，之后 20 秒又只读首页；接口恢复后照常读全部主机。
+ // 读页面的几轮离上次完整检查结束 20、40 秒只读首页，满 60 秒翻完全部页，之后 20 秒又只读首页；再用接口时照常读全部主机。
  assert.deepEqual(calls,[['full','full'],['full','first-page'],['full','first-page'],['full','full'],['full','first-page'],['full','first-page']]);
+ // 监测的每一轮都允许预热新建页，做不做由适配器按任务和本轮结果决定（见 prewarm）。
+ assert.deepEqual(prewarms,[true,true,true,true,true,true]);
  assert.equal(f.task.lastScan.scope,'full');assert.equal(f.task.lastScan.complete,true);
 });
 test('未设置扫描方式的旧任务每轮完整翻页',async t=>{
@@ -640,11 +691,13 @@ test('对账返回可能多租的实例时提醒一次；另一个同型号任�
   f.store.data.tasks.push(other);assert.equal(f.engine.pendingOverlap({...f.task,id:'synthetic-third'})?.id,'synthetic-other-task');
   assert.equal(f.engine.pendingOverlap({...f.task,id:'synthetic-third',config:{...f.task.config,gpuCount:2}}),null);
 });
-test('配置核验日志写出各步用时：迁移克隆写“扩容”，沿用扫描页面时写明；报价没有分步时间时只写总用时',async t=>{
+test('配置核验日志写出各步用时：迁移克隆写“扩容”，沿用扫描页面、沿用预热页面或预热页面失效后重开时写明；报价没有分步时间时只写总用时',async t=>{
  const timing={reused:false,openMs:3100,filterMs:2000,hostMs:1500,setupMs:2200,baselineMs:1800,checkMs:1700,formMs:8800,totalMs:12300};
  for(const [mode,given,expected] of [
   ['create',timing,'配置核验用时 12.3 秒（打开页面 3.1、筛选 2.0、找主机 1.5、扩容与镜像 2.2、读实例列表 1.8、核对 1.7）'],
   ['clone',{...timing,reused:true},'配置核验用时 12.3 秒（沿用扫描页面 3.1、筛选 2.0、找主机 1.5、扩容 2.2、读实例列表 1.8、核对 1.7）'],
+  ['create',{...timing,reused:true,warm:true},'配置核验用时 12.3 秒（沿用预热页面 3.1、筛选 2.0、找主机 1.5、扩容与镜像 2.2、读实例列表 1.8、核对 1.7）'],
+  ['create',{...timing,warm:false,warmLost:true},'配置核验用时 12.3 秒（预热页面失效后重开 3.1、筛选 2.0、找主机 1.5、扩容与镜像 2.2、读实例列表 1.8、核对 1.7）'],
   ['create',{reused:true,totalMs:4000},'配置核验用时 4.0 秒'],
   ['create',undefined,'配置核验完成']]){
   const f=fixture(t,{mode}),prepare=f.adapter.prepare.bind(f.adapter);

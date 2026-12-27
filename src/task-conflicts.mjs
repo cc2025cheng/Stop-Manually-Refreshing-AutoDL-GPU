@@ -18,10 +18,24 @@ export function hasConfirmedCloneRelease(task) {
   const id = stoppedCloneTargetId(task);
   return !!id && task.cloneRelease?.instanceId === id && Number.isFinite(task.cloneRelease.confirmedAt);
 }
+// 新建任务已绑定目标实例后被停止（停止后不再核验这台实例）：用户到 AutoDL 核对过这台实例（保留或释放都可以）并确认后，
+// 不再挡同型号的新任务；新任务会另外再租一台。提交回执照旧保留。
+export function stoppedCreateTargetId(task) {
+  const receipt = task.operation?.receipt, id = receipt?.instanceId;
+  if (task.config.provider !== 'autodl' || task.config.mode !== 'create' || task.state !== 'cancelled'
+    || task.operation?.stage !== 'accepted' || !Number.isFinite(receipt?.acceptedAt) || typeof id !== 'string' || !id.trim()) return null;
+  return id;
+}
+export function hasConfirmedTargetCheck(task) {
+  const id = stoppedCreateTargetId(task);
+  return !!id && task.targetCheck?.instanceId === id && Number.isFinite(task.targetCheck.confirmedAt);
+}
+// 用户已确认收尾的提交：克隆目标已释放，或新建目标已核对。
+export const hasConfirmedTarget = task => hasConfirmedCloneRelease(task) || hasConfirmedTargetCheck(task);
 export function blocksTask(task, config) {
   // 未核验完成的提交记录即使被停止也保留去重保护。
   return sameTaskResource(task, config)
-    && (!FINISHED.has(task.state) || (!!task.operation && task.state !== 'completed' && !hasConfirmedCloneRelease(task)));
+    && (!FINISHED.has(task.state) || (!!task.operation && task.state !== 'completed' && !hasConfirmedTarget(task)));
 }
 export function canReplaceTask(task) {
   return ['attention', 'paused'].includes(task.state) && !task.operation && !task.result && !task.replacedBy;

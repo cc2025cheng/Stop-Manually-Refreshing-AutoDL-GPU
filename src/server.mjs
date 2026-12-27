@@ -10,7 +10,7 @@ import { Notifier } from './notifications.mjs';
 import { normalizeConfig, normalizeGpuModels, normalizeNotifications, parseGpuCount, REGIONS, MAX_TASK_GPU_MODELS } from './config.mjs';
 import { normalizeGpuCatalog, catalogModelCount } from './gpu-catalog.mjs';
 import { gpuModelsOf, officialPricing } from './matching.mjs';
-import { blocksTask, sameTaskResource, canReplaceTask, conflictError, hasConfirmedCloneRelease } from './task-conflicts.mjs';
+import { blocksTask, sameTaskResource, canReplaceTask, conflictError, hasConfirmedTarget } from './task-conflicts.mjs';
 import { previewPricing, pricingKey, QUOTE_MAX_AGE } from './pricing.mjs';
 import { normalizeGpuUnitPrices } from './gpu-unit-prices.mjs';
 import { MUSA_REGION, normalizeImagePrefix, normalizeCustomImageRequest, createImageSource } from './images.mjs';
@@ -112,7 +112,7 @@ function taskCounts(tasks) {
   return {
     active: current.filter(t => ['queued', 'watching', 'preparing', 'submitting', 'verifying', 'reconciling'].includes(t.state)).length,
     pendingSubmissions: current.filter(t => t.state !== 'completed' && ['click_started', 'accepted'].includes(t.operation?.stage)
-      && !hasConfirmedCloneRelease(t)).length,
+      && !hasConfirmedTarget(t)).length,
   };
 }
 const validCount = count => Number.isSafeInteger(count) && count >= 0 ? count : null;
@@ -605,7 +605,7 @@ function initializeApplication({ runtimeDir, adapters: suppliedAdapters, startEn
             return json(res,200,await adapters.autodl[method]());
           } finally {engine.busy=false;}
         }
-        const matched = url.pathname.match(/^\/api\/tasks\/([\w-]+)\/(pause|resume|cancel|attach|verify-data|recheck|release-submission|confirm-clone-release)$/);
+        const matched = url.pathname.match(/^\/api\/tasks\/([\w-]+)\/(pause|resume|cancel|attach|verify-data|recheck|release-submission|confirm-clone-release|confirm-target-check)$/);
         if(matched) {
           const task=store.get(matched[1]);
           if(matched[2] === 'attach') await engine.attach(task,data.instanceId);

@@ -670,6 +670,53 @@ test('确认已停止的 5090 目标已释放后，同源 4090 可入队且先�
   assert.equal(task.state, 'queued');
   assert.equal(task.operation, null);
 });
+test('已停止的新建 4090 已绑定目标实例：确认已核对后同型号新任务可入队，回执和停止状态保留', async t => {
+  const f = await localApp(t), input = {};
+  const original = await f.request('/api/tasks', input);
+  assert.equal(original.status, 201);
+  const old = f.app.store.get((await original.json()).task.id);
+  const instanceId = 'synthetic-kept-4090', now = Date.now();
+  const operation = { stage: 'accepted', at: now, receipt: { instanceId, acceptedAt: now } };
+  f.app.store.patch(old, { operation, state: 'verifying' });
+  const action = '/api/tasks/' + old.id;
+  assert.equal((await f.request(action + '/cancel', {})).status, 200);
+  const pendingCount = async () => (await (await f.request('/api/server/status')).json()).pendingSubmissions;
+  const nextInput = { action: 'execute', paidConsent: true };
+  const duplicate = await f.request('/api/tasks', nextInput);
+  assert.equal(duplicate.status, 409);
+  const { conflict } = await duplicate.json();
+  assert.equal(conflict.id, old.id); assert.equal(conflict.state, 'cancelled'); assert.equal(conflict.mode, 'create');
+  assert.equal(conflict.targetInstanceId, instanceId); assert.equal(conflict.replaceable, false);
+  assert.equal(await pendingCount(), 1);
+  const endpoint = action + '/confirm-target-check';
+  for (const data of [{ confirmed: true, instanceId: 'synthetic-other' }, { confirmed: false, instanceId }]) {
+    const rejected = await f.request(endpoint, data);
+    assert.equal(rejected.status, 400);
+    assert.equal((await rejected.json()).error, 'CONFIRM');
+    assert.equal(old.targetCheck, undefined);
+    assert.equal((await f.request('/api/tasks', nextInput)).status, 409);
+  }
+  assert.equal((await f.request(action + '/confirm-clone-release', { confirmed: true, instanceId })).status, 409);
+  const confirmations = await Promise.all([1, 2].map(() => f.request(endpoint, { confirmed: true, instanceId })));
+  for (const confirmed of confirmations) {
+    assert.equal(confirmed.status, 200);
+    assert.deepEqual((await confirmed.json()).task.targetCheck, old.targetCheck);
+  }
+  assert.equal(await pendingCount(), 0);
+  const restored = new Store(f.dir, { secretProtector: testSecretProtector() }).get(old.id);
+  assert.equal(restored.state, 'cancelled');
+  assert.deepEqual(restored.operation, operation);
+  assert.equal(restored.targetCheck.instanceId, instanceId);
+  assert.ok(Number.isFinite(restored.targetCheck.confirmedAt));
+  assert.match(restored.logs.at(-1).message, /核对目标实例 synthetic-kept-4090/);
+  assert.equal(blocksTask(restored, normalizeConfig(configInput(nextInput))), false);
+  const next = await f.request('/api/tasks', nextInput);
+  assert.equal(next.status, 201);
+  const { task } = await next.json();
+  assert.equal(task.config.mode, 'create'); assert.equal(task.config.gpuModel, 'RTX 4090');
+  assert.equal(task.state, 'queued'); assert.equal(task.operation, null);
+  assert.equal(f.app.store.tasks().length, 2);
+});
 test('无提交但已有目标结果的旧任务不能被替换；已完成任务允许主动新建下一份资源',async t=>{
   const f=await localApp(t),{task}=await(await f.request('/api/tasks',{})).json(),old=f.app.store.get(task.id);
   f.app.store.patch(old,{state:'attention',result:{id:'synthetic-target'}});
