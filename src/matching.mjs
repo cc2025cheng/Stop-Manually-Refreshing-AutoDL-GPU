@@ -76,23 +76,29 @@ export function verifyQuote(quote, config, source) {
   if (config.mode === 'clone' && quote.copyDataDisk !== wantsDataDisk(config)) reasons.push(wantsDataDisk(config) ? '未确认复制数据盘' : '数据盘复制选项与任务不一致');
   return reasons;
 }
-export function assessInstance(instance, mode, copyDataDisk = true, { manualDataVerified = false } = {}) {
+export const gpuRunningOf = instance => !instance.failed && instance.running === true && instance.gpuVerified === true;
+// 复制数据盘的克隆：目标 GPU 实例一运行任务就完成，不等复制结束，也不要人工核验（用户 2026-12-27 的要求）。
+// AutoDL 实例列表只在复制时显示「正在拷贝数据盘」，拷完不显示完成（2026-12-27 读到的网站前端代码）；「正在拷贝数据盘」可能只出现很短时间或没被检查到，所以不等它，GPU 运行就完成。
+// copyStarted：此前对同一目标看到过复制中，原因里写「数据盘已开始复制」。
+export function assessInstance(instance, mode, copyDataDisk = true, { copyStarted = false } = {}) {
   const needsData = mode === 'clone' && copyDataDisk;
-  const gpuRunning = !instance.failed && instance.running === true && instance.gpuVerified === true;
+  const gpuRunning = gpuRunningOf(instance);
   const gpuStatus = gpuRunning ? '目标 GPU 实例已运行' : '已找到目标实例，GPU 运行状态待确认';
   if (needsData && instance.copyFailed)
     return { state: 'attention', gpuRunning, dataCopied: false, reason: `${gpuStatus}；数据盘复制失败，请保留源实例并检查目标实例` };
   if (instance.failed) return { state: 'attention', gpuRunning, dataCopied: false, reason: '实例创建或开机失败，请检查 AutoDL' };
-  // 复制状态和 GPU 运行彼此独立。页面仍在复制时，不采信完成字样或人工确认。
-  const copying = instance.progress === '数据盘复制中';
-  const dataCopied = needsData && instance.gpuVerified === true && !copying
-    && (instance.copyComplete === true || manualDataVerified);
-  const manualOnly = dataCopied && instance.copyComplete !== true;
-  if (needsData && !dataCopied)
-    return { state: 'verifying', gpuRunning, dataCopied, reason: `${gpuStatus}；${copying ? '数据盘复制中' : '等待数据盘复制完成的明确证据'}` };
-  if (gpuRunning) return { state: 'completed', gpuRunning, dataCopied, reason: mode === 'clone'
-    ? (needsData ? `${manualOnly ? '数据盘已人工核验完整' : '数据盘复制完成'}，${gpuStatus}` : '系统盘克隆完成，目标 GPU 实例已运行（未复制数据盘）') : gpuStatus };
-  const detail = dataCopied ? (manualOnly ? '；数据盘已人工核验完整' : '；数据盘复制已确认完成')
+  // 复制状态和 GPU 运行彼此独立。页面仍在复制时，不采信完成字样。
+  const copying = needsData && instance.progress === '数据盘复制中';
+  const dataCopied = needsData && instance.gpuVerified === true && !copying && instance.copyComplete === true;
+  const done = reason => ({ state: 'completed', gpuRunning, dataCopied, reason });
+  if (gpuRunning) {
+    if (mode !== 'clone') return done(gpuStatus);
+    if (!needsData) return done('系统盘克隆完成，目标 GPU 实例已运行（未复制数据盘）');
+    if (dataCopied) return done(`数据盘复制完成，${gpuStatus}`);
+    if (copying || copyStarted) return done(`${gpuStatus}，数据盘${copying ? '正在复制' : '已开始复制'}`);
+    return done(`${gpuStatus}；实例列表没有显示「正在拷贝数据盘」，可能已经拷完`);
+  }
+  const detail = copying ? '；数据盘复制中' : dataCopied ? '；数据盘复制已确认完成'
     : instance.progress === '系统盘克隆/创建中' ? '；系统盘克隆/创建中' : '';
   return { state: 'verifying', gpuRunning, dataCopied, reason: gpuStatus + detail };
 }

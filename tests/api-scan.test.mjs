@@ -320,7 +320,8 @@ test('迁移克隆的快速扫描：克隆页地址有效时直接读地址里�
   assert.doesNotMatch(empty.summary, /找到合格候选/); assert.equal(empty.complete, true);
 });
 test('迁移克隆：内存中没有克隆页地址、已过期或与任务不符时，照常走克隆菜单打开克隆页读取源实例，再用接口扫描', async () => {
-  for (const [label, cache, extra] of [['没有缓存', null, {}], ['复制数据盘时超过 1 分钟', { at: Date.now() - 2 * 60000 }, {}],
+  // 复制数据盘时 1 分钟到 10 分钟之间先用实例列表接口核对源数据盘（见 api-clone-order.test.mjs），超过 10 分钟才重开。
+  for (const [label, cache, extra] of [['没有缓存', null, {}], ['超过 10 分钟', { at: Date.now() - 11 * 60000 }, {}],
     ['地址里的源实例不同', { url: cloneUrl({ id: 'other-source' }) }, {}], ['数据盘选项不同', {}, { copyDataDisk: false }]]) {
     const { adapter, pageCalls, opened } = cloneAdapter([machine('good', 2)], { cache });
     const observation = await adapter.probe(cloneTask(extra), { scope: 'full' });

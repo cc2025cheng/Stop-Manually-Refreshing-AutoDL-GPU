@@ -394,7 +394,7 @@ try {
   assert.deepEqual(workflow.evidence.map(entry => entry.id), ['modes']);
   const [workflowEvidence] = workflow.evidence;
   for (const label of ['检查登录状态', '资源监测', '同步 AutoDL 型号', '选择源实例', '启动自动创建并开机', '启动自动克隆并开机',
-    '开始真实库存监测', '任务队列', '消息中心', '目标运行不代表复制完成', '使用与收尾']) {
+    '开始真实库存监测', '任务队列', '消息中心', '查数据盘', '使用与收尾']) {
     assert.ok(workflowEvidence.steps.some(step => step.includes(label)), label);
   }
   assert.ok(workflowEvidence.navigation.some(route => route.path.endsWith('「启动自动克隆并开机」') && route.note.includes('不会立刻开机')));

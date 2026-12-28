@@ -376,7 +376,7 @@ function initializeApplication({ runtimeDir, adapters: suppliedAdapters, startEn
     try {
       const host = assertLocalRequest(req);
       const url = new URL(req.url,`http://${host}`);
-      if (url.pathname === '/api/health' && req.method === 'GET') return json(res,200,{ok:true,version:'1.0.0'});
+      if (url.pathname === '/api/health' && req.method === 'GET') return json(res,200,{ok:true,version:'1.1.0'});
       if(url.pathname.startsWith('/api/')) {
         if(req.headers['x-local-token'] !== token) fail('TOKEN','本地访问令牌无效，请重新加载页面',{status:403});
         if (req.method === 'GET' && url.pathname === '/api/server/status')
@@ -605,7 +605,7 @@ function initializeApplication({ runtimeDir, adapters: suppliedAdapters, startEn
             return json(res,200,await adapters.autodl[method]());
           } finally {engine.busy=false;}
         }
-        const matched = url.pathname.match(/^\/api\/tasks\/([\w-]+)\/(pause|resume|cancel|attach|verify-data|recheck|release-submission|confirm-clone-release|confirm-target-check)$/);
+        const matched = url.pathname.match(/^\/api\/tasks\/([\w-]+)\/(pause|resume|cancel|attach|recheck|release-submission|confirm-clone-release|confirm-target-check)$/);
         if(matched) {
           const task=store.get(matched[1]);
           if(matched[2] === 'attach') await engine.attach(task,data.instanceId);

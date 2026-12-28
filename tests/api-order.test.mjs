@@ -72,7 +72,7 @@ const submit = (harness, t, quote, { beforeClick = async () => {}, markRejected 
   return { done, marks };
 };
 
-test('接口下单的适用范围：新建、自动创建、快速扫描按平台报价、官方镜像或我的镜像、CUDA 不低于 11.3；其余照旧在页面提交', () => {
+test('接口下单的适用范围：自动创建、快速扫描按平台报价；新建另要官方镜像或我的镜像、CUDA 不低于 11.3；迁移克隆也适用；其余照旧在页面提交', () => {
   assert.equal(apiOrderApplies(config()), true);
   assert.equal(apiOrderApplies(config(PRIVATE)), true);
   assert.equal(apiOrderApplies(testConfig({ gpuModel: 'RTX 4090', cuda: '11.8', imagePath: ['PyTorch', '2.0.0', '3.8(ubuntu20.04)', '11.8'], pricePolicy: 'official', scanMethod: 'api', action: 'execute', paidConsent: true })), true);
@@ -80,7 +80,8 @@ test('接口下单的适用范围：新建、自动创建、快速扫描按平�
     { imageSource: 'community', imageRef: { name: 'synthetic/community', version: 'v1' }, cuda: '12.8' }])
     assert.equal(apiOrderApplies(config(extra)), false, JSON.stringify(extra));
   assert.equal(apiOrderApplies(testConfig({ gpuModel: 'RTX 4090', cuda: '11.1', imagePath: ['PyTorch', '1.8.1', '3.8(ubuntu18.04)', '11.1'], pricePolicy: 'official', scanMethod: 'api', action: 'execute', paidConsent: true })), false);
-  assert.equal(apiOrderApplies(testConfig({ mode: 'clone', scanMethod: 'api', pricePolicy: 'official', action: 'execute', paidConsent: true })), false);
+  // 迁移克隆也用接口下单：镜像随源实例，源环境 CUDA 在准备时核对（见 api-clone-order.test.mjs）。
+  assert.equal(apiOrderApplies(testConfig({ mode: 'clone', scanMethod: 'api', pricePolicy: 'official', action: 'execute', paidConsent: true })), true);
   // 双保险（正常保存的任务到不了这里：选「自动创建」即授权付费，摩尔线程专区没有 CUDA）：没有付费授权、摩尔线程专区或 MUSA 镜像都不走接口下单。
   for (const extra of [{ paidConsent: false }, { paidConsent: undefined }, { regions: [MUSA_REGION] }, { regions: ['北京B区', MUSA_REGION] }, { musa: 'synthetic-musa' }])
     assert.equal(apiOrderApplies({ ...config(), ...extra }), false, Object.keys(extra).join() + '=' + JSON.stringify(Object.values(extra)));

@@ -20,11 +20,11 @@ const VERIFY_TIMEOUT = 30 * 60000;
 const MULTI_CARD_MIN_MILLI = 10001;
 const CLAIM_CONFLICT = '目标实例也被其他任务绑定，请到 AutoDL 核对归属。提交记录已保留';
 // 配置核验的各步用时（秒），用来看准备慢在哪一步。报价里没有分步时间时只写总用时。
-// 接口下单（不开页面）写镜像与读实例列表两步；接口下单本轮用不上、改在页面提交时，先写明原因。
+// 接口下单（不开页面）写镜像与读实例列表两步（迁移克隆不读镜像，只写读实例列表）；接口下单本轮用不上、改在页面提交时，先写明原因。
 function prepareTiming(timing, mode) {
   const s = ms => (ms / 1000).toFixed(1);
-  if (timing?.api) return [timing.totalMs, timing.imageMs, timing.baselineMs].every(Number.isFinite)
-    ? `接口下单准备用时 ${s(timing.totalMs)} 秒（镜像 ${s(timing.imageMs)}、读实例列表 ${s(timing.baselineMs)}）` : '接口下单准备完成';
+  if (timing?.api) return [timing.totalMs, timing.baselineMs].every(Number.isFinite)
+    ? `接口下单准备用时 ${s(timing.totalMs)} 秒（${Number.isFinite(timing.imageMs) ? '镜像 ' + s(timing.imageMs) + '、' : ''}读实例列表 ${s(timing.baselineMs)}）` : '接口下单准备完成';
   const note = timing?.apiFallback ? `接口下单本轮用不上（${timing.apiFallback}），改在页面提交；` : '';
   if (!Number.isFinite(timing?.totalMs)) return note + '配置核验完成';
   // 第一步：沿用预热的新建页、预热页面失效后本轮重开（用时含失效那一段）、沿用扫描页面，或打开页面。
@@ -400,21 +400,26 @@ export class Engine {
     this.#recordInstanceProgress(t, instance);
   }
   #recordInstanceProgress(t, observed) {
+    const now = this.clock(), same = t.result?.id === observed.id, copyDataDisk = t.config.copyDataDisk !== false;
     // 平台完成提示可能不再展示。同一个目标上已经确认的复制证据可以沿用；复制中/失败会撤销它。
-    const reuseCopy = t.result?.id === observed.id && t.result.copyEvidence === 'platform';
+    const reuseCopy = same && t.result.copyEvidence === 'platform';
     const instance = reuseCopy ? { ...observed, copyComplete: true } : observed;
-    const { state, reason, gpuRunning, dataCopied } = assessInstance(instance, t.config.mode, t.config.copyDataDisk !== false,
-      { manualDataVerified: !!t.manualDataVerifiedAt });
-    const result = dataCopied ? { ...instance, copyComplete: true, copyEvidence: instance.copyComplete === true ? 'platform' : 'manual' } : observed;
+    // 同一个目标上第一次看到数据盘复制中：目标 GPU 运行后据此写「数据盘已开始复制」。
+    const copySeenAt = (same && t.result.copySeenAt) || (observed.progress === '数据盘复制中' ? now : null);
+    const { state, reason, dataCopied } = assessInstance(instance, t.config.mode, copyDataDisk,
+      { copyStarted: !!copySeenAt });
+    const result = { ...(dataCopied ? { ...instance, copyComplete: true, copyEvidence: 'platform' } : observed), copySeenAt };
     const changed = t.lastProgress !== reason;
     this.store.patch(t, { state, result, lastProgress: reason });
     if (changed) this.store.log(t, state === 'attention' ? 'warn' : 'info', reason);
     if (state === 'completed') {
-      this.alert(t, 'completed', `${reason}。实例 ID：${instance.id}。请及时使用，GPU 运行和扩容磁盘按平台规则计费`);
+      // 复制数据盘的克隆不等复制完就结束：提醒复制结束前别写目标数据盘、别动源实例。
+      const copyNote = t.config.mode === 'clone' && copyDataDisk && !dataCopied
+        ? '。数据盘复制完成前（AutoDL 实例列表上的「正在拷贝数据盘」消失前）不要写入目标数据盘，也不要开机或改动源实例' : '';
+      this.alert(t, 'completed', `${reason}。实例 ID：${instance.id}${copyNote}。请及时使用，GPU 运行和扩容磁盘按平台规则计费`);
     } else if (state === 'attention') this.alert(t, 'copy-or-start-failure', reason);
     else {
-      // 克隆的两种进度谁先确认就先提醒。两项同时确认只发完成通知；同一任务暂停恢复不重复提醒。
-      if (gpuRunning) this.alert(t, 'gpu-running', `${reason}。实例 ID：${instance.id}。数据盘复制完成前不要写入目标盘`, { oncePerTask: true });
+      // 目标 GPU 运行就已在上面的完成分支结束；这里只剩还没确认运行。先看到复制完成时提醒一次，同一任务暂停恢复不重复提醒。
       if (dataCopied) this.alert(t, 'data-copied', `${reason}。实例 ID：${instance.id}`, { oncePerTask: true });
       if (this.clock() - verifySince(t) > VERIFY_TIMEOUT) {
         this.store.patch(t, { state: 'attention' });
@@ -473,11 +478,6 @@ export class Engine {
         logs: [...t.logs.slice(-199), { at: confirmedAt, level: 'info', message: '用户已在 AutoDL 核对目标实例 ' + instanceId
           + '，同型号的新任务不再被这条提交记录挡住（新任务会另外再租一台）；提交回执已保留' }],
       });
-    } else if (action === 'verify-data') {
-      if (!t.operation?.receipt?.instanceId || (t.config.mode !== 'clone' || t.config.copyDataDisk === false) || !['attention','verifying','paused'].includes(t.state) || value.confirmed !== true) fail('STATE', '仅可在绑定目标实例后，明确核验数据盘再确认');
-      if (this.claimedIds(t).has(t.operation.receipt.instanceId)) fail('INSTANCE_CLAIMED', CLAIM_CONFLICT, { status: 409 });
-      applyControl({ manualDataVerifiedAt: this.clock(), state: 'verifying', nextCheckAt: this.clock() });
-      this.store.log(t, 'warn', '用户已人工确认目标实例的数据盘文件完整；继续核对 GPU 运行状态');
     } else fail('ACTION', '不支持的任务操作');
   }
   async attach(t, id) {
@@ -496,7 +496,7 @@ export class Engine {
       if (!targetId || receipt?.instanceId !== targetId || this.claimedIds(t).has(targetId)) fail('INSTANCE_CLAIMED', '目标实例无法绑定，或已绑定到其他任务', { status: 409 });
       // 绑定过程中被停止的任务保持停止；绑定前已停止的任务由用户主动绑定，恢复核对此实例。
       const now = this.clock();
-      this.store.patch(t, { operation: { ...op, stage: 'accepted', receipt }, manualDataVerifiedAt: null, lastError: null,
+      this.store.patch(t, { operation: { ...op, stage: 'accepted', receipt }, lastError: null,
         state: t.state === 'cancelled' && !wasCancelled ? 'cancelled' : 'verifying', nextCheckAt: now, verifySince: now });
       this.store.log(t, 'info', '已绑定经过型号与地区校验的目标实例，后续只检查此实例');
     } finally { this.busy = false; }

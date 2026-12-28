@@ -11,8 +11,8 @@ import { MUSA_REGION, normalizeImagePrefix, imageLevelName, imageLabel, imageCud
 import { customImageMethods } from './autodl-images.mjs';
 import { readRegionUnitPrices } from './autodl-unit-prices.mjs';
 import { MACHINE_LIST, REGION_LIST, pageApiRequest, apiFailure, apiLoginProblem, regionSigns, regionSignMap, machineQuery, machinePage, hostFromMachine, hostRoute, compareHosts,
-  ORDER_CREATE, OFFICIAL_IMAGES, PRIVATE_IMAGES, INSTANCE_LIST, INSTANCE_EXIST, INSTANCE_ID, ORDER_CODES, apiOrderApplies, imageQuery, officialImage, privateImage,
-  diskDaily, instanceQuery, instanceFromRow, orderBody, orderOutcome } from './autodl-api.mjs';
+  ORDER_CREATE, ORDER_CLONE, OFFICIAL_IMAGES, PRIVATE_IMAGES, INSTANCE_LIST, INSTANCE_EXIST, INSTANCE_ID, ORDER_CODES, apiOrderApplies, orderCudaOk, imageQuery,
+  imageHostProblem, officialImage, privateImage, diskDaily, instanceQuery, instanceFromRow, orderBody, cloneOrderFields, cloneOrderBody, sourceRowProblem, orderOutcome } from './autodl-api.mjs';
 const BASE = 'https://www.autodl.com';
 const LIST = `${BASE}/console/instance/list`;
 const SUB_ACCOUNT_HOME = `${BASE}/console/subHome`;
@@ -31,6 +31,8 @@ const knownStock = host => Number.isSafeInteger(host.available) && host.availabl
   && (host.total == null || host.available <= host.total);
 const FORM_QUOTE_MAX_AGE = 60000;
 const CLONE_SOURCE_MAX_AGE = 15000;
+// 复制数据盘时源数据盘容量只认 1 分钟内核对过的：期间源数据盘若被扩容，要重新核对（快速扫描用实例列表接口，见 cloneSource）或重新打开克隆页。
+const CLONE_DISK_MAX_AGE = 60000;
 // 资源列表单轮扫描的读取次数：默认 100；分页器显示的页数较多时按每页约 4 次放宽，最多 600。
 const SCAN_TURNS = 100, SCAN_TURNS_MAX = 600;
 // 分页器按钮文字 → 当前页与可见的最大页码。当前页不唯一或不是数字时不给出页码。
@@ -323,7 +325,7 @@ function describeModelFilter(options) {
     unknown.length ? '状态无法确认 ' + unknown.slice(0, 8).join('、') : '',
     options.some(option => option.target) ? '' : '未找到目标型号'].filter(Boolean).join('；');
 }
-// 提交：页面提交在可见 DOM 上核对后点击；符合接口下单范围（apiOrderApplies）的任务改用网站新建页自己的下单接口，只发一次（见 apiPrepare、apiSubmit）。
+// 提交：页面提交在可见 DOM 上核对后点击；符合接口下单范围（apiOrderApplies）的任务改用网站新建页、克隆页自己的下单接口，只发一次（见 apiPrepare、apiSubmit）。
 // 不调用实例管理接口（开关机、释放等）。扫描可选快速扫描，只读主机列表接口。
 // 快速扫描（接口）：快速轮次按空闲 GPU 从多到少读第一页（100 台），只要 1 次请求；完整轮次按默认顺序读完全部主机。
 // 2026-12-01 真实运行：服务器的空闲排序不是严格从多到少，所以快速轮次不据此判断其余主机，也不记作完整检查，
@@ -338,16 +340,18 @@ const ORDER_SCAN_MAX_AGE = 20000, INSTANCE_PAGE_SIZE = 100, INSTANCE_MAX_PAGES =
 // 读完全部主机时另写卡数（各主机 GPU 数之和），可与 AutoDL 型号菜单括号里的总卡数对照：菜单数的是卡，不是主机。
 // 快速轮次一批就读完全部主机（不超过 100 台）时写明；没找到候选时这一轮记作完整检查，所以不会再单独出现完整检查。
 // shortfall：完整轮次没读全时写明读到多少台（见 apiProbe），这时不写卡数，免得和型号菜单的总卡数对不上。
-function apiScanSummary({ config, hosts, combos, found, partial, quick = false, shortfall = '', requests, ms, openMs = 0, pageMs = 0 }) {
+function apiScanSummary({ config, hosts, combos, found, partial, quick = false, shortfall = '', requests, ms, openMs = 0, pageMs = 0, sourceNote = null }) {
   const models = gpuModelsOf(config), where = combos.map(row => row.region + (models.length > 1 ? ' / ' + row.model : '')
     + (row.incompatible ? '（与源环境 CUDA 不兼容，已跳过）' : '（' + row.count + ' 台主机' + (!partial && !shortfall && Number.isFinite(row.cards) ? '，' + row.cards + ' 张卡' : '') + '）')).join('、');
   // 找到候选的一轮不记作完整检查（引擎只在 complete 时更新完整检查时间），所以这时不写“记作完整检查”。
   const label = partial ? '快速检查（接口，按空闲排序读前 ' + hosts.length + ' 台）'
     : quick ? '快速检查（接口）已读到全部主机' + (found ? '' : '，记作完整检查') : '完整检查（接口' + (shortfall ? '，' + shortfall : '') + '）';
-  // 迁移克隆的克隆页地址过期后要重新打开克隆页读取源实例，刚启动时要先打开新建页，这些时间单独写出。
+  // 迁移克隆的克隆页地址过期后要重新打开克隆页读取源实例（复制数据盘时每分钟先用实例列表接口核对源实例，核对不上才重新打开），刚启动时要先打开新建页，这些时间单独写出。
+  const sec = value => (value / 1000).toFixed(1);
+  const opened = sourceNote?.problem ? '（实例列表接口核对源实例没对上：' + sourceNote.problem + '；另用 ' + sec(openMs) + ' 秒重新打开克隆页读取源实例）'
+    : openMs < 100 ? '' : sourceNote?.checked ? '（另用 ' + sec(openMs) + ' 秒用实例列表接口核对源实例数据盘）' : '（另用 ' + sec(openMs) + ' 秒打开克隆页读取源实例）';
   const head = label + '：' + models.join(' / ') + ' × ' + config.gpuCount + '，' + where
-    + '，共读取 ' + hosts.length + ' 台主机，' + requests + ' 次请求，用时 ' + (ms / 1000).toFixed(1) + ' 秒'
-    + (openMs >= 100 ? '（另用 ' + (openMs / 1000).toFixed(1) + ' 秒打开克隆页读取源实例）' : '')
+    + '，共读取 ' + hosts.length + ' 台主机，' + requests + ' 次请求，用时 ' + (ms / 1000).toFixed(1) + ' 秒' + opened
     + (pageMs >= 100 ? '（另用 ' + (pageMs / 1000).toFixed(1) + ' 秒打开 AutoDL 新建页）' : '');
   if (found) return head + '；找到合格候选，立即核验配置报价';
   if (partial) return head + '；未找到符合条件的主机，其余主机在完整检查时读取';
@@ -880,22 +884,42 @@ export class AutoDLBrowserAdapter {
     return { ...info, ...page };
   }
   // 内存中仍有效的克隆页地址（同任务、同源实例、同数据盘选项、未过期）；没有时返回 null。
+  // 复制数据盘时另要源数据盘容量在 1 分钟内核对过（打开克隆页时读到，或快速扫描用实例列表接口核对过，见 cloneSource）。
   freshCloneCache(t) {
-    const c = t.config, cached = this.cloneCache;
-    // 复制数据盘时克隆页地址里的源数据盘容量只沿用 1 分钟：期间源数据盘若被扩容，重新打开才能读到新容量。
-    const maxAge = wantsDataDisk(c) ? Math.min(this.cloneCacheMs, 60000) : this.cloneCacheMs;
-    return cached?.key === cloneCacheKey(t) && Date.now() - cached.at < maxAge ? cached : null;
+    const cached = this.cloneCache, now = Date.now();
+    if (cached?.key !== cloneCacheKey(t) || now - cached.at >= this.cloneCacheMs) return null;
+    return !wantsDataDisk(t.config) || now - (cached.diskAt ?? cached.at) < Math.min(this.cloneCacheMs, CLONE_DISK_MAX_AGE) ? cached : null;
   }
   // 快速扫描（接口）用的源实例信息：克隆页地址仍在有效期内时直接从地址读取，不打开页面；否则照常走克隆菜单打开克隆页。
-  // 提交前的准备仍会重新打开克隆页，按页面核对源实例与目标主机。
-  async cloneSource(t) {
-    const c = t.config, cached = this.freshCloneCache(t);
-    if (cached) {
-      try { return { ...cached.info, ...cloneUrlInfo(new URL(cached.url), c) }; }
-      catch (error) { if (!CLONE_CACHE_ERRORS.includes(error.code)) throw error; }
+  // 复制数据盘、源数据盘容量超过 1 分钟没核对时，用实例列表接口核对（只读，不重开克隆页）：源实例仍已关机、规格和数据盘扩容容量都没变，就接着用这个地址。
+  // 核对不上或接口出错时照旧走克隆菜单重新打开克隆页；note 记下这次核对的结果，写进本轮扫描摘要。提交前的准备另行核对源实例。
+  async cloneSource(t, note = {}) {
+    const c = t.config, cached = this.cloneCache;
+    if (cached?.key === cloneCacheKey(t) && Date.now() - cached.at < this.cloneCacheMs) {
+      try {
+        const info = { ...cached.info, ...cloneUrlInfo(new URL(cached.url), c) };
+        if (this.freshCloneCache(t)) return info;
+        const problem = await this.apiSourceCheck(t, cached);
+        if (!problem) { cached.diskAt = Date.now(); note.checked = true; return info; }
+        note.problem = problem;
+      } catch (error) { if (!CLONE_CACHE_ERRORS.includes(error.code)) throw error; }
       this.cloneCache = null;
     }
     return this.openClone(t);
+  }
+  // 用实例列表接口核对克隆页地址对应的源实例（见 sourceRowProblem）。返回问题说明，都对得上时为空字符串。
+  async apiSourceCheck(t, cached) {
+    const page = this.page;
+    if (!page || page.isClosed?.() || !page.url().startsWith(BASE + '/')) return '专用浏览器没有打开 AutoDL 页面';
+    let read;
+    try { read = await this.apiInstances(page); }
+    catch (error) {
+      if (error instanceof AppError) throw error;
+      return isNavigating(error) ? '请求时页面跳转或刷新' : '请求时页面出错';
+    }
+    if (read.problem) return read.problem;
+    const bytes = wantsDataDisk(t.config) ? Number(new URL(cached.url).searchParams.get('expand_size')) : null;
+    return sourceRowProblem(read.raw.get(t.config.sourceId), t.config, cached.info, bytes);
   }
   // 只允许点击这三个文字完全相同的按钮；点击前再读一次文字，不符就不点。
   async cloneClick(locator, label) {
@@ -1076,9 +1100,9 @@ export class AutoDLBrowserAdapter {
       // 有价格上限的任务读页面：接口价格未含会员折扣，可能把预算内的主机误判为超价。
       if (t.config.scanMethod === 'api' && t.config.pricePolicy === 'official') {
         // 迁移克隆先读源实例（克隆页地址仍有效时不打开页面）。这一步与读页面扫描相同：出错照常报告。
-        const opening = Date.now(), source = t.config.mode === 'clone' ? await this.cloneSource(t) : null;
+        const opening = Date.now(), sourceNote = {}, source = t.config.mode === 'clone' ? await this.cloneSource(t, sourceNote) : null;
         let fast;
-        try { fast = await this.apiProbe(t, { ...options, source, openMs: Date.now() - opening }); }
+        try { fast = await this.apiProbe(t, { ...options, source, openMs: Date.now() - opening, sourceNote }); }
         catch (error) {
           // 本程序自己的错误（登录失效、没有可用型号等）照常抛出；请求途中页面跳转、刷新等只算本轮没读出。
           if (error instanceof AppError) throw error;
@@ -1110,7 +1134,7 @@ export class AutoDLBrowserAdapter {
   // 在已登录的专用浏览器页面里调用网站自己的主机列表接口。返回 { observation }，或 { reason, login }（本轮没读出，不改读页面，见 probe）。
   // 只读主机列表，不点击，不下单；登录 Token 不离开浏览器。
   // 迁移克隆传入 source（克隆页读到的源实例）：克隆页与新建页用同一个主机列表接口和查询，按源地区、源环境 CUDA、数据盘容量筛选并排除源主机。
-  async apiProbe(t, { scope = 'full', skip = () => false, source = null, openMs = 0 } = {}) {
+  async apiProbe(t, { scope = 'full', skip = () => false, source = null, openMs = 0, sourceNote = null } = {}) {
     this.prepared = null; this.probed = null;
     const c = t.config, wanted = gpuModelsOf(c);
     // 与读页面相同：跳过与源环境 CUDA 不兼容的型号（例如源镜像 CUDA 低于 12.8 时的 Blackwell 型号）。
@@ -1181,7 +1205,7 @@ export class AutoDLBrowserAdapter {
     const found = hosts.some(host => !skip(host) && !candidateReasons(host, c, source).length);
     const ms = Date.now() - started, timing = { openMs: openMs + pageMs, filterMs: 0, scanMs: ms, totalMs: openMs + pageMs + ms, requests };
     const partial = quick && !all;
-    const summary = apiScanSummary({ config: c, hosts, combos, found, partial, quick, shortfall, requests, ms, openMs, pageMs });
+    const summary = apiScanSummary({ config: c, hosts, combos, found, partial, quick, shortfall, requests, ms, openMs, pageMs, sourceNote });
     // 只有读完全部主机才记作完整检查；快速轮次只读了第一页、完整轮次没读全时，由之后的完整检查兜底。
     return { observation: { source, hosts, summary, scope, complete: !found && all, timing, method: 'api' }, found };
   }
@@ -1206,11 +1230,11 @@ export class AutoDLBrowserAdapter {
     try { return noted(await this.prepareRound(t, candidate, source, { ...options, startedAt: pageStarted, warmLost: true })); }
     catch (error) { throw browserFault(error, this.page); }
   }
-  // ---- 接口下单：不开新建页，用网站新建页自己的下单接口（api/v1/order/instance/create/payg）直接创建，只发一次 ----
+  // ---- 接口下单：不开新建页或克隆页，用网站这两个页面自己的下单接口（api/v1/order/instance/create/payg、api/v1/order/instance/clone/payg）直接创建，只发一次 ----
   // 接口下单的官方镜像菜单：没找到卡的轮次先读好（10 分钟内只读一次），找到卡时不必再等这次请求。只读，出错不影响扫描。
   async orderWarm(t) {
     const c = t.config, scan = this.apiRows;
-    if (!apiOrderApplies(c) || createImageSource(c) !== 'official' || scan?.taskId !== t.id) return;
+    if (!apiOrderApplies(c) || c.mode !== 'create' || createImageSource(c) !== 'official' || scan?.taskId !== t.id) return;
     const row = [...scan.rows.values()].find(row => row?.chip_corp === 'nvidia' && matchesGpu(String(row.gpu_name || ''), c)), page = this.page;
     if (!row || !page || page.isClosed?.() || !page.url().startsWith(BASE + '/')) return;
     try { await this.officialImageTree(page, imageQuery(row)); } catch {}
@@ -1242,9 +1266,10 @@ export class AutoDLBrowserAdapter {
     if (image.problem) return image;
     return { uuid: image.uuid, label: image.name, private: image.uuid, key: imageRefKey('private', { name: image.name, id: image.uuid }, image.cuda) };
   }
-  // 用实例列表接口读全部实例（与实例列表页同一个接口和默认查询），作为下单前的对账基线，也用于被拒后的核对。返回 { rows } 或 { problem }。
+  // 用实例列表接口读全部实例（与实例列表页同一个接口和默认查询），作为下单前的对账基线，也用于被拒后的核对。返回 { rows, raw } 或 { problem }。
+  // raw 是实例 ID → 接口原始行，迁移克隆据此核对源实例的状态和数据盘（见 sourceRowProblem）。
   async apiInstances(page) {
-    const rows = new Map();
+    const rows = new Map(), raw = new Map();
     let total = null;
     for (let index = 1; index <= INSTANCE_MAX_PAGES; index++) {
       const result = await this.apiCall(page, INSTANCE_LIST, 'POST', instanceQuery(index, INSTANCE_PAGE_SIZE));
@@ -1252,10 +1277,11 @@ export class AutoDLBrowserAdapter {
       if (!Array.isArray(result.data?.list)) return { problem: '实例列表的格式无法识别' };
       const { list, total: count } = machinePage(result.data), before = rows.size;
       total = count ?? total;
-      for (const instance of list.map(instanceFromRow)) {
+      for (const row of list) {
+        const instance = instanceFromRow(row);
         // 读不出实例 ID 就无法对账。
         if (!INSTANCE_ID.test(instance.id)) return { problem: '实例列表接口返回的实例 ID 无法识别' };
-        rows.set(instance.id, instance);
+        rows.set(instance.id, instance); raw.set(instance.id, row);
       }
       // 读到空页，或已读到总数：读完。不知道总数时只按空页判断读完（服务器可能把每页条数调小）。
       if (list.length && !(total !== null && rows.size >= total)) {
@@ -1268,11 +1294,12 @@ export class AutoDLBrowserAdapter {
       const lost = [['地区', i => i.region], ['型号', i => i.gpuModel], ['卡数', i => i.gpuCount]]
         .filter(([, pick]) => all.length && all.every(i => pick(i) === '' || pick(i) === null)).map(([name]) => name);
       if (lost.length) return { problem: '实例列表接口返回的实例缺少' + lost.join('、') + '字段' };
-      return { rows: all };
+      return { rows: all, raw };
     }
     return { problem: '实例列表读了 ' + INSTANCE_MAX_PAGES + ' 页仍没读完' };
   }
   // 接口下单的准备：不开页面，用本轮快速扫描刚读到的这台主机、镜像列表和实例列表（对账基线）拼好下单请求；核对项与页面提交相同。
+  // 迁移克隆不读镜像列表（继承源实例的系统盘），源实例字段取自内存中的克隆页地址（见 cloneOrder），并在同一份实例列表里核对源实例（见 sourceRowProblem）。
   // 返回 { quote }，或 { fallback: 原因 }（什么都没发出，本轮改在页面上提交）。延迟创建保护（SUBMIT_LATE）等照常抛出。
   async apiPrepare(t, candidate, source) {
     this.prepared = null;
@@ -1283,13 +1310,15 @@ export class AutoDLBrowserAdapter {
     if (row.chip_corp !== 'nvidia') return back('这台主机的芯片厂商是「' + String(row.chip_corp ?? '').slice(0, 20) + '」，不是 NVIDIA');
     const reasons = candidateReasons(host, c, source);
     if (reasons.length) return back('这台主机已不满足条件：' + reasons.join('、'));
+    const clone = c.mode === 'clone' ? this.cloneOrder(t, source, row) : null;
+    if (clone?.problem) return back(clone.problem);
     const extraDiskGB = requiredDiskGB(c, source), storageDaily = diskDaily(row, extraDiskGB);
     if (storageDaily === null) return back('读不到这台主机的数据盘扩容单价');
     const page = await this.browser();
     if (page.isClosed?.() || !page.url().startsWith(BASE + '/')) return back('专用浏览器没有打开 AutoDL 页面');
     let image, baseline, imaged;
     try {
-      image = await this.orderImage(page, c, row);
+      image = clone ? { label: '继承源实例系统盘' } : await this.orderImage(page, c, row);
       imaged = Date.now();
       if (!image.problem) baseline = await this.apiInstances(page);
     } catch (error) {
@@ -1300,18 +1329,40 @@ export class AutoDLBrowserAdapter {
     if (baseline.problem) return back(baseline.problem);
     // 与页面提交相同：此前被拒绝或确认未创建的提交之后，实例列表又出现了相符的新实例，可能是延迟创建，停止自动提交。
     this.lateCreation(t, baseline.rows);
+    // 与页面提交相同，下单前在这份实例列表里再核对源实例：仍已关机、规格没变，复制数据盘时数据盘扩容容量也没变。对不上时交给页面核对。
+    const sourceProblem = clone ? sourceRowProblem(baseline.raw.get(c.sourceId), c, source, clone.diskBytes) : '';
+    if (sourceProblem) return back(sourceProblem);
     const listed = Date.now();
-    const quote = { host, gpuCount: c.gpuCount, extraDiskGB, copyDataDisk: false,
+    const quote = { host, gpuCount: c.gpuCount, extraDiskGB, copyDataDisk: !!clone?.fields.copyDataDisk,
       // 接口价格未计会员折扣和优惠券，按它估算的费用不低于实际扣费；余额预检按这个估算。
       hourly: Math.round(host.price * c.gpuCount * 1000) / 1000, storageDaily, estimated: true,
-      baselineIds: [...new Set(baseline.rows.map(i => i.id))], imageVerified: true, image: image.label, imageUuid: image.uuid,
+      baselineIds: [...new Set(baseline.rows.map(i => i.id))], imageVerified: true, image: image.label, ...(image.uuid ? { imageUuid: image.uuid } : {}),
       ...(image.key ? { imageKey: image.key } : {}), method: 'api', preparedAt: listed,
-      timing: { api: true, imageMs: imaged - started, baselineMs: listed - imaged, totalMs: listed - started } };
+      timing: { api: true, ...(clone ? {} : { imageMs: imaged - started }), baselineMs: listed - imaged, totalMs: listed - started } };
     const problems = verifyQuote(quote, c, source);
     if (problems.length) return back('核对未通过：' + problems.join('、'));
-    this.prepared = { taskId: t.id, quote, source, page, method: 'api',
-      order: orderBody({ machineId: host.id, gpuCount: c.gpuCount, extraDiskGB, baseImageUuid: image.base || '', privateImageUuid: image.private || '' }) };
+    this.prepared = { taskId: t.id, quote, source, page, method: 'api', path: clone ? ORDER_CLONE : ORDER_CREATE,
+      // 迁移克隆：源实例按这份实例列表核对的时间计，下单前超过 15 秒就不发（见 apiSubmit），与页面提交相同。
+      ...(clone ? { sourceCheckedAt: listed } : {}),
+      order: clone ? cloneOrderBody({ sourceId: c.sourceId, machineId: host.id, gpuCount: c.gpuCount, extraDiskGB, fields: clone.fields })
+        : orderBody({ machineId: host.id, gpuCount: c.gpuCount, extraDiskGB, baseImageUuid: image.base || '', privateImageUuid: image.private || '' }) };
     return { quote };
+  }
+  // 迁移克隆接口下单用的克隆页字段：克隆页地址必须是本任务内存中仍有效、与本轮读到的源实例一致的那个；源环境 CUDA 不低于 11.3（见 orderCudaOk）；
+  // 源镜像的芯片和 CPU 架构适用于这台主机（与新建选镜像的规则相同）。返回 { fields, diskBytes } 或 { problem }。
+  cloneOrder(t, source, row) {
+    const c = t.config, cached = this.cloneCache;
+    if (!source || cached?.key !== cloneCacheKey(t) || Date.now() - cached.at >= this.cloneCacheMs) return { problem: '内存中没有本任务仍有效的克隆页地址' };
+    const url = new URL(cached.url);
+    let info;
+    try { info = cloneUrlInfo(url, c); } catch (error) { return { problem: messageOf(error) }; }
+    if (info.sourceCuda !== source.sourceCuda || info.extraDiskGB !== source.extraDiskGB) return { problem: '克隆页地址与本轮读到的源实例不一致' };
+    if (!orderCudaOk(source.sourceCuda)) return { problem: '源环境 CUDA ' + source.sourceCuda + ' 低于 11.3，网站会在页面上提示 GPU 架构要求' };
+    const parsed = cloneOrderFields(url);
+    if (parsed.problem) return parsed;
+    const chip = imageHostProblem(parsed.chip, row);
+    if (chip) return { problem: '源实例的镜像' + chip };
+    return { fields: parsed.fields, diskBytes: wantsDataDisk(c) ? Number(url.searchParams.get('expand_size')) : null };
   }
   // 接口下单：意图落盘（mark）后只发一次下单请求，不重试。成功时直接得到新实例 ID；平台返回失败码时两次读实例列表，确认没有新实例才算未创建；
   // 其余情况（超时、网络错误、HTTP 错误、返回的不是 JSON、页面中途跳走）结果不明，保留提交记录，约 2 分钟后只读核对。
@@ -1319,16 +1370,19 @@ export class AutoDLBrowserAdapter {
     this.verifyPreparation(t, quote);
     await beforeClick(quote);
     this.verifyPreparation(t, quote);
-    const { page, order } = this.prepared;
+    const { page, order, path = ORDER_CREATE, sourceCheckedAt } = this.prepared;
     if (t.state === 'paused' || t.state === 'cancelled') fail('CANCELLED', '任务已暂停或停止，未提交');
     if (!(t.deadlineAt - Date.now() > 0)) fail('TASK_EXPIRED', '监测时限已到，尚未提交租用');
+    // 迁移克隆：源实例核对超过 15 秒（例如余额检查等了很久）就不发，下一轮重新核对，与页面提交相同。
+    if (t.config.mode === 'clone' && !remainingAge(sourceCheckedAt, CLONE_SOURCE_MAX_AGE, Date.now()))
+      throw new AppError('SOURCE_STALE', '源实例状态已过期，重新检查后再提交', RACE);
     const ready = page === this.page && !page.isClosed?.() && page.url().startsWith(BASE + '/')
       && await page.evaluate(() => { try { return !!window.localStorage.getItem('token'); } catch { return false; } }).catch(() => false);
     if (!ready) fail('PREPARATION', '专用浏览器的 AutoDL 页面已关闭、跳走或没有登录信息，未下单', LIMITED_RETRY);
     this.prepared = null;
     mark(); // 从此以后任何异常一律对账，不重试创建。
     let result;
-    try { result = await this.apiCall(page, ORDER_CREATE, 'POST', order, this.orderTimeoutMs); }
+    try { result = await this.apiCall(page, path, 'POST', order, this.orderTimeoutMs); }
     catch (error) {
       fail('SUBMIT_UNCLEAR', '接口下单请求发出时页面' + (isNavigating(error) ? '跳转或刷新' : '出错')
         + '，无法确认是否创建；保留提交记录，约 2 分钟后只读核对实例列表，任务不会再次创建');

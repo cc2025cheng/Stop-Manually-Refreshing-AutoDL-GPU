@@ -71,12 +71,12 @@ test('入门流程的模型资料按阶段完整给出入口、授权时机、�
     /启动自动创建并开机.*启动自动克隆并开机.*先等卡.*核验通过.*才在官网提交.*只提交一次/u,
     /只通知，停在提交之前.*开始真实库存监测.*不会创建、克隆或开机/u,
     /任务队列.*详情与日志.*消息中心.*结果不明只核对原任务.*不能再次提交/u,
-    /目标运行不代表复制完成.*提交人工数据核验/u, /容器实例.*保存数据.*关机.*释放/u,
+    /目标 GPU 实例运行后任务就完成，不等数据盘复制结束，也不用人工核验/u, /容器实例.*保存数据.*关机.*释放/u,
   ];
   assert.equal(evidence.steps.length, stages.length);
   for (const [i, pattern] of stages.entries()) assert.match(evidence.steps[i], pattern);
   assert.doesNotMatch(JSON.stringify(evidence), /抢卡/u);
-  assert.match(evidenceFor('怎么克隆实例？')[0].steps.join(' '), /目标运行不代表复制完成/u);
+  assert.match(evidenceFor('怎么克隆实例？')[0].steps.join(' '), /目标 GPU 实例运行后任务就完成，不等数据盘复制结束，也不用人工核验/u);
   assert.match(evidenceFor('自动等卡怎么设置成只通知？')[0].text, /不提交、租卡或开机/u);
 });
 
@@ -127,7 +127,7 @@ test('多型号的模型资料给出入口、合用条件和单次完成规则',
     && /在第一个 GPU 型号下方.*最多 20 个/u.test(note)));
   const [clone] = evidenceFor('迁移克隆可以同时选两个目标型号吗？');
   assert.match(clone.text, /克隆可选多个目标型号，但地区始终锁定源实例所在地区/u);
-  assert.match(clone.text, /核验目标实例运行后完成，克隆若选复制数据盘还须确认复制完成/u);
+  assert.match(clone.text, /核验目标实例运行后完成，克隆选了复制数据盘也是目标 GPU 实例运行就完成，不等数据盘复制结束/u);
   const [notify] = evidenceFor('只通知时选了两个型号，每个型号都会各发一次吗？');
   assert.match(notify.text, /只通知在首次核验命中后结束，只产生一次找到资源的事件，不创建实例/u);
   assert.deepEqual(evidenceFor('RTX 4090 和 RTX 5090 哪个性能更好？'), []);
@@ -186,7 +186,7 @@ test('多候选的模型资料区分点击前缺货、点击后对账和克隆�
   assert.match(afterClick.text, /实例列表暂空或没有匹配项，不能视为未创建/u);
   const [disk] = evidenceFor('克隆已开机，数据盘复制完成了吗？');
   assert.equal(disk.id, 'clone-disk');
-  assert.match(disk.text, /目标 GPU 已开机不等于数据盘拷完.*只有在目标核实.*完整后，才点「提交人工数据核验」/u);
+  assert.match(disk.text, /目标 GPU 实例运行后任务就完成，不等数据盘复制结束，也不用人工核验.*「正在拷贝数据盘」消失表示复制已结束/u);
 });
 
 test('客服区分相同错误码的实例列表和私有镜像页面', () => {

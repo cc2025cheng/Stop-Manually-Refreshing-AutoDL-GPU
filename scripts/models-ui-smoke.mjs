@@ -90,7 +90,7 @@ try {
     const ratio = await width(scope) / await width(method);
     assert.ok(shown ? ratio < 0.6 : Math.abs(ratio - 1) < 0.01, 'scope/method width ratio ' + ratio);
   };
-  const hint = (full, interval) => ['检查间隔：隔几秒查一次。', '快速扫描：用网站内部接口读主机列表，几秒读完；读不出时下一轮再读，不改读页面。自动新建找到卡后也用网站接口直接下单。', '只读页面：一页页翻列表，主机多时一轮约一分钟。',
+  const hint = (full, interval) => ['检查间隔：隔几秒查一次。', '快速扫描：用网站内部接口读主机列表，几秒读完；读不出时下一轮再读，不改读页面。自动新建和迁移克隆找到卡后也用网站接口直接下单。', '只读页面：一页页翻列表，主机多时一轮约一分钟。',
     full + '：每轮都看完全部主机。', '首页优先，定期' + full.slice(2) + '：平时只看第一页，定期再看完全部。', interval + '：看完全部后，隔多久再看一次。',
     '推荐：快速扫描 + 每轮完整检查，检查间隔 1 秒（就是默认值）。只读页面时选首页优先，' + interval + ' 60 秒，检查间隔 1 秒。'];
   assert.equal(await method.inputValue(), 'api'); assert.equal(await scope.inputValue(), 'full'); assert.equal(await fullScan.inputValue(), '60'); await intervalShown(false);

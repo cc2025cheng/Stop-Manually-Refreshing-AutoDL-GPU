@@ -77,15 +77,16 @@ test('点击结果不明的自动核对从实际点击时算起 2 分钟，不�
   const status = await adapter.reconcileUnclear({ ...f.task, operation: { ...f.task.operation, at: Date.now() - 150000, clickedAt: Date.now() - 100000 } });
   assert.equal(status.pending, true);
 });
-test('数据盘复制超过 30 分钟转“需要处理”后恢复：重新等待 30 分钟，复制完成后自动完成', async t => {
+test('目标 GPU 超过 30 分钟没确认运行转“需要处理”后恢复：重新等待 30 分钟，GPU 运行后自动完成', async t => {
   const f = fixture(t, { mode: 'clone' });
   await f.engine.tick();
-  const id = f.task.operation.receipt.instanceId; let copied = false;
-  f.adapter.reconcile = async () => ({ instance: { id, running: true, gpuVerified: true, copyComplete: copied, progress: copied ? '数据盘复制完成' : '数据盘复制中' } });
+  const id = f.task.operation.receipt.instanceId; let running = false;
+  f.adapter.reconcile = async () => ({ instance: { id, running, gpuVerified: true, copyComplete: false, progress: '数据盘复制中' } });
   f.advance(31 * 60000); await f.engine.tick(); assert.equal(f.task.state, 'attention');
   f.engine.control(f.task, 'resume'); f.advance(1000); await f.engine.tick();
   assert.equal(f.task.state, 'verifying'); assert.equal(f.store.data.notifications.filter(n => n.event === 'verify-timeout').length, 1);
-  copied = true; f.advance(60000); await f.engine.tick(); assert.equal(f.task.state, 'completed');
+  running = true; f.advance(60000); await f.engine.tick(); assert.equal(f.task.state, 'completed');
+  assert.equal(f.task.lastProgress, '目标 GPU 实例已运行，数据盘正在复制');
 });
 test('旧价格上限策略按分比较：1.1 × 3 等于上限 3.3 时仍合格', () => {
   const config = testConfig({ gpuCount: 3, maxGpuHourly: 1.1, maxTotalHourly: 3.3 });

@@ -207,9 +207,6 @@ export const SUPPORT_NAVIGATION = {
   'instance-binding': [
     at(details, '校验并绑定', unbound + '先在官网认准本次提交产生的新目标，再填其完整 ID；不填源实例或其他任务的实例。', ['绑定按钮', '手动绑定', '填写目标实例 ID']),
   ],
-  'clone-disk': [
-    at(details, '提交人工数据核验', '仅选择了复制数据盘、已绑定目标且归属不冲突，并处于「需要处理」「验证实例与数据」或「已暂停」时显示。先查目标文件，再勾选「我已检查目标数据盘，数据复制完整」后提交。', ['人工数据确认', '数据盘核验按钮', '我已检查目标数据盘']),
-  ],
   'clone-release': [
     at(details, '确认目标已释放', '仅已停止、已有明确回执且唯一绑定了非源目标的克隆任务才可能显示。先在官网确认确实释放；不是释放按钮。', ['释放确认按钮', '克隆目标已释放']),
   ],
@@ -320,7 +317,7 @@ export const SUPPORT_RELATED_NAVIGATION = {
     ['queue-actions', '恢复检查', taskCard], ['queue-actions', '继续核验', taskCard]],
   'detail-controls': [['queue', '详情与日志'], ['queue-actions', '暂停检查'], ['queue-actions', '恢复检查', details],
     ['queue-actions', '继续核验', details], ['queue-actions', '停止本地任务'], ['queue-recheck', '重新核对实例列表'],
-    ['instance-binding', '校验并绑定'], ['clone-disk', '提交人工数据核验'], ['clone-release', '确认目标已释放'],
+    ['instance-binding', '校验并绑定'], ['clone-release', '确认目标已释放'],
     ['create-target-check', '已核对，允许新建同型号任务']],
   'topbar-controls': [['login', 'AutoDL 账户'], ['notice-desktop', '开启桌面提醒'], ['appearance', '主题背景']],
   'deepseek-controls': [['deepseek', '配置 DeepSeek'], ['deepseek', 'API Key'], ['ai-settings-options', '模型 ID'],
@@ -343,7 +340,7 @@ export const SUPPORT_RELATED_NAVIGATION = {
     ['watch-only', '开始真实库存监测'], ['login-check', '检查登录状态'], ['queue', '查看任务队列']],
   'flow-create': [['models', '同步 AutoDL 型号'], ['image-sources', '镜像来源'], ['create', '启动自动创建并开机'], ['queue', '详情与日志']],
   'flow-clone': [['instances-sync', '同步实例列表'], ['clone-source', '选择源实例'], ['clone-model', '核对克隆型号'],
-    ['clone-start', '启动自动克隆并开机'], ['queue', '详情与日志'], ['clone-disk', '提交人工数据核验']],
+    ['clone-start', '启动自动克隆并开机'], ['queue', '详情与日志']],
   login: [['login', '打开登录'], ['login-check', '检查登录状态']],
   'login-check': [['login', '打开登录']],
   'login-human': [['login', '打开登录'], ['login-check', '检查登录状态']],

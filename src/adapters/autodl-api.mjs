@@ -1,7 +1,7 @@
 // AutoDL 网站创建页自己调用的接口。不是官方公开 API，字段可能随网站更新变化。
 // 快速扫描只读地区列表和主机列表（字段按 2026-12-01 读到的网站前端代码整理）。
-// 接口下单（2026-12-27 读到的网站前端代码）：新建页「创建并开机」按量计费时发的下单请求，会扣费；
-// 另有三个只读查询：镜像列表（官方镜像、我的镜像）、实例列表、实例是否存在。
+// 接口下单（2026-12-27 读到的网站前端代码）：新建页与克隆页「创建并开机」按量计费时发的下单请求，会扣费；
+// 另有三个只读查询：镜像列表（官方镜像、我的镜像）、实例列表（迁移克隆也用它核对源实例）、实例是否存在。
 // 请求都在已登录的专用浏览器页面里发出，登录 Token 不离开浏览器，返回给本程序的只有接口数据，不含请求头。
 import { gpuKey, cudaParts } from '../matching.mjs';
 import { MUSA_REGION, createImageSource, imageCuda, imageLabel } from '../images.mjs';
@@ -101,6 +101,7 @@ export function hostFromMachine(machine, region) {
 }
 // ---- 接口下单 ----
 export const ORDER_CREATE = 'api/v1/order/instance/create/payg';
+export const ORDER_CLONE = 'api/v1/order/instance/clone/payg';
 export const OFFICIAL_IMAGES = 'api/v1/image/all';
 export const PRIVATE_IMAGES = 'api/v1/image/private/get';
 export const INSTANCE_LIST = 'api/v1/instance';
@@ -108,13 +109,17 @@ export const INSTANCE_EXIST = 'api/v1/instance/exist';
 // 与实例列表页显示的实例 ID 格式相同（见 dom.mjs）。
 export const INSTANCE_ID = /^[a-z0-9]{8,24}-[a-z0-9]{6,24}$/i;
 const IMAGE_UUID = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/;
-// 适用范围：新建实例、自动创建并开机、快速扫描（按官方报价）、官方镜像或我的镜像、不是摩尔线程、CUDA 不低于 11.3。
-// 网站对安培（CUDA 11 以下）、Ada（11.3 以下）架构的提示只在页面上弹出，所以更低的 CUDA 仍在页面提交。其余任务照旧在页面上点。
+// 网站对安培（CUDA 11 以下）、Ada（11.3 以下）架构的提示只在页面上弹出，所以环境 CUDA 低于 11.3 时仍在页面提交。
+export function orderCudaOk(value) {
+  const cuda = cudaParts(value);
+  return !!cuda && (cuda[0] > 11 || (cuda[0] === 11 && cuda[1] >= 3));
+}
+// 适用范围：自动创建并开机、快速扫描（按官方报价）、不是摩尔线程；新建另要官方镜像或我的镜像、CUDA 不低于 11.3。
+// 迁移克隆的镜像随源实例，源环境 CUDA 要到读出源实例后才知道，准备时再核对（见 apiPrepare）。其余任务照旧在页面上点。
 export function apiOrderApplies(c) {
-  const cuda = cudaParts(c?.cuda);
-  return c?.mode === 'create' && c.action === 'execute' && c.paidConsent === true && c.scanMethod === 'api' && c.pricePolicy === 'official'
-    && ['official', 'private'].includes(createImageSource(c)) && !c.musa && Array.isArray(c.regions) && !c.regions.includes(MUSA_REGION)
-    && !!cuda && (cuda[0] > 11 || (cuda[0] === 11 && cuda[1] >= 3));
+  if (!(c?.action === 'execute' && c.paidConsent === true && c.scanMethod === 'api' && c.pricePolicy === 'official'
+    && !c.musa && Array.isArray(c.regions) && !c.regions.includes(MUSA_REGION))) return false;
+  return c.mode === 'clone' || (c.mode === 'create' && ['official', 'private'].includes(createImageSource(c)) && orderCudaOk(c.cuda));
 }
 // 与网站选镜像时一致：按主机的芯片厂商和 CPU 架构查询（CPU 主机不带厂商）。
 export function imageQuery(machine) {
@@ -188,7 +193,54 @@ export function orderBody({ machineId, gpuCount, extraDiskGB = 0, baseImageUuid 
     price_info: { coupon_id_list: [], machine_id: machineId, charge_type: 'payg', duration: 1, num: gpuCount, expand_data_disk: expand },
   };
 }
-// 网站认识的下单失败码（新建页按这些码弹出不同提示）。stock：这台主机的卡已被租走；account：账户问题。
+// 迁移克隆：网站克隆页（clone-instance 路由）下单要带上的源实例字段，由克隆对话框按源实例写进克隆页地址，克隆页原样带上。
+// 这几个都在、而且像网站生成的值才用（cg_application_info 没有时与网站一样按 {}）；否则返回 { problem }，本轮改在页面提交。
+// chip 是源镜像的芯片厂商和 CPU 架构（地址里的 chip_corp、cpu_arch），用来核对目标主机。
+const URL_UUID = /^(?:[A-Za-z0-9][A-Za-z0-9_.-]{0,127})?$/;
+const CLONE_ORDER_FIELDS = ['base_image_uuid', 'private_image_uuid', 'reproduction_uuid', 'cg_application_uuid'];
+export function cloneOrderFields(url) {
+  const q = url.searchParams, missing = [...CLONE_ORDER_FIELDS, 'reproduction_id'].filter(name => !q.has(name));
+  if (missing.length) return { problem: '克隆页地址缺少 ' + missing.join('、') };
+  const odd = CLONE_ORDER_FIELDS.filter(name => !URL_UUID.test(q.get(name)));
+  if (!/^\d{1,12}$/.test(q.get('reproduction_id'))) odd.push('reproduction_id');
+  const text = q.get('cg_application_info') || '';
+  let app = {};
+  if (text) { try { app = text.length <= 4000 ? JSON.parse(text) : null; } catch { app = null; } }
+  if (!app || typeof app !== 'object' || Array.isArray(app)) odd.push('cg_application_info');
+  if (odd.length) return { problem: '克隆页地址里的 ' + odd.join('、') + ' 无法识别' };
+  return { fields: { baseImageUuid: q.get('base_image_uuid'), privateImageUuid: q.get('private_image_uuid'), reproductionUuid: q.get('reproduction_uuid'),
+    cgApplicationUuid: q.get('cg_application_uuid'), cgApplicationInfo: app, reproductionId: Number(q.get('reproduction_id')),
+    copyDataDisk: !!q.get('copy_data_disk'), ftSparse: !!q.get('ft_sparse') },
+    chip: { chip_corp: q.get('chip_corp') || '', cpu_arch: q.get('cpu_arch') || '' } };
+}
+// 迁移克隆、按量计费时网站克隆页发出的下单请求体：instance_uuid 为源实例；主机、卡数、扩容（按字节）与新建相同，不用优惠券；
+// 源实例字段取自克隆页地址（见 cloneOrderFields）；不把源实例的自定义服务地址转给新实例（本程序要求克隆页地址的 use_address 为空）。
+export function cloneOrderBody({ sourceId, machineId, gpuCount, extraDiskGB = 0, fields }) {
+  const expand = extraDiskGB > 0 ? extraDiskGB * GB : 0;
+  return {
+    instance_uuid: sourceId,
+    instance_info: { machine_id: machineId, charge_type: 'payg', req_gpu_amount: gpuCount, base_image_uuid: fields.baseImageUuid, instance_name: '',
+      private_image_uuid: fields.privateImageUuid, reproduction_uuid: fields.reproductionUuid, cg_application_uuid: fields.cgApplicationUuid,
+      cg_application_info: fields.cgApplicationInfo, expand_data_disk: expand, copy_data_disk_after_clone: fields.copyDataDisk,
+      keep_src_user_service_address_after_clone: false, reproduction_id: fields.reproductionId, ft_sparse: fields.ftSparse },
+    price_info: { coupon_id_list: [], machine_id: machineId, charge_type: 'payg', duration: 1, num: gpuCount, expand_data_disk: expand },
+  };
+}
+// 迁移克隆的源实例（实例列表接口的一行）：仍在、已关机（status 为 shutdown）、在任务地区、GPU 规格与打开克隆页时读到的相同；
+// 复制数据盘时，数据盘扩容容量（expand_data_disk_size，克隆对话框写进克隆页地址的 expand_size 就是它）与克隆页地址里的相同。
+// 只认 shutdown：其余关机类状态（如开机失败后关机）交给页面核对。返回问题说明，都对得上时为空字符串。
+export function sourceRowProblem(row, config, previous, diskBytes = null) {
+  if (!row) return '实例列表接口里没有源实例';
+  const now = instanceFromRow(row);
+  if (row.status !== 'shutdown') return '源实例状态为「' + (String(row.status ?? '').slice(0, 40) || '未知') + '」，不是已关机';
+  if (now.region !== config.regions?.[0]) return '源实例地区为「' + (now.region.slice(0, 20) || '未知') + '」，与任务地区不一致';
+  if (!previous || gpuKey(now.gpuModel) !== gpuKey(previous.gpuModel) || now.gpuCount !== previous.gpuCount) return '源实例的 GPU 规格与打开克隆页时读到的不同';
+  if (diskBytes === null) return '';
+  const bytes = num(row.expand_data_disk_size);
+  if (bytes === null) return '实例列表接口没有给出源实例的数据盘扩容容量';
+  return bytes === diskBytes ? '' : '源实例的数据盘扩容容量已改变';
+}
+// 网站认识的下单失败码（新建页按这些码弹出不同提示；克隆页认其中充值、实名两种，其余直接显示返回的说明）。stock：这台主机的卡已被租走；account：账户问题。
 export const ORDER_CODES = Object.freeze({
   MachineGpuNumUpdateFailed: { kind: 'stock', text: '该主机空闲GPU数量不足，请更换主机' },
   TORecharge: { kind: 'account', text: '余额不足，请先充值' },

@@ -35,8 +35,8 @@ test('结算时还需总费用、磁盘日费、复制勾选和目标容量',()=
   assert.ok(verifyQuote({...q,hourly:8},c,source).includes('结算配置总价未知、无效或超限'));
   assert.ok(verifyQuote({...q,storageDaily:null},c,source).includes('磁盘日费未知、无效或超限'));
 });
-test('GPU运行但缺少数据复制证据时不能判定克隆成功',()=>{
-  assert.equal(assessInstance({running:true,gpuVerified:true},'clone').state,'verifying');
+test('复制数据盘的克隆：GPU 运行就完成，复制证据只影响原因文字；复制失败仍转需要处理',()=>{
+  assert.equal(assessInstance({running:true,gpuVerified:true},'clone').state,'completed');
   assert.equal(assessInstance({running:true,gpuVerified:true,copyComplete:true},'clone').state,'completed');
   assert.equal(assessInstance({running:true,gpuVerified:true,copyComplete:true,copyFailed:true},'clone').state,'attention');
   assert.equal(assessInstance({running:true,gpuVerified:false},'create').state,'verifying');
@@ -120,7 +120,23 @@ test('页面解析：只读取正式实例 ID、复制中优先于“复制完�
   for (const bad of [true,[5],'0x10','1e3']) assert.throws(()=>config({gpuCount:bad}),/GPU|数量|卡/);
   assert.equal(config({gpuCount:'2'}).gpuCount,2);
   const { assessInstance } = await import('../src/matching.mjs');
-  assert.equal(assessInstance({running:true,gpuVerified:true,copyComplete:true,progress:'数据盘复制中'},'clone',true).state,'verifying');
+  const copying = assessInstance({running:true,gpuVerified:true,copyComplete:true,progress:'数据盘复制中'},'clone',true);
+  assert.deepEqual([copying.state, copying.dataCopied, copying.reason], ['completed', false, '目标 GPU 实例已运行，数据盘正在复制']);
+});
+test('复制数据盘的克隆完成判定：目标 GPU 运行就完成，不等数据盘复制、不用人工核验；复制失败转需要处理', () => {
+  const running = { running: true, gpuVerified: true };
+  const clone = (instance, extra) => assessInstance(instance, 'clone', true, extra);
+  assert.deepEqual(clone({ ...running, progress: '数据盘复制中' }), { state: 'completed', gpuRunning: true, dataCopied: false, reason: '目标 GPU 实例已运行，数据盘正在复制' });
+  assert.equal(clone({ running: false, gpuVerified: true, progress: '数据盘复制中' }).reason, '已找到目标实例，GPU 运行状态待确认；数据盘复制中');
+  assert.equal(clone({ running: true, gpuVerified: false, progress: '数据盘复制中' }).state, 'verifying');
+  assert.equal(clone({ ...running, failed: true, progress: '数据盘复制中' }).state, 'attention');
+  assert.deepEqual(clone(running, { copyStarted: true }), { state: 'completed', gpuRunning: true, dataCopied: false, reason: '目标 GPU 实例已运行，数据盘已开始复制' });
+  assert.deepEqual(clone(running), { state: 'completed', gpuRunning: true, dataCopied: false, reason: '目标 GPU 实例已运行；实例列表没有显示「正在拷贝数据盘」，可能已经拷完' });
+  assert.equal(clone({ ...running, copyFailed: true }, { copyStarted: true }).state, 'attention');
+  assert.deepEqual(clone({ ...running, copyComplete: true }), { state: 'completed', gpuRunning: true, dataCopied: true, reason: '数据盘复制完成，目标 GPU 实例已运行' });
+  assert.equal(assessInstance(running, 'clone', false).reason, '系统盘克隆完成，目标 GPU 实例已运行（未复制数据盘）');
+  assert.equal(assessInstance({ ...running, copyFailed: true }, 'clone', false).state, 'completed');
+  assert.equal(assessInstance({ ...running, progress: '数据盘复制中' }, 'create', true).reason, '目标 GPU 实例已运行');
 });
 test('Webhook 地址换到另一个网站时不沿用原 Token；同一网站换路径可以沿用',()=>{
   const stored={webhookUrl:'https://a.example.test/notify',webhookToken:'synthetic-token-a'};
